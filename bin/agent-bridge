@@ -13,7 +13,11 @@
 #   status [--set "<doing>" | --clear]        the peer's load, jobs and who works there; or publish what you're doing
 # Code and jobs (on the peer, jobs run only in .claude/worktrees/bridge-<this machine>-<job>)
 #   sync <job> [<ref>] [--force]              send <ref> (default HEAD) to that job worktree; --force drops commits
-#                                             there that you haven't fetched
+#                                             there that you haven't fetched. Only what the peer lacks travels: the
+#                                             bundle is cut against the commits it has (it may not reach the remote)
+#   update-checkout [--dry-run]               bring the peer owner's own checkout up to the remote's default branch:
+#                                             this machine fetches and sends what the peer lacks; the peer's branch
+#                                             is only fast-forwarded, only when it's checked out and clean
 #   job <job> [--bg] [--fail-fast] [--preset P]... [-c '<cmd>']... | -f <file> [--expect <path>]...
 #                                             run in the job worktree: each -c, preset step or "# step: <name>" line
 #                                             is a step with its own log, exit code and summary; returns the first
@@ -55,6 +59,9 @@
 # Config: $AGENT_BRIDGE_CONFIG or ~/.config/agent-bridge/peers.json, then <repo>/.agent-bridge.json, then
 # <repo>/.agent-bridge.local.json (later files win, key by key). Environment: AGENT_BRIDGE_SESSION (your name in
 # messages; default: your branch), AGENT_BRIDGE_PEER (the default peer), AGENT_BRIDGE_SELF (this machine's name).
+# A peer that moves between addresses: give it a name (mDNS or DNS) and pin its host key under the ssh alias
+# (HostKeyAlias). The last address that worked is kept in ~/.cache/agent-bridge/<peer>.addr; when the name doesn't
+# resolve, that address and then the peer's "addresses" are tried, the pin still applying.
 set -eo pipefail
 shopt -s nullglob
 
@@ -128,15 +135,19 @@ pick_peer() {
   is_peer "$peer" || die "no peer '$peer' in the config (peers: $(peer_names | paste -sd, -))"
   load_peer
 }
-pc() { "$jq" -r --arg p "$peer" "(.peers[\$p]) as \$x | $1 // empty" <<< "$CFG"; }
+peer_cfg() { "$jq" -r --arg p "$peer" "(.peers[\$p]) as \$x | $1 // empty" <<< "$CFG"; }
 load_peer() {
-  p_ssh="$(pc '$x.ssh')"; p_os="$(pc '$x.os')"
+  p_ssh="$(peer_cfg '$x.ssh')"; p_os="$(peer_cfg '$x.os')"
   [ -n "$p_ssh" ] || die "peer '$peer' has no \"ssh\" (its Host alias in ~/.ssh/config)"
   case $p_os in windows|macos|linux) ;; *) die "peer '$peer' needs \"os\": windows, macos or linux (has '$p_os')" ;; esac
   p_repo="$("$jq" -r --arg p "$peer" --arg proj "$project" '(.peers[$p]) as $x | ($x.repos[$proj] // $x.repo // empty) | gsub("\\{project\\}"; $proj)' <<< "$CFG")"
   [ -n "$p_repo" ] || die "peer '$peer' has no repo for project '$project' (\"repo\": \"<path>/{project}\", or \"repos\": {\"$project\": \"<path>\"})"
-  p_build="$(pc '$x.build_dir')"; p_jobs="$(pc '$x.cargo_jobs')"; p_back="$(pc '$x.back_ssh')"; p_shell="$(pc '$x.shell')"
-  p_allowed="$(pc '($x.allowed_from // []) | join(",")')"
+  p_build="$(peer_cfg '$x.build_dir')"; p_jobs="$(peer_cfg '$x.jobs // $x.cargo_jobs')"; p_back="$(peer_cfg '$x.back_ssh')"; p_shell="$(peer_cfg '$x.shell')"
+  p_name="$(peer_cfg '$x.name')"; p_addrs="$(peer_cfg '($x.addresses // []) | join(" ")')"
+  [ -z "$p_name" ] || [[ $p_name =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "peer '$peer': \"name\" is a host name (letters, digits, dots, dashes): '$p_name'"
+  for a in $p_addrs; do valid_ip "$a" || die "peer '$peer': \"addresses\" holds IP addresses only: '$a'"; done
+  addr_cache="$cache_dir/$peer.addr"; cur_addr=""; addr_tried=""; set_conn
+  p_allowed="$(peer_cfg '($x.allowed_from // []) | join(",")')"
   p_cargo_target="$("$jq" -r --arg p "$peer" 'if .peers[$p].cargo_target_dir == false then 0 else 1 end' <<< "$CFG")"
   p_fetch="$("$jq" -r --arg p "$peer" 'if .peers[$p].fetch_origin == false then 0 else 1 end' <<< "$CFG")"
   p_env="$("$jq" -r --arg p "$peer" '((.env // {}) * (.peers[$p].env // {})) | to_entries[] | "\(.key)=\(.value)"' <<< "$CFG")"
@@ -144,6 +155,57 @@ load_peer() {
   case $p_repo in "~/"*) p_scp_repo="${p_repo#\~/}" ;; *) p_scp_repo="$p_repo" ;; esac
 }
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/agent-bridge"
+valid_ipv4() { [[ ${1:-} =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; }
+valid_ip() { valid_ipv4 "$1" || [[ ${1:-} =~ ^[0-9A-Fa-f]*:[0-9A-Fa-f:]+$ ]]; }
+# Where ssh goes: the address being tried (after the name failed), else the peer's "name", else the ssh config's HostName
+CONN=()
+set_conn() { CONN=(); if [ -n "${cur_addr:-}" ]; then CONN=(-o "HostName=$cur_addr"); elif [ -n "${p_name:-}" ]; then CONN=(-o "HostName=$p_name"); fi; }
+name_failed() { grep -qiE 'Could not resolve hostname|Name or service not known|nodename nor servname|No such host is known|Temporary failure in name resolution' "$1"; }
+# The next address to try when the name doesn't resolve: the last one that worked, then the peer's "addresses"
+next_addr() {
+  local a c=""
+  [ -s "$addr_cache" ] && c="$(head -1 "$addr_cache")"
+  for a in $c $p_addrs; do
+    valid_ip "$a" || continue
+    case " $addr_tried " in *" $a "*) continue ;; esac
+    addr_tried+=" $a"; cur_addr="$a"; set_conn
+    say "$peer's name didn't resolve; trying $a"
+    return 0
+  done
+  return 1
+}
+resolve_ipv4() { # a host name's IPv4 address, by whatever this system has
+  local ip=""
+  if valid_ipv4 "$1"; then echo "$1"; return 0; fi
+  command -v python3 >/dev/null 2>&1 && ip="$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$1" 2>/dev/null </dev/null)"
+  [ -n "$ip" ] || ip="$(getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
+  [ -n "$ip" ] || ip="$(dscacheutil -q host -a name "$1" 2>/dev/null | awk '$1 == "ip_address:" { print $2; exit }')"
+  valid_ipv4 "$ip" && echo "$ip"
+}
+# After a call that worked: keep the address it went to (a fallback that worked at once, the name's at most hourly)
+remember_addr() {
+  local ip="$cur_addr" hn
+  if [ -z "$ip" ]; then
+    [ -f "$addr_cache" ] && [ -z "$(find "$addr_cache" -mmin +60 2>/dev/null)" ] && return 0
+    hn="$(ssh -G ${CONN[@]+"${CONN[@]}"} "$p_ssh" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')"
+    [ -n "$hn" ] || return 0
+    ip="$(resolve_ipv4 "$hn")" || return 0
+  fi
+  [ -n "$ip" ] || return 0
+  { mkdir -p "$cache_dir" && printf '%s\n' "$ip" > "$addr_cache"; } 2>/dev/null || true
+}
+# An address list entry (an address or a network/prefix) holds this IPv4 address
+ip_int() { local IFS=.; set -- $1; echo $(( ($1 << 24) + ($2 << 16) + ($3 << 8) + $4 )); }
+in_net() {
+  case $2 in
+    */*) local net="${2%/*}" bits="${2#*/}" mask
+      valid_ipv4 "$1" && valid_ipv4 "$net" && [[ $bits =~ ^[0-9]+$ ]] && (( bits <= 32 )) || return 1
+      mask=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+      (( ($(ip_int "$1") & mask) == ($(ip_int "$net") & mask) )) ;;
+    *) [ "$1" = "$2" ] ;;
+  esac
+}
 test_local() { [ "${AGENT_BRIDGE_TEST_LOCAL:-}" = 1 ] && [ "$p_os" != windows ]; }   # the smoke test's fake peer
 
 # run_limited <secs> <cmd...>: a wall-clock limit (0 = none); stdin passes through; 124 when it was killed
@@ -171,8 +233,8 @@ link_reason() {
     echo "$peer's host key doesn't match the pinned one (reinstalled, or another machine at its address). Don't remove the pin: ask the owner to confirm the fingerprint"
   elif grep -qi 'Permission denied' "$f"; then
     echo "$peer refused this machine's key: this machine's address probably changed ($peer accepts $allowed; this machine has $(my_ips))"
-  elif grep -qi 'Could not resolve hostname' "$f"; then
-    echo "no address for '$p_ssh': check the Host $p_ssh block in ~/.ssh/config"
+  elif name_failed "$f"; then
+    echo "$peer's name doesn't resolve and no other address worked: it's off the LAN or mDNS is blocked (check the Host $p_ssh block in ~/.ssh/config, the peer's \"name\" and \"addresses\")"
   elif grep -qi 'Connection refused' "$f"; then
     echo "$peer is up but its SSH server isn't listening"
   elif grep -qiE 'Timeout, server not responding|Broken pipe|Connection reset|closed by remote host' "$f"; then
@@ -191,12 +253,15 @@ ssh_call() {
   while :; do
     : > "$log"; rc=0
     if test_local; then run_limited "$t" bash -c "$rcmd" < "$in" || rc=$?
-    else run_limited "$t" ssh "${SSH_OPTS[@]}" -E "$log" "$p_ssh" "$rcmd" < "$in" || rc=$?; fi
+    else run_limited "$t" ssh "${SSH_OPTS[@]}" ${CONN[@]+"${CONN[@]}"} -E "$log" "$p_ssh" "$rcmd" < "$in" || rc=$?; fi
+    # The name didn't resolve (or the address tried instead didn't answer): the next address, the pin still applying
+    if (( rc == 255 )) && { name_failed "$log" || { [ -n "$cur_addr" ] && transient "$log"; }; } && next_addr; then continue; fi
     if (( rc == 255 && attempt == 0 )) && transient "$log"; then attempt=1; say "$(link_reason "$log"); retrying in 5 s"; sleep 5; continue; fi
     break
   done
   if (( rc == 255 )); then say "ssh $p_ssh failed: $(link_reason "$log")"
-  elif (( rc == 124 && RL_KILLED )); then say "timed out after ${t}s waiting for $peer"; fi
+  elif (( rc == 124 && RL_KILLED )); then say "timed out after ${t}s waiting for $peer"
+  elif ! test_local; then remember_addr; fi
   return $rc
 }
 # scp_call <timeout> <from> <to>: "@:" in front of a path means the peer
@@ -207,7 +272,8 @@ scp_call() {
   case $b in @:*) b="$p_ssh:${b#@:}" ;; esac
   while :; do
     rc=0
-    run_limited "$t" scp -q "${SSH_OPTS[@]}" "$a" "$b" </dev/null 2>"$tmpd/scp.log" || rc=$?
+    run_limited "$t" scp -q "${SSH_OPTS[@]}" ${CONN[@]+"${CONN[@]}"} "$a" "$b" </dev/null 2>"$tmpd/scp.log" || rc=$?
+    if (( rc != 0 && rc != 124 )) && { name_failed "$tmpd/scp.log" || { [ -n "$cur_addr" ] && transient "$tmpd/scp.log"; }; } && next_addr; then continue; fi
     if (( rc != 0 && rc != 124 && attempt == 0 )) && transient "$tmpd/scp.log"; then attempt=1; sleep 5; continue; fi
     break
   done
@@ -237,7 +303,7 @@ peer_op() {
   local t=$1 op=$2 pre="" lib
   shift 2
   set -- AB_REPO "$p_repo" AB_ORIGIN "$self" AB_PEER "$peer" AB_NAME "${name:-}" AB_SESSION "$session" AB_SHELL "$p_shell" \
-    AB_BUILD_ROOT "$p_build" AB_CARGO_JOBS "$p_jobs" AB_CARGO_TARGET "$p_cargo_target" AB_FETCH "$p_fetch" \
+    AB_BUILD_ROOT "$p_build" AB_JOBS "$p_jobs" AB_CARGO_TARGET "$p_cargo_target" AB_FETCH "$p_fetch" \
     AB_ENV_B64 "$(printf '%s' "$p_env" | b64)" AB_BACK_SSH "$p_back" AB_BACK_RECV "$( [ -z "$p_back" ] || back_recv)" \
     AB_FORCE "${opt_force:+1}" "$@"
   while (( $# >= 2 )); do
@@ -344,7 +410,7 @@ POS=()
 opt_cs=(); opt_presets=(); opt_expect=(); opt_f=""; opt_fail_fast=""; opt_step=""; opt_bg=""; opt_n=40; opt_follow=""
 opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
 opt_branch=""; opt_json=""; opt_unread=""; opt_to=""; opt_pull=""; opt_once=""; opt_new=""; opt_interval=15; opt_all=""
-opt_set=""; opt_clear=""; opt_stale=7; opt_value=""; opt_lcov=""; opt_max_drop=2
+opt_set=""; opt_clear=""; opt_dry_run=""; opt_stale=7; opt_value=""; opt_lcov=""; opt_max_drop=2
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
 while (( $# )); do
   case "$1" in
@@ -381,6 +447,7 @@ while (( $# )); do
     --new) opt_new=1; shift ;;
     --all) opt_all=1; shift ;;
     --clear) opt_clear=1; shift ;;
+    --dry-run) opt_dry_run=1; shift ;;
     --) shift; while (( $# )); do POS+=("$1"); shift; done ;;
     -?|--*) die "unknown option $1 (agent-bridge help)" ;;
     *) POS+=("$1"); shift ;;
@@ -415,6 +482,20 @@ check_expect() { local e; for e in ${opt_expect[@]+"${opt_expect[@]}"}; do
     || die "--expect takes a plain relative path (in the worktree, or @build/<path>), without '..' or '.git': '$e'"; done; }
 code_of_state() { case $1 in exit=*) echo "${1#exit=}" ;; stopped) echo 143 ;; *) echo 125 ;; esac; }
 have_commit() { [ "$1" != none ] && git -C "$here" cat-file -e "$1^{commit}" 2>/dev/null; }
+# bundle_cut <sha> <peer answer>: EXCL gets ^<commit> for each HAVE commit this machine knows too; true when the peer
+# already has <sha> (no bundle needed)
+EXCL=()
+bundle_cut() {
+  local tag h covered=1
+  EXCL=()
+  [ "$(kv_of HAVE_SHA "$2")" = 1 ] && covered=0
+  while read -r tag h; do
+    [ "$tag" = HAVE ] && have_commit "$h" || continue
+    EXCL+=("^$h")
+    git -C "$here" merge-base --is-ancestor "$1" "$h" 2>/dev/null && covered=0
+  done < "$2"
+  return $covered
+}
 
 case "$cmd" in
   check)
@@ -431,7 +512,7 @@ case "$cmd" in
     ok() { echo "ok    $*"; }; bad() { echo "FAIL  $*"; fails=$((fails + 1)); }; warn() { echo "warn  $*"; }
     ok "this machine: $self, project $project, session $session, peer $peer ($p_os) at $p_repo"
     if (( ${#cfg_files[@]} )); then ok "config: ${cfg_files[*]}"; else bad "no config file (see agent-bridge config)"; fi
-    sshg="$(ssh -G "$p_ssh" 2>/dev/null || true)"
+    sshg="$(ssh -G ${CONN[@]+"${CONN[@]}"} "$p_ssh" 2>/dev/null || true)"
     hn="$(awk '$1 == "hostname" { print $2 }' <<< "$sshg")"; user="$(awk '$1 == "user" { print $2 }' <<< "$sshg")"
     port="$(awk '$1 == "port" { print $2 }' <<< "$sshg")"; port="${port:-22}"
     idf="$(awk '$1 == "identityfile" { print $2; exit }' <<< "$sshg")"; idf="${idf/#\~/$HOME}"
@@ -441,9 +522,19 @@ case "$cmd" in
       if [ -f "$idf" ]; then ok "key file: $idf"; else bad "key file missing: $idf"; fi
       grep -qiE '^ *stricthostkeychecking +(yes|true)' <<< "$sshg" && ok "host key pinned (StrictHostKeyChecking yes)" || warn "StrictHostKeyChecking isn't yes for $p_ssh: pin the host key once the owner confirmed its fingerprint"
       grep -qiE '^ *forwardagent +yes' <<< "$sshg" && bad "ForwardAgent is on for $p_ssh: turn it off (ForwardAgent no)"
+      if ! valid_ip "$hn" || [ -n "$p_addrs" ]; then
+        if grep -qiE '^hostkeyalias ' <<< "$sshg"; then ok "host key pinned under the alias $(awk '$1 == "hostkeyalias" { print $2 }' <<< "$sshg"), so a new address keeps the pin"
+        else warn "$p_ssh is reached by name ($hn) or by fallback addresses, but its host key isn't pinned under an alias: add 'HostKeyAlias $p_ssh' to its ssh config (and pin the key under that name), or a new address fails the host-key check"; fi
+      fi
+      cached=""; [ -s "$addr_cache" ] && cached="$(head -1 "$addr_cache")"
+      if valid_ip "$hn"; then :
+      elif rip="$(resolve_ipv4 "$hn")"; then ok "$hn resolves to $rip${cached:+ (last address that worked: $cached)}"
+      elif next_addr 2>/dev/null; then warn "$hn doesn't resolve (mDNS or DNS); trying $cur_addr (the last address that worked, then \"addresses\")"; hn="$cur_addr"
+      else bad "$hn doesn't resolve, and no address has worked yet and none is configured (\"addresses\"): $peer is off the LAN, or mDNS is blocked"; fi
       ips="$(my_ips)"
       if [ -n "$p_allowed" ]; then
-        hit=""; IFS=, read -ra al <<< "$p_allowed"; for a in "${al[@]}"; do case ",$ips," in *",$a,"*) hit=1 ;; esac; done
+        hit=""; IFS=, read -ra al <<< "$p_allowed"; IFS=, read -ra mine <<< "$ips"
+        for a in "${al[@]}"; do for m in ${mine[@]+"${mine[@]}"}; do in_net "$m" "$a" && hit=1; done; done
         if [ -n "$hit" ]; then ok "this machine's addresses: $ips ($peer accepts $p_allowed)"
         else bad "this machine's addresses ($ips) aren't the ones $peer accepts ($p_allowed): the owner updates the peer's firewall rule and from= (README, Troubleshooting)"; fi
       else warn "no \"allowed_from\" for $peer: doctor can't tell whether your address is one it accepts (this machine has $ips)"; fi
@@ -491,15 +582,9 @@ case "$cmd" in
   sync)
     pick_peer; check_name "$name"; ref="${POS[1]:-HEAD}"
     sha="$(git -C "$here" rev-parse --verify "$ref^{commit}" 2>/dev/null)" || die "no such commit: $ref"
-    # Only the commits the peer lacks travel: the base is where <ref> leaves the remote's default branch
-    if [ "$("$jq" -r 'if .fetch_origin == false then 0 else 1 end' <<< "$CFG")" = 1 ]; then
-      run_limited 60 env GIT_TERMINAL_PROMPT=0 git -C "$here" fetch -q origin </dev/null >/dev/null 2>&1 || true
-    fi
-    base_ref="$(cfg .sync_base)"
-    [ -n "$base_ref" ] || base_ref="$(git -C "$here" rev-parse --abbrev-ref origin/HEAD 2>/dev/null || true)"
-    [ -n "$base_ref" ] && [ "$base_ref" != origin/HEAD ] || base_ref=origin/main
-    base="$(git -C "$here" merge-base "$base_ref" "$sha" 2>/dev/null || true)"
-    peer_op 240 sync_prep AB_SHA "$sha" AB_BASE "$base" > "$tmpd/prep" || exit $?
+    # The peer lists the commits it has (HAVE lines: the remote's branches as it knows them, its own main and this job's
+    # branches); the bundle is cut against those, since a peer often can't fetch from the remote itself
+    peer_op 240 sync_prep AB_SHA "$sha" > "$tmpd/prep" || exit $?
     strip_cr "$tmpd/prep"
     wt_head="$(kv_of WT_HEAD "$tmpd/prep")"; wt_ahead="$(kv_of WT_AHEAD "$tmpd/prep")"; wt_dirty="$(kv_of WT_DIRTY "$tmpd/prep")"
     if [ "${wt_dirty:-0}" != 0 ]; then die "the job worktree on $peer has $wt_dirty uncommitted change(s): commit them there and fetch, or done $name --force"; fi
@@ -512,14 +597,61 @@ case "$cmd" in
     tmp_ref="refs/agent-bridge/sync-$peer-$name"
     git -C "$here" update-ref "$tmp_ref" "$sha"
     bundle=""
-    if [ "$(kv_of HAVE_SHA "$tmpd/prep")" = 1 ]; then echo "No bundle needed: $peer has ${sha:0:12} already."
-    elif [ "$(kv_of HAVE_BASE "$tmpd/prep")" = 1 ]; then bundle="$tmpd/sync.bundle"; git -C "$here" bundle create -q "$bundle" "$base..$tmp_ref"
-    else bundle="$tmpd/sync.bundle"; git -C "$here" bundle create -q "$bundle" "$tmp_ref"; fi
+    if bundle_cut "$sha" "$tmpd/prep"; then echo "No bundle needed: $peer has ${sha:0:12} already."
+    else bundle="$tmpd/sync.bundle"; git -C "$here" bundle create -q "$bundle" "$tmp_ref" ${EXCL[@]+"${EXCL[@]}"} || die "git bundle create failed"; fi
     if [ -n "$bundle" ]; then
       scp_call 600 "$bundle" "@:$p_scp_repo/.claude/agent-bridge/bundles/$self-$name.bundle" || exit $?
       echo "Sent a bundle ($(du -h "$bundle" | cut -f1 | tr -d ' '))."
     fi
     opt_force="$force_peer" peer_op 300 sync AB_SHA "$sha" AB_TMPREF "$tmp_ref"
+    ;;
+
+  update-checkout)
+    # The peer owner's own checkout, brought up to the remote's default branch. The peer often can't fetch from the
+    # remote over SSH (credential helpers and keychains can need the owner's desktop session), so this machine
+    # fetches and sends what the peer lacks. The peer's origin/<branch> only moves forward; its <branch> is only
+    # fast-forwarded, and only when it's checked out with no uncommitted changes to tracked files.
+    pick_peer
+    if [ "$("$jq" -r 'if .fetch_origin == false then 0 else 1 end' <<< "$CFG")" = 1 ]; then
+      run_limited 120 env GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never git -C "$here" fetch -q origin </dev/null >/dev/null 2>"$tmpd/fetch.err" \
+        || say "this machine couldn't fetch origin ($(tail -1 "$tmpd/fetch.err" 2>/dev/null || echo "timed out")); using its origin as it is"
+    fi
+    br="$(cfg .default_branch)"
+    if [ -z "$br" ]; then br="$(git -C "$here" rev-parse --abbrev-ref origin/HEAD 2>/dev/null || true)"; br="${br#origin/}"; fi
+    if [ -z "$br" ] || [ "$br" = HEAD ]; then
+      br=""; for b in main master; do git -C "$here" rev-parse -q --verify "refs/remotes/origin/$b" >/dev/null && { br=$b; break; }; done
+    fi
+    [[ $br =~ ^[A-Za-z0-9._/-]+$ ]] || die "no default branch for origin here (set \"default_branch\" in the config)"
+    sha="$(git -C "$here" rev-parse -q --verify "refs/remotes/origin/$br^{commit}")" || die "this machine has no origin/$br"
+    short="$(git -C "$here" log -1 --format='%h %cs' "$sha")"
+    peer_op 60 checkout_prep AB_BRANCH "$br" > "$tmpd/prep" || exit $?
+    strip_cr "$tmpd/prep"
+    p_origin="$(kv_of ORIGIN "$tmpd/prep")"; p_branch="$(kv_of BRANCH "$tmpd/prep")"; p_head="$(kv_of HEADSHA "$tmpd/prep")"; p_dirty="$(kv_of DIRTY "$tmpd/prep")"
+    is_anc() { have_commit "$1" && git -C "$here" merge-base --is-ancestor "$1" "$2" 2>/dev/null; }
+    if [ -n "$opt_dry_run" ]; then
+      echo "This machine's origin/$br: $short"
+      if [ "$p_origin" = "$sha" ]; then echo "origin/$br on $peer: already there"
+      elif [ "$p_origin" = none ] || is_anc "$p_origin" "$sha"; then echo "origin/$br on $peer: would move ${p_origin:0:9} -> ${sha:0:9}"
+      else echo "origin/$br on $peer: would stay at ${p_origin:0:9} (it has commits this machine's origin/$br doesn't)"; fi
+      if bundle_cut "$sha" "$tmpd/prep"; then echo "Bundle: none needed ($peer has the commit)."
+      else echo "Bundle: $(git -C "$here" rev-list --count "$sha" ${EXCL[@]+"${EXCL[@]}"}) commit(s) $peer lacks."; fi
+      if [ "$p_branch" != "$br" ]; then echo "The checkout on $peer: would stay as it is (on '${p_branch:-a detached HEAD}', not $br)"
+      elif [ "${p_dirty:-0}" != 0 ]; then echo "The checkout on $peer: would stay as it is ($p_dirty uncommitted change(s))"
+      elif [ "$p_head" = "$sha" ]; then echo "The checkout on $peer: $br already at $short"
+      elif is_anc "$p_head" "$sha"; then echo "The checkout on $peer: $br would fast-forward ${p_head:0:9} -> ${sha:0:9}"
+      else echo "The checkout on $peer: would stay as it is (its $br has commits that aren't on origin/$br)"; fi
+      echo "(Dry run: nothing sent or changed.)"
+      exit 0
+    fi
+    tmp_ref="refs/agent-bridge/checkout-$peer"
+    git -C "$here" update-ref "$tmp_ref" "$sha"
+    if ! bundle_cut "$sha" "$tmpd/prep"; then
+      bundle="$tmpd/checkout.bundle"
+      git -C "$here" bundle create -q "$bundle" "$tmp_ref" ${EXCL[@]+"${EXCL[@]}"} || die "git bundle create failed"
+      scp_call 600 "$bundle" "@:$p_scp_repo/.claude/agent-bridge/bundles/$self-checkout.bundle" || exit $?
+      echo "Sent a bundle ($(du -h "$bundle" | cut -f1 | tr -d ' '))."
+    fi
+    peer_op 300 checkout_update AB_SHA "$sha" AB_TMPREF "$tmp_ref" AB_BRANCH "$br"
     ;;
 
   job)
@@ -787,7 +919,7 @@ case "$cmd" in
     echo "default peer: ${AGENT_BRIDGE_PEER:-$(cfg .default_peer)}"
     for p in $(peer_names); do
       peer="$p"; load_peer
-      echo "peer $p: os=$p_os ssh=$p_ssh repo=$p_repo build=${p_build:-<repo>/.claude/agent-bridge/build} cargo_jobs=${p_jobs:--} back_ssh=${p_back:--} allowed_from=${p_allowed:--}"
+      echo "peer $p: os=$p_os ssh=$p_ssh${p_name:+ name=$p_name}${p_addrs:+ addresses=${p_addrs// /,}} repo=$p_repo build=${p_build:-<repo>/.claude/agent-bridge/build} jobs=${p_jobs:--} back_ssh=${p_back:--} allowed_from=${p_allowed:--}"
       pr="$("$jq" -r --arg p "$p" '((.presets // {}) * (.peers[$p].presets // {})) | keys | join(", ")' <<< "$CFG")"
       [ -z "$pr" ] || echo "  presets: $pr"
       [ -z "$p_env" ] || echo "  env: $(printf '%s' "$p_env" | cut -d= -f1 | paste -sd' ' -)"

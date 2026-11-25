@@ -26,10 +26,10 @@ One UTF-8 JSON file, `<id>.json`, written atomically (a temp file, then a rename
 ```json
 {
   "protocol": "agent-bridge/1",
-  "id": "20261124T101500-mac-3f2a",
-  "from": "mac/feat-login",
+  "id": "20261124T101500-laptop-3f2a",
+  "from": "laptop/feat-login",
   "from_host": "example-host",
-  "to": "pc/any",
+  "to": "buildbox/any",
   "kind": "request",
   "reply_to": null,
   "created_at": "2026-11-24T10:15:00+01:00",

@@ -5,7 +5,7 @@
 #
 # Each step gets its own log (steps/NN-name.log) and exit code (steps/NN-name.exit), copied live into log.txt, and a
 # one-line summary (summary.ps1, case-sensitive). The job's exit code is the first failing step's. With fail_fast the
-# rest are skipped after a failure. The PC stays awake meanwhile. A background job then posts a done message to the
+# rest are skipped after a failure. This machine stays awake meanwhile. A background job then posts a done message to the
 # machine that started it: pushed at once when back_ssh works, otherwise it waits in the outbox for the next exchange.
 $ErrorActionPreference = 'Continue'
 $jd = $PSScriptRoot

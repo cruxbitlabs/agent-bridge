@@ -1,29 +1,33 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Cruxbit Labs
-# Lets the agent-bridge client on another machine reach this Mac over SSH. Run it on the Mac with sudo:
+# Lets the agent-bridge client on another machine reach this macOS machine over SSH. Run it here with sudo:
 #
-#   sudo setup/enable-ssh-macos.sh <source-ip>[,<source-ip>...] <mac-user> ['<public key>']
+#   sudo setup/enable-ssh-macos.sh <source>[,<source>...] <user> ['<public key>']
+#
+# A source is an address (192.0.2.10) or a network (192.0.2.0/24): a network lets a client that moves between Wi-Fi,
+# a cable and new DHCP leases keep working. Which addresses to allow is the owner's decision, never an agent's.
 #
 # What it does, and nothing else:
-# - an sshd drop-in, read before macOS's own: no passwords, no root, only <mac-user> and only from the source
-#   addresses, no forwarding of any kind, few auth tries;
+# - an sshd drop-in, read before macOS's own: no passwords, no root, only <user> and only from the sources, no
+#   forwarding of any kind, few auth tries;
 # - makes the host keys if Remote Login was never on (ssh-keygen -A), checks the result with `sshd -t`, turns Remote
-#   Login on, and limits it to <mac-user> (the com.apple.access_ssh group);
-# - with a public key: writes it to ~<mac-user>/.ssh/authorized_keys as from="<source-ips>",restrict <key>, replacing
-#   any earlier line for the same key (so an old from= is never kept).
+#   Login on, and limits it to <user> (the com.apple.access_ssh group);
+# - with a public key: writes it to ~<user>/.ssh/authorized_keys as from="<sources>",restrict <key>, replacing any
+#   earlier line for the same key (so an old from= is never kept). To change the sources later, run it again with the
+#   same key.
 #
 # Remote Login does NOT get Full Disk Access: leave "Allow full disk access for remote users" off in System Settings >
 # General > Sharing > Remote Login. To turn it all off: `sudo systemsetup -setremotelogin off` (or that switch), and
 # delete the drop-in. Safe to run again.
 set -euo pipefail
 
-ips="${1:?usage: sudo $0 <source-ip>[,<ip>...] <mac-user> ['<public key>']}"
-user="${2:?usage: sudo $0 <source-ip>[,<ip>...] <mac-user> ['<public key>']}"
+ips="${1:?usage: sudo $0 <address or network>[,...] <user> ['<public key>']}"
+user="${2:?usage: sudo $0 <address or network>[,...] <user> ['<public key>']}"
 pubkey="${3:-}"
 [[ $EUID -eq 0 ]] || { echo "Run it with sudo." >&2; exit 1; }
 IFS=, read -ra list <<< "$ips"
-for ip in "${list[@]}"; do [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "Not an IPv4 address: $ip" >&2; exit 1; }; done
+for ip in "${list[@]}"; do [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]] || { echo "Not an IPv4 address or network: $ip" >&2; exit 1; }; done
 id "$user" >/dev/null 2>&1 || { echo "No such user: $user" >&2; exit 1; }
 if [[ -n $pubkey && ! $pubkey =~ ^(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa)\ [A-Za-z0-9+/=]+( .*)?$ ]]; then echo "That doesn't look like a public key line." >&2; exit 1; fi
 

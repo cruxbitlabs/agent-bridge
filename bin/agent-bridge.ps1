@@ -15,7 +15,10 @@
     doctor                                    check everything, both directions, with the fix for each FAIL
     status [--set "<doing>" | --clear]        the peer's load, jobs and who works there; or publish what you're doing
   Code and jobs (on the peer, jobs run only in .claude/worktrees/bridge-<this machine>-<job>)
-    sync <job> [<ref>] [--force]              send <ref> (default HEAD) to that job worktree
+    sync <job> [<ref>] [--force]              send <ref> (default HEAD) to that job worktree (only what the peer lacks:
+                                              the bundle is cut against the commits it has)
+    update-checkout [--dry-run]               bring the peer owner's own checkout up to the remote's default branch
+                                              (a fast-forward only, only when it's checked out and clean)
     job <job> [--bg] [--fail-fast] [--preset P]... [-c '<cmd>']... | -f <file> [--expect <path>]...
     logs <job> [-n N] [--follow] [--step NN]  the job's log, or one step's
     wait <job> [--timeout S]                  wait for the job; returns its exit code
@@ -39,6 +42,9 @@
   Config: $env:AGENT_BRIDGE_CONFIG or ~/.config/agent-bridge/peers.json, then <repo>/.agent-bridge.json, then
   <repo>/.agent-bridge.local.json (later files win, key by key). AGENT_BRIDGE_SESSION, AGENT_BRIDGE_PEER and
   AGENT_BRIDGE_SELF override the session name, the default peer and this machine's name.
+  A peer that moves between addresses: give it a name (mDNS or DNS) and pin its host key under the ssh alias
+  (HostKeyAlias). The last address that worked is kept in %LOCALAPPDATA%\agent-bridge\<peer>.addr (elsewhere
+  ~/.cache/agent-bridge); when the name doesn't resolve, that address and then the peer's "addresses" are tried.
 #>
 # No param() block on purpose: options are parsed from $args, so `--bg` and `-c` work as in the bash client.
 $ErrorActionPreference = 'Stop'
@@ -109,6 +115,23 @@ $Session = $Session -replace '[^A-Za-z0-9._/-]', '-'
 $SshExe = (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 $ScpExe = (Get-Command scp -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 $SshOpts = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4')
+$CacheDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } elseif ($env:XDG_CACHE_HOME) { Join-Path $env:XDG_CACHE_HOME 'agent-bridge' } else { Join-Path (Join-Path $HOME '.cache') 'agent-bridge' }
+function Test-IPv4([string]$a) { $a -match '^\d{1,3}(\.\d{1,3}){3}$' }
+function Test-IP([string]$a) { (Test-IPv4 $a) -or $a -match '^[0-9A-Fa-f]*:[0-9A-Fa-f:]+$' }
+# An address list entry (an address or a network/prefix) holds this IPv4 address
+function Test-InNet([string]$Ip, [string]$Entry) {
+    if ($Entry -notmatch '/') { return $Ip -eq $Entry }
+    $net, $bits = $Entry -split '/', 2
+    if (-not (Test-IPv4 $Ip) -or -not (Test-IPv4 $net) -or $bits -notmatch '^\d+$' -or [int]$bits -gt 32) { return $false }
+    $toInt = { param($a) $o = [uint32[]]($a -split '\.'); ($o[0] -shl 24) + ($o[1] -shl 16) + ($o[2] -shl 8) + $o[3] }
+    $mask = if ([int]$bits -eq 0) { [uint32]0 } else { [uint32](([uint64]4294967295 -shl (32 - [int]$bits)) -band 4294967295) }
+    ([uint32](& $toInt $Ip) -band $mask) -eq ([uint32](& $toInt $net) -band $mask)
+}
+function Resolve-IPv4([string]$Name) {
+    if (Test-IPv4 $Name) { return $Name }
+    try { $t = [Net.Dns]::GetHostAddressesAsync($Name); if ($t.Wait(5000)) { return @($t.Result | Where-Object AddressFamily -eq 'InterNetwork' | ForEach-Object { $_.ToString() })[0] } } catch { }
+    $null
+}
 
 $Peer = ''
 $ArgList = @($args | Select-Object -Skip 1)
@@ -124,7 +147,13 @@ function Get-PeerMap([string]$n) {
     $repo = $repo.Replace('{project}', $Project)
     $envMap = Merge-Map $(if ($Cfg.env) { $Cfg.env } else { [ordered]@{} }) $(if ($x.env) { $x.env } else { [ordered]@{} })
     $presets = Merge-Map $(if ($Cfg.presets) { $Cfg.presets } else { [ordered]@{} }) $(if ($x.presets) { $x.presets } else { [ordered]@{} })
-    [pscustomobject]@{ Name = $n; Ssh = $ssh; Os = $os; Repo = $repo; Build = [string]$x.build_dir; Jobs = [string]$x.cargo_jobs
+    $hostName = [string]$x.name
+    if ($hostName -and $hostName -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]*$') { Stop-Usage "peer '$n': `"name`" is a host name (letters, digits, dots, dashes): '$hostName'" }
+    $addrs = @(@($x.addresses) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    foreach ($a in $addrs) { if (-not (Test-IP $a)) { Stop-Usage "peer '$n': `"addresses`" holds IP addresses only: '$a'" } }
+    $jobs = if ($null -ne $x.jobs) { [string]$x.jobs } else { [string]$x.cargo_jobs }
+    [pscustomobject]@{ Name = $n; Ssh = $ssh; Os = $os; Repo = $repo; Build = [string]$x.build_dir; Jobs = $jobs
+        HostName = $hostName; Addrs = $addrs; AddrCache = (Join-Path $CacheDir "$n.addr"); CurAddr = ''; Tried = @()
         Back = [string]$x.back_ssh; Shell = [string]$x.shell; Allowed = (@($x.allowed_from) | Where-Object { $_ }) -join ','
         CargoTarget = $(if ($x.cargo_target_dir -eq $false) { '0' } else { '1' }); Fetch = $(if ($x.fetch_origin -eq $false) { '0' } else { '1' })
         Env = (@($envMap.Keys | ForEach-Object { "$_=$($envMap[$_])" }) -join "`n"); EnvMap = $envMap; Presets = $presets
@@ -147,26 +176,29 @@ function Test-LocalMode { $env:AGENT_BRIDGE_TEST_LOCAL -eq '1' -and $script:P.Os
 
 # Run a program with a wall-clock limit (0 = none). Its stdin is ours to write and then closed, so a child never
 # inherits this session's stdin. Code 124 means it was killed.
-function Invoke-Native([string]$Exe, [string[]]$ArgList, [int]$TimeoutSec = 0, [string]$InputText = '', [switch]$Capture) {
+function Invoke-Native([string]$Exe, [string[]]$ArgList, [int]$TimeoutSec = 0, [string]$InputText = '', [switch]$Capture, [switch]$CaptureErr) {
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
     foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = [bool]$Capture
     if ($Capture) { $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false) }
+    $psi.RedirectStandardError = [bool]$CaptureErr
     $p = [Diagnostics.Process]::Start($psi)
     $read = if ($Capture) { $p.StandardOutput.ReadToEndAsync() }
+    $readErr = if ($CaptureErr) { $p.StandardError.ReadToEndAsync() }
     try { if ($InputText) { $p.StandardInput.Write($InputText) }; $p.StandardInput.Close() } catch { }
     $killed = $false
     if (-not $p.WaitForExit($(if ($TimeoutSec -gt 0) { $TimeoutSec * 1000 } else { -1 }))) { $killed = $true; try { $p.Kill($true) } catch { } }
     $p.WaitForExit()
-    [pscustomobject]@{ Code = $(if ($killed) { 124 } else { $p.ExitCode }); Killed = $killed; Out = $(if ($Capture) { ($read.GetAwaiter().GetResult()) -replace "`r", '' } else { '' }); Reason = '' }
+    [pscustomobject]@{ Code = $(if ($killed) { 124 } else { $p.ExitCode }); Killed = $killed; Out = $(if ($Capture) { ($read.GetAwaiter().GetResult()) -replace "`r", '' } else { '' })
+        Err = $(if ($CaptureErr) { ($readErr.GetAwaiter().GetResult()) -replace "`r", '' } else { '' }); Reason = '' }
 }
 function Get-LinkReason([string]$Text) {
     $allowed = if ($P.Allowed) { $P.Allowed } else { 'the addresses in its from= and firewall rule' }
     if ($Text -match 'Host key verification failed|IDENTIFICATION HAS CHANGED') { "$Peer's host key doesn't match the pinned one. Don't remove the pin: ask the owner to confirm the fingerprint" }
     elseif ($Text -match 'Permission denied') { "$Peer refused this machine's key: this machine's address probably changed ($Peer accepts $allowed; this machine has $(Get-MyIPs))" }
-    elseif ($Text -match 'Could not resolve hostname') { "no address for '$($P.Ssh)': check the Host $($P.Ssh) block in ~/.ssh/config" }
+    elseif (Test-NameFailed $Text) { "$Peer's name doesn't resolve and no other address worked: it's off the LAN or mDNS is blocked (check the Host $($P.Ssh) block in ~/.ssh/config, the peer's `"name`" and `"addresses`")" }
     elseif ($Text -match 'Connection refused') { "$Peer is up but its SSH server isn't listening" }
     elseif ($Text -match 'Timeout, server not responding|Broken pipe|Connection reset|closed by remote host') { "the link dropped mid-command: $Peer slept, restarted or left the network" }
     elseif ($Text -match 'timed out|No route to host|Host is down|unreachable') { "$Peer doesn't answer: asleep or off, off the LAN, or its firewall drops this machine's address ($(Get-MyIPs); allowed: $allowed)" }
@@ -174,21 +206,53 @@ function Get-LinkReason([string]$Text) {
 }
 # Only failures before the login (the command never ran) are retried; "Connection reset" can come mid-command
 function Test-Transient([string]$Text) { ($Text -match 'timed out|kex_exchange_identification|Connection closed by|No route to host|unreachable|Host is down') -and ($Text -notmatch 'Timeout, server not responding') }
+function Test-NameFailed([string]$Text) { $Text -match 'Could not resolve hostname|Name or service not known|nodename nor servname|No such host is known|Temporary failure in name resolution' }
+# Where ssh goes: the address being tried (after the name failed), else the peer's "name", else the ssh config's HostName
+function Get-ConnOpts { if ($P.CurAddr) { @('-o', "HostName=$($P.CurAddr)") } elseif ($P.HostName) { @('-o', "HostName=$($P.HostName)") } else { @() } }
+# The next address to try when the name doesn't resolve: the last one that worked, then the peer's "addresses"
+function Select-NextAddr([switch]$Quiet) {
+    $cached = if (Test-Path -LiteralPath $P.AddrCache) { (([IO.File]::ReadAllText($P.AddrCache)) -split "`n")[0].Trim() } else { '' }
+    foreach ($a in @($cached) + $P.Addrs) {
+        if (-not (Test-IP $a) -or $P.Tried -contains $a) { continue }
+        $P.Tried += $a; $P.CurAddr = $a
+        if (-not $Quiet) { Say "$Peer's name didn't resolve; trying $a" }
+        return $true
+    }
+    $false
+}
+# After a call that worked: keep the address it went to (a fallback that worked at once, the name's at most hourly)
+function Save-PeerAddr {
+    try {
+        $ip = $P.CurAddr
+        if (-not $ip) {
+            if ((Test-Path -LiteralPath $P.AddrCache) -and ((Get-Date) - (Get-Item -LiteralPath $P.AddrCache).LastWriteTime).TotalMinutes -lt 60) { return }
+            $hn = (@(& $SshExe -G @(Get-ConnOpts) $P.Ssh 2>$null) | Where-Object { $_ -like 'hostname *' } | Select-Object -First 1) -replace '^hostname ', ''
+            if (-not $hn) { return }
+            $ip = Resolve-IPv4 $hn
+        }
+        if (-not $ip) { return }
+        [void](New-Item -ItemType Directory -Force $CacheDir); [IO.File]::WriteAllText($P.AddrCache, "$ip`n")
+    } catch { }
+}
 function Invoke-Ssh([string]$RemoteCmd, [string]$InputText, [int]$TimeoutSec = 90, [switch]$Capture, [switch]$Quiet) {
     $log = Join-Path $Tmp 'ssh.log'
-    for ($attempt = 0; ; $attempt++) {
+    $attempt = 0
+    while ($true) {
         [IO.File]::WriteAllText($log, '')
         if (Test-LocalMode) { $r = Invoke-Native 'bash' @('-c', $RemoteCmd) $TimeoutSec $InputText -Capture:$Capture }
         else {
             if (-not $SshExe) { Stop-Usage 'no ssh on PATH (Windows: Settings > Optional features > OpenSSH Client)' }
-            $r = Invoke-Native $SshExe ($SshOpts + @('-E', $log, $P.Ssh, $RemoteCmd)) $TimeoutSec $InputText -Capture:$Capture
+            $r = Invoke-Native $SshExe ($SshOpts + @(Get-ConnOpts) + @('-E', $log, $P.Ssh, $RemoteCmd)) $TimeoutSec $InputText -Capture:$Capture
         }
         $text = [IO.File]::ReadAllText($log)
-        if ($r.Code -eq 255 -and $attempt -eq 0 -and (Test-Transient $text)) { if (-not $Quiet) { Say "$(Get-LinkReason $text); retrying in 5 s" }; Start-Sleep -Seconds 5; continue }
+        # The name didn't resolve (or the address tried instead didn't answer): the next address, the pin still applying
+        if ($r.Code -eq 255 -and ((Test-NameFailed $text) -or ($P.CurAddr -and (Test-Transient $text))) -and (Select-NextAddr -Quiet:$Quiet)) { continue }
+        if ($r.Code -eq 255 -and $attempt -eq 0 -and (Test-Transient $text)) { $attempt = 1; if (-not $Quiet) { Say "$(Get-LinkReason $text); retrying in 5 s" }; Start-Sleep -Seconds 5; continue }
         break
     }
     if ($r.Code -eq 255) { $r.Reason = "ssh $($P.Ssh) failed: $(Get-LinkReason $text)" }
     elseif ($r.Killed) { $r.Reason = "timed out after ${TimeoutSec}s waiting for $Peer" }
+    elseif (-not (Test-LocalMode)) { Save-PeerAddr }
     if ($r.Reason -and -not $Quiet) { Say $r.Reason }
     $r
 }
@@ -196,12 +260,15 @@ function Invoke-Ssh([string]$RemoteCmd, [string]$InputText, [int]$TimeoutSec = 9
 function Invoke-Scp([string]$From, [string]$To, [int]$TimeoutSec = 600) {
     if (Test-LocalMode) { Copy-Item -LiteralPath ($From -replace '^@:', '') -Destination ($To -replace '^@:', '') -Force; return 0 }
     $From = $From -replace '^@:', "$($P.Ssh):"; $To = $To -replace '^@:', "$($P.Ssh):"
-    for ($attempt = 0; ; $attempt++) {
-        $r = Invoke-Native $ScpExe (@('-q') + $SshOpts + @($From, $To)) $TimeoutSec
-        if ($r.Code -ne 0 -and -not $r.Killed -and $attempt -eq 0) { Start-Sleep -Seconds 5; continue }
+    $attempt = 0
+    while ($true) {
+        $r = Invoke-Native $ScpExe (@('-q') + $SshOpts + @(Get-ConnOpts) + @($From, $To)) $TimeoutSec -CaptureErr
+        if ($r.Code -ne 0 -and -not $r.Killed -and ((Test-NameFailed $r.Err) -or ($P.CurAddr -and (Test-Transient $r.Err))) -and (Select-NextAddr)) { continue }
+        if ($r.Code -ne 0 -and -not $r.Killed -and $attempt -eq 0) { $attempt = 1; Start-Sleep -Seconds 5; continue }
         break
     }
-    if ($r.Killed) { Say "copying timed out after ${TimeoutSec}s" } elseif ($r.Code) { Say "copying $From failed (exit $($r.Code))" }
+    $why = if ($r.Err.Trim()) { ': ' + (Get-LinkReason $r.Err) } else { '' }
+    if ($r.Killed) { Say "copying timed out after ${TimeoutSec}s" } elseif ($r.Code) { Say "copying $From failed (exit $($r.Code))$why" }
     $r.Code
 }
 
@@ -239,7 +306,7 @@ printf "%s" "$b64" | base64 --decode > "$bridge/inbox/.tmp-$id" && mv -f "$bridg
 # Run one operation of lib/peer/<os> on the peer
 function Invoke-PeerOp([string]$Op, [System.Collections.Specialized.OrderedDictionary]$Vars = [ordered]@{}, [int]$Timeout = 90, [switch]$Capture, [switch]$Quiet) {
     $all = [ordered]@{ AB_REPO = $P.Repo; AB_ORIGIN = $Self; AB_PEER = $Peer; AB_NAME = $script:Name; AB_SESSION = $Session; AB_SHELL = $P.Shell
-        AB_BUILD_ROOT = $P.Build; AB_CARGO_JOBS = $P.Jobs; AB_CARGO_TARGET = $P.CargoTarget; AB_FETCH = $P.Fetch; AB_ENV_B64 = (B64 $P.Env)
+        AB_BUILD_ROOT = $P.Build; AB_JOBS = $P.Jobs; AB_CARGO_TARGET = $P.CargoTarget; AB_FETCH = $P.Fetch; AB_ENV_B64 = (B64 $P.Env)
         AB_BACK_SSH = $P.Back; AB_BACK_RECV = $(if ($P.Back) { Get-BackRecv } else { '' }); AB_FORCE = $(if ($Opt.force) { '1' } else { '' }) }
     foreach ($k in $Vars.Keys) { $all[$k] = [string]$Vars[$k] }
     $sb = [Text.StringBuilder]::new()
@@ -339,14 +406,14 @@ function Send-Msg([string]$Kind, [string]$To, [string]$Text, [string]$ReplyTo) {
 # --- Options ---
 $Opt = @{ c = @(); preset = @(); expect = @(); f = $null; failfast = $false; step = ''; bg = $false; n = 40; follow = $false; timeout = 0
     apply = $false; force = $false; request = $false; kind = ''; subject = ''; replyto = ''; job = ''; branch = ''; json = $false; unread = $false
-    to = ''; pull = $false; once = $false; new = $false; interval = 15; all = $false; set = $null; clear = $false; staledays = 7
+    to = ''; pull = $false; once = $false; new = $false; interval = 15; all = $false; set = $null; clear = $false; dryrun = $false; staledays = 7
     value = ''; lcov = ''; maxdrop = '2'; peer = '' }
 $Pos = @()
 $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' = 'step'; '-f' = 'f'; '-n' = 'n'; '--timeout' = 'timeout'; '--kind' = 'kind'
     '--subject' = 'subject'; '--reply-to' = 'replyto'; '--job' = 'job'; '--branch' = 'branch'; '--to' = 'to'; '--interval' = 'interval'; '--set' = 'set'
     '--stale-days' = 'staledays'; '--value' = 'value'; '--lcov' = 'lcov'; '--max-drop' = 'maxdrop'; '--peer' = 'peer' }
 $flags = @{ '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
-    '--unread' = 'unread'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear' }
+    '--unread' = 'unread'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun' }
 $rc = 0
 try {
     for ($i = 0; $i -lt $ArgList.Count; $i++) {
@@ -380,12 +447,26 @@ try {
         $parts -join "`n"
     }
     function Assert-Expect { foreach ($e in $Opt.expect) { if ($e -notmatch '^(@build/)?[A-Za-z0-9._][A-Za-z0-9._/-]*$' -or $e -match '(^|/)(\.\.?|\.git)(/|$)' -or $e.EndsWith('/')) { Stop-Usage "--expect takes a plain relative path (in the worktree, or @build/<path>), without '..' or '.git': '$e'" } } }
+    # What a bundle for $Sha leaves out: each HAVE commit the peer listed that this machine knows too. Covered: the peer
+    # already has $Sha, so no bundle is needed.
+    function Get-BundleCut([string]$Sha, [string]$Out) {
+        $ex = @(); $cov = (Get-KV HAVE_SHA $Out) -eq '1'
+        foreach ($m in [regex]::Matches($Out, '(?m)^HAVE ([0-9a-f]{40,64})\s*$')) {
+            $h = $m.Groups[1].Value
+            if (-not (Test-HaveCommit $h)) { continue }
+            $ex += "^$h"
+            git -C $Here merge-base --is-ancestor $Sha $h 2>$null
+            if ($LASTEXITCODE -eq 0) { $cov = $true }
+        }
+        $global:LASTEXITCODE = 0
+        [pscustomobject]@{ Exclude = $ex; Covered = $cov }
+    }
     function Test-HaveCommit([string]$c) { if (-not $c -or $c -eq 'none') { return $false }; git -C $Here cat-file -e "$c^{commit}" 2>$null; $ok = -not $LASTEXITCODE; $global:LASTEXITCODE = 0; $ok }
     # Windows ssh.exe hangs when it runs inside an sshd session (seen in practice): fail fast instead
     $localOnly = $Command -in 'read', 'archive', 'config' -or ($Command -eq 'inbox' -and -not $Opt.pull) -or
         ($Command -eq 'status' -and ($null -ne $Opt.set -or $Opt.clear)) -or ($Command -eq 'guard' -and -not $Opt.job)
     if ($OnWindows -and $env:SSH_CONNECTION -and -not $localOnly) {
-        Say "this PowerShell runs inside an SSH session to this PC, where Windows ssh can't reach other machines (it hangs). Run agent-bridge from a normal session, or from the other machine as a job (jobs start outside the SSH session)."
+        Say "this PowerShell runs inside an SSH session to this Windows machine, where Windows ssh can't reach other machines (it hangs). Run agent-bridge from a normal session, or from the other machine as a job (jobs start outside the SSH session)."
         throw [System.Management.Automation.HaltCommandException]::new('inside ssh')
     }
 
@@ -403,7 +484,7 @@ try {
             $hn = $P.Ssh; $port = 22
             if (Test-LocalMode) { 'ok    test mode: the peer is this machine' }
             else {
-                $sshCfg = @(& $SshExe -G $P.Ssh 2>$null)
+                $sshCfg = @(& $SshExe -G @(Get-ConnOpts) $P.Ssh 2>$null)
                 $hn = ($sshCfg | Where-Object { $_ -like 'hostname *' } | Select-Object -First 1) -replace '^hostname ', ''
                 $user = ($sshCfg | Where-Object { $_ -like 'user *' } | Select-Object -First 1) -replace '^user ', ''
                 $pl = ($sshCfg | Where-Object { $_ -like 'port *' } | Select-Object -First 1) -replace '^port ', ''; if ($pl) { $port = [int]$pl }
@@ -412,9 +493,21 @@ try {
                 if ($idf -and (Test-Path -LiteralPath $idf)) { "ok    key file: $idf" } else { "FAIL  key file missing: $idf"; $fails++ }
                 if ($sshCfg -contains 'stricthostkeychecking true' -or $sshCfg -contains 'stricthostkeychecking yes') { 'ok    host key pinned (StrictHostKeyChecking yes)' } else { "warn  StrictHostKeyChecking isn't yes for $($P.Ssh): pin the host key once the owner confirmed its fingerprint" }
                 if ($sshCfg -contains 'forwardagent yes') { "FAIL  ForwardAgent is on for $($P.Ssh): turn it off"; $fails++ }
+                if (-not (Test-IP $hn) -or $P.Addrs) {
+                    $alias = ($sshCfg | Where-Object { $_ -like 'hostkeyalias *' } | Select-Object -First 1) -replace '^hostkeyalias ', ''
+                    if ($alias) { "ok    host key pinned under the alias $alias, so a new address keeps the pin" }
+                    else { "warn  $($P.Ssh) is reached by name ($hn) or by fallback addresses, but its host key isn't pinned under an alias: add 'HostKeyAlias $($P.Ssh)' to its ssh config (and pin the key under that name), or a new address fails the host-key check" }
+                }
+                $cached = if (Test-Path -LiteralPath $P.AddrCache) { (([IO.File]::ReadAllText($P.AddrCache)) -split "`n")[0].Trim() } else { '' }
+                if (-not (Test-IP $hn)) {
+                    $rip = Resolve-IPv4 $hn
+                    if ($rip) { "ok    $hn resolves to $rip$(if ($cached) { " (last address that worked: $cached)" })" }
+                    elseif (Select-NextAddr -Quiet) { "warn  $hn doesn't resolve (mDNS or DNS); trying $($P.CurAddr) (the last address that worked, then `"addresses`")"; $hn = $P.CurAddr }
+                    else { "FAIL  $hn doesn't resolve, and no address has worked yet and none is configured (`"addresses`"): $Peer is off the LAN, or mDNS is blocked"; $fails++ }
+                }
                 $ips = Get-MyIPs
                 if ($P.Allowed) {
-                    $hit = @($P.Allowed -split ',' | Where-Object { ",$ips," -like "*,$_,*" })
+                    $hit = @(foreach ($e in ($P.Allowed -split ',')) { foreach ($m in ($ips -split ',')) { if (Test-InNet $m $e) { $m } } })
                     if ($hit) { "ok    this machine's addresses: $ips ($Peer accepts $($P.Allowed))" } else { "FAIL  this machine's addresses ($ips) aren't the ones $Peer accepts ($($P.Allowed)): the owner updates the peer's firewall rule and from= (README, Troubleshooting)"; $fails++ }
                 } else { "warn  no `"allowed_from`" for ${Peer}: doctor can't tell whether your address is one it accepts (this machine has $ips)" }
             }
@@ -462,12 +555,9 @@ try {
             $ref = if ($Pos.Count -gt 1) { [string]$Pos[1] } else { 'HEAD' }
             $sha = "$(git -C $Here rev-parse --verify "$ref^{commit}" 2>$null)".Trim()
             if ($LASTEXITCODE -or -not $sha) { Stop-Usage "no such commit: $ref" }
-            $env:GIT_TERMINAL_PROMPT = '0'
-            if ($Cfg.fetch_origin -ne $false) { [void](Invoke-Native 'git' @('-C', $Here, 'fetch', '-q', 'origin') 60) }
-            $baseRef = if ($Cfg.sync_base) { [string]$Cfg.sync_base } else { "$(git -C $Here rev-parse --abbrev-ref origin/HEAD 2>$null)" }
-            if (-not $baseRef -or $baseRef -eq 'origin/HEAD') { $baseRef = 'origin/main' }
-            $base = "$(git -C $Here merge-base $baseRef $sha 2>$null)".Trim(); $global:LASTEXITCODE = 0
-            $r = Invoke-PeerOp sync_prep ([ordered]@{ AB_SHA = $sha; AB_BASE = $base }) 240 -Capture
+            # The peer lists the commits it has (HAVE lines); the bundle is cut against those, since a peer often can't
+            # fetch from the remote itself
+            $r = Invoke-PeerOp sync_prep ([ordered]@{ AB_SHA = $sha }) 240 -Capture
             if ($r.Code) { $rc = $r.Code; break }
             $wtHead = Get-KV WT_HEAD $r.Out; $wtAhead = Get-KV WT_AHEAD $r.Out; $wtDirty = Get-KV WT_DIRTY $r.Out
             if ($wtDirty -and $wtDirty -ne '0') { Stop-Usage "the job worktree on $Peer has $wtDirty uncommitted change(s): commit them there and fetch, or done $Name --force" }
@@ -480,9 +570,9 @@ try {
             $script:TmpRef = "refs/agent-bridge/sync-$Peer-$Name"
             git -C $Here update-ref $script:TmpRef $sha
             $bundle = Join-Path $Tmp 'sync.bundle'; $send = $true
-            if ((Get-KV HAVE_SHA $r.Out) -eq '1') { $send = $false; "No bundle needed: $Peer has $($sha.Substring(0, 12)) already." }
-            elseif ((Get-KV HAVE_BASE $r.Out) -eq '1') { git -C $Here bundle create -q $bundle "$base..$($script:TmpRef)" }
-            else { git -C $Here bundle create -q $bundle $script:TmpRef }
+            $cut = Get-BundleCut $sha $r.Out
+            if ($cut.Covered) { $send = $false; "No bundle needed: $Peer has $($sha.Substring(0, 12)) already." }
+            else { git -C $Here bundle create -q $bundle $script:TmpRef @($cut.Exclude); if ($LASTEXITCODE) { Stop-Usage 'git bundle create failed' } }
             if ($send) {
                 $rc = Invoke-Scp $bundle "@:$($P.ScpRepo)/.claude/agent-bridge/bundles/$Self-$Name.bundle"
                 if ($rc) { break }
@@ -490,6 +580,59 @@ try {
             }
             $Opt.force = $forcePeer
             $rc = (Invoke-PeerOp sync ([ordered]@{ AB_SHA = $sha; AB_TMPREF = $script:TmpRef }) 300).Code
+        }
+        'update-checkout' {
+            # The peer owner's own checkout, brought up to the remote's default branch. The peer often can't fetch from
+            # the remote over SSH (credential helpers and keychains can need the owner's desktop session), so this
+            # machine fetches and sends what the peer lacks. The peer's origin/<branch> only moves forward; its <branch>
+            # is only fast-forwarded, and only when it's checked out with no uncommitted changes to tracked files.
+            Select-Peer
+            if ($Cfg.fetch_origin -ne $false) {
+                $gitExe = (Get-Command git -CommandType Application | Select-Object -First 1).Source
+                $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
+                $f = Invoke-Native $gitExe @('-C', $Here, 'fetch', '-q', 'origin') 120 -CaptureErr
+                Remove-Item Env:GIT_TERMINAL_PROMPT, Env:GCM_INTERACTIVE -ErrorAction SilentlyContinue
+                if ($f.Code) { Say "this machine couldn't fetch origin ($(if ($f.Killed) { 'timed out' } else { (($f.Err.Trim() -split "`n")[-1]).Trim() })); using its origin as it is" }
+            }
+            $br = [string]$Cfg.default_branch
+            if (-not $br) { $br = "$(git -C $Here rev-parse --abbrev-ref origin/HEAD 2>$null)".Trim() -replace '^origin/', '' }
+            if (-not $br -or $br -eq 'HEAD') { $br = ''; foreach ($b in 'main', 'master') { git -C $Here rev-parse -q --verify "refs/remotes/origin/$b" 2>$null | Out-Null; if (-not $LASTEXITCODE) { $br = $b; break } } }
+            $global:LASTEXITCODE = 0
+            if ($br -notmatch '^[A-Za-z0-9._/-]+$') { Stop-Usage 'no default branch for origin here (set "default_branch" in the config)' }
+            $sha = "$(git -C $Here rev-parse -q --verify "refs/remotes/origin/$br^{commit}" 2>$null)".Trim()
+            if (-not $sha) { Stop-Usage "this machine has no origin/$br" }
+            $short = "$(git -C $Here log -1 --format='%h %cs' $sha)".Trim()
+            $r = Invoke-PeerOp checkout_prep ([ordered]@{ AB_BRANCH = $br }) 60 -Capture
+            if ($r.Code) { $rc = $r.Code; break }
+            $pOrigin = Get-KV ORIGIN $r.Out; $pBranch = Get-KV BRANCH $r.Out; $pHead = Get-KV HEADSHA $r.Out; $pDirty = [int](Get-KV DIRTY $r.Out)
+            function Test-Anc([string]$a, [string]$b) { if (-not (Test-HaveCommit $a)) { return $false }; git -C $Here merge-base --is-ancestor $a $b 2>$null; $ok = $LASTEXITCODE -eq 0; $global:LASTEXITCODE = 0; $ok }
+            function Get-Short([string]$h) { if ($h.Length -ge 9) { $h.Substring(0, 9) } else { $h } }
+            $cut = Get-BundleCut $sha $r.Out
+            if ($Opt.dryrun) {
+                "This machine's origin/${br}: $short"
+                if ($pOrigin -eq $sha) { "origin/$br on ${Peer}: already there" }
+                elseif ($pOrigin -eq 'none' -or (Test-Anc $pOrigin $sha)) { "origin/$br on ${Peer}: would move $(Get-Short $pOrigin) -> $(Get-Short $sha)" }
+                else { "origin/$br on ${Peer}: would stay at $(Get-Short $pOrigin) (it has commits this machine's origin/$br doesn't)" }
+                if ($cut.Covered) { "Bundle: none needed ($Peer has the commit)." } else { "Bundle: $(git -C $Here rev-list --count $sha @($cut.Exclude)) commit(s) $Peer lacks." }
+                if ($pBranch -ne $br) { "The checkout on ${Peer}: would stay as it is (on '$(if ($pBranch) { $pBranch } else { 'a detached HEAD' })', not $br)" }
+                elseif ($pDirty) { "The checkout on ${Peer}: would stay as it is ($pDirty uncommitted change(s))" }
+                elseif ($pHead -eq $sha) { "The checkout on ${Peer}: $br already at $short" }
+                elseif (Test-Anc $pHead $sha) { "The checkout on ${Peer}: $br would fast-forward $(Get-Short $pHead) -> $(Get-Short $sha)" }
+                else { "The checkout on ${Peer}: would stay as it is (its $br has commits that aren't on origin/$br)" }
+                '(Dry run: nothing sent or changed.)'
+                break
+            }
+            $script:TmpRef = "refs/agent-bridge/checkout-$Peer"
+            git -C $Here update-ref $script:TmpRef $sha
+            if (-not $cut.Covered) {
+                $bundle = Join-Path $Tmp 'checkout.bundle'
+                git -C $Here bundle create -q $bundle $script:TmpRef @($cut.Exclude)
+                if ($LASTEXITCODE) { Stop-Usage 'git bundle create failed' }
+                $rc = Invoke-Scp $bundle "@:$($P.ScpRepo)/.claude/agent-bridge/bundles/$Self-checkout.bundle"
+                if ($rc) { break }
+                "Sent a bundle ($([Math]::Ceiling((Get-Item $bundle).Length / 1KB)) KB)."
+            }
+            $rc = (Invoke-PeerOp checkout_update ([ordered]@{ AB_SHA = $sha; AB_TMPREF = $script:TmpRef; AB_BRANCH = $br }) 300).Code
         }
         'job' {
             Select-Peer; Test-JobName $Name; Assert-Expect
@@ -723,7 +866,7 @@ try {
             "default peer: $(if ($env:AGENT_BRIDGE_PEER) { $env:AGENT_BRIDGE_PEER } else { $Cfg.default_peer })"
             foreach ($n in @($Peers.Keys)) {
                 $x = Get-PeerMap $n
-                "peer ${n}: os=$($x.Os) ssh=$($x.Ssh) repo=$($x.Repo) build=$(if ($x.Build) { $x.Build } else { '<repo>/.claude/agent-bridge/build' }) cargo_jobs=$(if ($x.Jobs) { $x.Jobs } else { '-' }) back_ssh=$(if ($x.Back) { $x.Back } else { '-' }) allowed_from=$(if ($x.Allowed) { $x.Allowed } else { '-' })"
+                "peer ${n}: os=$($x.Os) ssh=$($x.Ssh)$(if ($x.HostName) { " name=$($x.HostName)" })$(if ($x.Addrs) { " addresses=$($x.Addrs -join ',')" }) repo=$($x.Repo) build=$(if ($x.Build) { $x.Build } else { '<repo>/.claude/agent-bridge/build' }) jobs=$(if ($x.Jobs) { $x.Jobs } else { '-' }) back_ssh=$(if ($x.Back) { $x.Back } else { '-' }) allowed_from=$(if ($x.Allowed) { $x.Allowed } else { '-' })"
                 if ($x.Presets.Count) { "  presets: $(@($x.Presets.Keys) -join ', ')" }
                 if ($x.EnvMap.Count) { "  env: $(@($x.EnvMap.Keys) -join ' ')" }
             }

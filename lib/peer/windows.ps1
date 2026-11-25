@@ -7,7 +7,9 @@
 # the project ($AB_REPO): job worktrees in .claude/worktrees/bridge-<origin>-<job> on branch bridge/<origin>/<job>-wt
 # (base bridge/<origin>/<job>), each marked with an "agent-bridge-job" file in its own git dir; build folders
 # bridge-<origin>-<job>; job logs and messages in .claude/agent-bridge/. The owner's checkout (its branch, index and
-# working tree) is never touched, and nothing without the bridge-<origin>- prefix is ever removed.
+# working tree) is never touched, and nothing without the bridge-<origin>- prefix is ever removed. The one exception is
+# checkout_update (the client's update-checkout): it moves origin/<branch> forward and fast-forwards <branch> when
+# that branch is checked out with no uncommitted changes to tracked files, and otherwise changes nothing.
 # The same operations, variables and output formats as lib/peer/posix.sh.
 $ProgressPreference = 'SilentlyContinue'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
@@ -219,7 +221,7 @@ function Op-JobStart {
     $job = [ordered]@{ name = $Name; origin = $Pfx; peer = $AB_PEER; wt = $wt; build = (Get-BuildDir $Name); bridge = $Bridge
         bg = ($AB_BG -eq '1'); session = $AB_SESSION; reply_to = $AB_REPLY_TO; fail_fast = ($AB_FAIL_FAST -eq '1')
         back_ssh = $AB_BACK_SSH; back_recv = $AB_BACK_RECV; steps = @($steps | ForEach-Object Id); env = $envMap
-        cargo_target = ($AB_CARGO_TARGET -ne '0'); cargo_jobs = $AB_CARGO_JOBS; started = (Get-Date -Format o)
+        cargo_target = ($AB_CARGO_TARGET -ne '0'); jobs = $AB_JOBS; started = (Get-Date -Format o)
         expect = @((Get-Unb64 $AB_EXPECT_B64) -split "`n" | Where-Object { $_ }) }
     [IO.File]::WriteAllText("$jd/job.json", ($job | ConvertTo-Json -Depth 4))
     [IO.File]::WriteAllText("$jd/origin", $Pfx)
@@ -276,7 +278,7 @@ function Op-Doctor {
     $shell = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction SilentlyContinue).DefaultShell
     if ($shell -like '*pwsh*') { Say ok "sshd's default shell: $shell" } else { Say warn "sshd's default shell isn't pwsh ($shell); setup/enable-ssh-windows.ps1 sets it" }
     $commit = Get-CimInstance Win32_OperatingSystem
-    Say ok "commit limit $(Gb ($commit.TotalVirtualMemorySize * 1KB)) GB, $([Environment]::ProcessorCount) threads (cap parallel builds with cargo_jobs if you see os error 1455)"
+    Say ok "commit limit $(Gb ($commit.TotalVirtualMemorySize * 1KB)) GB, $([Environment]::ProcessorCount) threads (if builds fail with os error 1455, the commit limit ran out: cap parallel jobs with `"jobs`" in the peer config)"
     $st = powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 2>$null | Select-String 'Current AC' | ForEach-Object { [Convert]::ToInt32(($_.Line -split ':')[1].Trim(), 16) }
     $hi = powercfg /query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 2>$null | Select-String 'Current AC' | ForEach-Object { [Convert]::ToInt32(($_.Line -split ':')[1].Trim(), 16) }
     foreach ($x in @(@('sleeps', $st), @('hibernates', $hi))) { if ($x[1]) { Say warn "$AB_PEER $($x[0]) after $([int]($x[1] / 60)) min idle (on AC); jobs keep it awake while they run, but between jobs it may be unreachable" } }
@@ -338,9 +340,60 @@ function Op-SyncPrep {
         }
     }
     git -C $Repo cat-file -e "$AB_SHA^{commit}" 2>$null; "HAVE_SHA=$(if ($LASTEXITCODE) { 0 } else { 1 })"
-    $hb = 0; if ($AB_BASE) { git -C $Repo cat-file -e "$AB_BASE^{commit}" 2>$null; if (-not $LASTEXITCODE) { $hb = 1 } }
-    "HAVE_BASE=$hb"
+    Get-Have 'HEAD', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master', 'refs/heads/main', 'refs/heads/master', "refs/heads/$(Get-Br $Name)", "refs/heads/$(Get-Br $Name)-wt"
     Get-WtReport
+}
+# HAVE <commit> for each of these refs that exists here, once each: what the client cuts its bundles against
+function Get-Have([string[]]$Refs) {
+    $seen = @{}
+    foreach ($r in $Refs) {
+        $h = "$(git -C $Repo rev-parse -q --verify "$r^{commit}" 2>$null)".Trim()
+        if ($h -and -not $seen.ContainsKey($h)) { $seen[$h] = 1; "HAVE $h" }
+    }
+    $global:LASTEXITCODE = 0
+}
+
+# update-checkout: the owner's checkout as it is, then (with the client's bundle) origin/<branch> forward and a
+# fast-forward of <branch> to the commit the client sent, only when it's checked out and clean
+function Assert-Branch { if ($AB_BRANCH -notmatch '^[A-Za-z0-9._/-]+$' -or $AB_BRANCH.StartsWith('-') -or $AB_BRANCH.Contains('..')) { Fail "not a branch name: '$AB_BRANCH'" } }
+function Op-CheckoutPrep {
+    Assert-Repo; Assert-Branch; Initialize-Bridge
+    Remove-Item -LiteralPath "$Bridge/bundles/$Pfx-checkout.bundle" -ErrorAction SilentlyContinue
+    Get-Have "refs/remotes/origin/$AB_BRANCH", "refs/heads/$AB_BRANCH", 'HEAD'
+    $o = "$(git -C $Repo rev-parse -q --verify "refs/remotes/origin/$AB_BRANCH^{commit}" 2>$null)".Trim(); "ORIGIN=$(if ($o) { $o } else { 'none' })"
+    "BRANCH=$("$(git -C $Repo symbolic-ref -q --short HEAD 2>$null)".Trim())"
+    $h = "$(git -C $Repo rev-parse -q --verify HEAD 2>$null)".Trim(); "HEADSHA=$(if ($h) { $h } else { 'none' })"
+    "DIRTY=$(@(git -C $Repo status --porcelain --untracked-files=no 2>$null).Count)"
+    $global:LASTEXITCODE = 0
+}
+function Op-CheckoutUpdate {
+    Assert-Repo; Assert-Branch
+    $b = "$Bridge/bundles/$Pfx-checkout.bundle"; $o = "refs/remotes/origin/$AB_BRANCH"
+    if (Test-Path -LiteralPath $b) {
+        git -C $Repo fetch -q $b $AB_TMPREF
+        $c = $LASTEXITCODE; Remove-Item -LiteralPath $b
+        if ($c) { Fail 'git fetch from the bundle failed' }
+    }
+    git -C $Repo cat-file -e "$AB_SHA^{commit}" 2>$null
+    if ($LASTEXITCODE) { Fail "$AB_PEER doesn't have $AB_SHA" }
+    $cur = "$(git -C $Repo rev-parse -q --verify "$o^{commit}" 2>$null)".Trim(); $global:LASTEXITCODE = 0
+    $fwd = -not $cur
+    if ($cur -and $cur -ne $AB_SHA) { git -C $Repo merge-base --is-ancestor $cur $AB_SHA; $fwd = -not $LASTEXITCODE }
+    if ($cur -eq $AB_SHA) { }
+    elseif ($fwd) { git -C $Repo update-ref -m "agent-bridge update-checkout from $Pfx" $o $AB_SHA "$cur"; if ($LASTEXITCODE) { Fail "couldn't update origin/$AB_BRANCH" } }
+    else { "origin/$AB_BRANCH on $AB_PEER stays at $($cur.Substring(0, 9)): it has commits that the client's origin/$AB_BRANCH doesn't." }
+    "origin/$AB_BRANCH on ${AB_PEER}: $(git -C $Repo log --oneline -1 $o)"
+    $br = "$(git -C $Repo symbolic-ref -q --short HEAD 2>$null)".Trim()
+    $dirty = @(git -C $Repo --no-optional-locks status --porcelain --untracked-files=no).Count
+    $global:LASTEXITCODE = 0
+    if ($br -ne $AB_BRANCH) { "Left as it is: the checkout is on '$(if ($br) { $br } else { 'a detached HEAD' })', not $AB_BRANCH (merge origin/$AB_BRANCH there when ready)."; return }
+    if ($dirty) { "Left as it is: $dirty uncommitted change(s) in the checkout (update once they're committed or set aside)."; return }
+    if ("$(git -C $Repo rev-parse HEAD)" -eq $AB_SHA) { "The checkout's $AB_BRANCH is already at $(git -C $Repo log --oneline -1)"; return }
+    git -C $Repo merge-base --is-ancestor HEAD $AB_SHA
+    if ($LASTEXITCODE) { $global:LASTEXITCODE = 0; "Left as it is: the checkout's $AB_BRANCH has commits that aren't on the client's origin/$AB_BRANCH (merge by hand)."; return }
+    git -C $Repo merge -q --ff-only $AB_SHA
+    if ($LASTEXITCODE) { Fail 'git merge --ff-only failed (an untracked file in the way?)' }
+    "The checkout's $AB_BRANCH is now $(git -C $Repo log --oneline -1)"
 }
 
 function Op-Sync {
@@ -360,7 +413,7 @@ function Op-Sync {
     if (Test-Path -LiteralPath $b) {
         git -C $Repo fetch -q --force $b "${AB_TMPREF}:refs/heads/$(Get-Br $Name)"
         $c = $LASTEXITCODE; Remove-Item -LiteralPath $b
-        if ($c) { Fail "git fetch from the bundle failed (does $AB_PEER lack the commits it builds on? agent-bridge $AB_PEER run -c 'git fetch origin')" }
+        if ($c) { Fail "git fetch from the bundle failed ($AB_PEER lacks a commit it was cut against; sync again)" }
     } else {
         git -C $Repo branch -f (Get-Br $Name) $AB_SHA 2>$null
         if ($LASTEXITCODE) { Fail "$AB_PEER doesn't have $AB_SHA" }
@@ -533,6 +586,7 @@ function Op-Confirm {
 
 function Invoke-AbOp([string]$Op) {
     $map = @{ check = 'Op-Check'; doctor = 'Op-Doctor'; status = 'Op-Status'; sync_prep = 'Op-SyncPrep'; sync = 'Op-Sync'
+        checkout_prep = 'Op-CheckoutPrep'; checkout_update = 'Op-CheckoutUpdate'
         job_start = 'Op-JobStart'; logs = 'Op-Logs'; wait = 'Op-Wait'; stop = 'Op-Stop'; ls = 'Op-Ls'; fetch_prep = 'Op-FetchPrep'
         rm_bundles = 'Op-RmBundles'; remove = 'Op-Remove'; locate = 'Op-Locate'; result = 'Op-Result'; clean_scan = 'Op-CleanScan'; sweep = 'Op-Sweep'; run = 'Op-Run'
         exchange = 'Op-Exchange'; confirm = 'Op-Confirm' }

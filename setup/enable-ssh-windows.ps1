@@ -3,24 +3,29 @@
 
 <#
 .SYNOPSIS
-  Lets the agent-bridge client on another machine reach this Windows PC over SSH. Run it in PowerShell as
-  Administrator on the PC. Safe to run again (for example with new source addresses).
+  Lets the agent-bridge client on another machine reach this Windows machine over SSH. Run it in PowerShell as
+  Administrator here. Safe to run again (for example with new source addresses).
 
 .DESCRIPTION
   Installs OpenSSH Server and hardens it: key only, this one user only, no forwarding or tunnels of any kind. It allows
   the other machine's one public key, usable only from the given source addresses (from="..."), and a firewall rule
   for the SSH port from those addresses only (the installer's any-address rule is turned off). PowerShell 7 becomes
-  the SSH shell. At the end it prints the user, this PC's addresses and the host key fingerprint, which the owner
+  the SSH shell. At the end it prints the user, this machine's addresses and the host key fingerprint, which the owner
   checks before the other machine pins it.
 
   Run again with new -SourceIPs, it replaces the key's line (an old from= is never kept) and the firewall rule's
-  addresses. Nothing else on the PC is changed.
+  addresses. Nothing else here is changed.
+
+  -SourceIPs takes addresses (192.0.2.10) or networks (192.0.2.0/24): a network lets a client that moves between
+  Wi-Fi, a cable and new DHCP leases keep working. Which addresses to allow is the owner's decision, never an agent's.
 
   To undo: Disable-NetFirewallRule -Name agent-bridge-ssh (or Remove-NetFirewallRule), remove the key's line from the
   authorized_keys file it names, and remove the "agent-bridge" block at the top of sshd_config; or stop sshd.
 
 .EXAMPLE
   pwsh -ExecutionPolicy Bypass -File .\enable-ssh-windows.ps1 -SourceIPs 192.0.2.10,192.0.2.11 -PubKey 'ssh-ed25519 AAAA... agent-bridge'
+.EXAMPLE
+  pwsh -ExecutionPolicy Bypass -File .\enable-ssh-windows.ps1 -SourceIPs 192.0.2.0/24 -PubKey 'ssh-ed25519 AAAA... agent-bridge'
 #>
 param(
     [Parameter(Mandatory)][string[]]$SourceIPs,
@@ -31,7 +36,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this in an elevated PowerShell (Run as administrator).' }
-foreach ($ip in $SourceIPs) { if (-not [Net.IPAddress]::TryParse($ip, [ref]$null)) { throw "Not an IP address: $ip" } }
+foreach ($ip in $SourceIPs) {
+    $a, $bits = $ip -split '/', 2
+    $okBits = ($null -eq $bits) -or ($bits -match '^\d{1,3}$' -and [int]$bits -le $(if ($a -match ':') { 128 } else { 32 }))
+    if (-not [Net.IPAddress]::TryParse($a, [ref]$null) -or -not $okBits) { throw "Not an IP address or network (address/prefix): $ip" }
+}
 $keyBody = ($PubKey -split ' ')[1]
 
 # 1. OpenSSH Server

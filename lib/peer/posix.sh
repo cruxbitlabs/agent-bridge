@@ -7,10 +7,12 @@
 # project ($AB_REPO): job worktrees in .claude/worktrees/bridge-<origin>-<job> on branch bridge/<origin>/<job>-wt (base
 # bridge/<origin>/<job>), each marked with an "agent-bridge-job" file in its own git dir; build folders
 # bridge-<origin>-<job>; job logs and messages in .claude/agent-bridge/. The owner's checkout (its branch, index and
-# working tree) is never touched, and nothing without the bridge-<origin>- prefix is ever removed.
+# working tree) is never touched, and nothing without the bridge-<origin>- prefix is ever removed. The one exception is
+# checkout_update (the client's update-checkout): it moves origin/<branch> forward and fast-forwards <branch> when
+# that branch is checked out with no uncommitted changes to tracked files, and otherwise changes nothing.
 #
 # Variables: AB_REPO AB_ORIGIN (the client machine's name, the job prefix) AB_PEER (this machine's name, as the client
-# knows it) AB_NAME (job) AB_SESSION AB_SHELL AB_BUILD_ROOT AB_CARGO_JOBS AB_CARGO_TARGET AB_ENV_B64 AB_BACK_SSH
+# knows it) AB_NAME (job) AB_SESSION AB_SHELL AB_BUILD_ROOT AB_JOBS AB_CARGO_TARGET AB_ENV_B64 AB_BACK_SSH
 # AB_BACK_RECV AB_ROOT_COMMIT, and per operation the ones named there.
 set -o pipefail
 shopt -s nullglob
@@ -223,7 +225,7 @@ op_job_start() {
   {
     printf 'export AGENT_BRIDGE_JOB=%q AGENT_BRIDGE_BUILD_DIR=%q\n' "bridge-$pfx-$name" "$(bd_of "$name")"
     [ "${AB_CARGO_TARGET:-1}" = 1 ] && printf 'export CARGO_TARGET_DIR=%q\n' "$(bd_of "$name")"
-    [ -z "${AB_CARGO_JOBS:-}" ] || printf 'export CARGO_BUILD_JOBS=%q\n' "$AB_CARGO_JOBS"
+    [ -z "${AB_JOBS:-}" ] || printf 'export AGENT_BRIDGE_JOBS=%q CARGO_BUILD_JOBS=%q\n' "$AB_JOBS" "$AB_JOBS"
     ab_unb64 "${AB_ENV_B64:-}" | while IFS= read -r kv || [ -n "$kv" ]; do
       k="${kv%%=*}"
       case $k in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
@@ -341,8 +343,59 @@ op_sync_prep() {
   rm -f "$bridge/bundles/$pfx-$name.bundle"
   [ "${AB_FETCH:-1}" = 1 ] && git -C "$repo" remote get-url origin > /dev/null 2>&1 && ab_limit 120 git -C "$repo" fetch -q origin > /dev/null 2>&1
   git -C "$repo" cat-file -e "$AB_SHA^{commit}" 2>/dev/null && echo HAVE_SHA=1 || echo HAVE_SHA=0
-  [ -n "${AB_BASE:-}" ] && git -C "$repo" cat-file -e "$AB_BASE^{commit}" 2>/dev/null && echo HAVE_BASE=1 || echo HAVE_BASE=0
+  ab_have HEAD refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master refs/heads/main refs/heads/master \
+    "refs/heads/$(br_of "$name")" "refs/heads/$(br_of "$name")-wt"
   ab_wt_report
+}
+# HAVE <commit> for each of these refs that exists here, once each: what the client cuts its bundles against
+ab_have() {
+  local r h seen=" "
+  for r in "$@"; do
+    h="$(git -C "$repo" rev-parse -q --verify "$r^{commit}" 2>/dev/null)" || continue
+    case $seen in *" $h "*) continue ;; esac
+    seen+="$h "; echo "HAVE $h"
+  done
+  return 0
+}
+
+# update-checkout: the owner's checkout as it is, then (with the client's bundle) origin/<branch> forward and a
+# fast-forward of <branch> to the commit the client sent, only when it's checked out and clean
+ab_check_branch() { case $AB_BRANCH in ""|-*|*..*|*[!A-Za-z0-9._/-]*) ab_fail "not a branch name: '$AB_BRANCH'" ;; esac; }
+op_checkout_prep() {
+  need_repo; ab_check_branch; ab_init
+  rm -f "$bridge/bundles/$pfx-checkout.bundle"
+  ab_have "refs/remotes/origin/$AB_BRANCH" "refs/heads/$AB_BRANCH" HEAD
+  echo "ORIGIN=$(git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$AB_BRANCH^{commit}" 2>/dev/null || echo none)"
+  echo "BRANCH=$(git -C "$repo" symbolic-ref -q --short HEAD 2>/dev/null)"
+  echo "HEADSHA=$(git -C "$repo" rev-parse -q --verify HEAD 2>/dev/null || echo none)"
+  echo "DIRTY=$(git -C "$repo" status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')"
+}
+op_checkout_update() {
+  need_repo; ab_check_branch
+  local b="$bridge/bundles/$pfx-checkout.bundle" c cur br dirty o="refs/remotes/origin/$AB_BRANCH"
+  if [ -f "$b" ]; then
+    git -C "$repo" fetch -q "$b" "$AB_TMPREF"; c=$?; rm -f "$b"
+    [ $c -eq 0 ] || ab_fail "git fetch from the bundle failed"
+  fi
+  git -C "$repo" cat-file -e "$AB_SHA^{commit}" 2>/dev/null || ab_fail "$AB_PEER doesn't have $AB_SHA"
+  cur="$(git -C "$repo" rev-parse -q --verify "$o^{commit}" 2>/dev/null)"
+  if [ "$cur" = "$AB_SHA" ]; then :
+  elif [ -z "$cur" ] || git -C "$repo" merge-base --is-ancestor "$cur" "$AB_SHA"; then
+    git -C "$repo" update-ref -m "agent-bridge update-checkout from $pfx" "$o" "$AB_SHA" "$cur" || ab_fail "couldn't update origin/$AB_BRANCH"
+  else
+    echo "origin/$AB_BRANCH on $AB_PEER stays at ${cur:0:9}: it has commits that the client's origin/$AB_BRANCH doesn't."
+  fi
+  echo "origin/$AB_BRANCH on $AB_PEER: $(git -C "$repo" log --oneline -1 "$o")"
+  br="$(git -C "$repo" symbolic-ref -q --short HEAD 2>/dev/null)"
+  dirty="$(git -C "$repo" status --porcelain --untracked-files=no | wc -l | tr -d ' ')"
+  if [ "$br" != "$AB_BRANCH" ]; then echo "Left as it is: the checkout is on '${br:-a detached HEAD}', not $AB_BRANCH (merge origin/$AB_BRANCH there when ready)."
+  elif [ "$dirty" != 0 ]; then echo "Left as it is: $dirty uncommitted change(s) in the checkout (update once they're committed or set aside)."
+  elif [ "$(git -C "$repo" rev-parse HEAD)" = "$AB_SHA" ]; then echo "The checkout's $AB_BRANCH is already at $(git -C "$repo" log --oneline -1)"
+  elif ! git -C "$repo" merge-base --is-ancestor HEAD "$AB_SHA"; then echo "Left as it is: the checkout's $AB_BRANCH has commits that aren't on the client's origin/$AB_BRANCH (merge by hand)."
+  else
+    git -C "$repo" merge -q --ff-only "$AB_SHA" || ab_fail "git merge --ff-only failed (an untracked file in the way?)"
+    echo "The checkout's $AB_BRANCH is now $(git -C "$repo" log --oneline -1)"
+  fi
 }
 
 op_sync() {
@@ -362,7 +415,7 @@ op_sync() {
   fi
   if [ -f "$b" ]; then
     git -C "$repo" fetch -q --force "$b" "$AB_TMPREF:refs/heads/$(br_of "$name")"; c=$?; rm -f "$b"
-    [ $c -eq 0 ] || ab_fail "git fetch from the bundle failed (does $AB_PEER lack the commits it builds on? agent-bridge $AB_PEER run -c 'git fetch origin')"
+    [ $c -eq 0 ] || ab_fail "git fetch from the bundle failed ($AB_PEER lacks a commit it was cut against; sync again)"
   else
     git -C "$repo" branch -f "$(br_of "$name")" "$AB_SHA" > /dev/null 2>&1 || ab_fail "$AB_PEER doesn't have $AB_SHA"
   fi
@@ -555,7 +608,7 @@ op_confirm() {
 
 ab_op() {
   case $1 in
-    check|doctor|status|sync_prep|sync|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm)
+    check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm)
       "op_$1" ;;
     *) ab_fail "unknown operation '$1' (client and peer versions differ?)" ;;
   esac

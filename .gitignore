@@ -1,3 +1,4 @@
 .claude/agent-bridge/
 .agent-bridge.local.json
 .DS_Store
+tests/private-terms.txt

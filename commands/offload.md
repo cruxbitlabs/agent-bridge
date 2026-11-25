@@ -1,6 +1,6 @@
 ---
 description: Run a build or test job for the current commit on a peer, and report each step's result
-argument-hint: "[peer] <preset or command> (e.g. \"pc test\" or \"cargo test --workspace\")"
+argument-hint: "[peer] <preset or command> (e.g. \"buildbox test\" or \"cargo test --workspace\")"
 ---
 
 Use the agent-bridge skill (workflows W2 and W3). Request: `$ARGUMENTS`.
