@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
+# agent-bridge: runs a job's steps on a macOS/Linux peer, detached from the SSH session (bash runner.sh <job dir>).
+#
+# Each step gets its own log (steps/NN-name.log) and exit code (steps/NN-name.exit), copied live into log.txt, and a
+# one-line summary (summary.awk). The job's exit code is the first failing step's. With fail_fast the rest are
+# skipped after a failure. macOS stays awake meanwhile (caffeinate). A background job then posts a done message to the
+# machine that started it: pushed at once when back_ssh works, otherwise it waits in the outbox for the next exchange.
+jd=$1
+. "$jd/job.env"
+echo $$ > "$jd/pid"
+if command -v caffeinate >/dev/null 2>&1; then caffeinate -i -w $$ >/dev/null 2>&1 & fi
+
+tag="[$job_peer job $job_name]"
+log() { printf '%s\n' "$*" >> "$jd/log.txt"; }
+json_str() { # a JSON string literal of $1
+  printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' | awk 'BEGIN { ORS = ""; printf "\"" }
+    { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r"); if (NR > 1) printf "\\n"; printf "%s", $0 }
+    END { printf "\"" }'
+}
+
+# Expected outputs (job --expect): deleted before the first step, so a run that fails early can never leave an old
+# report behind that looks new; each must exist after the last step, or the job exits 65. "@build/x" is in the build
+# folder, anything else in the worktree (the client allows only plain relative paths).
+expect_path() { case $1 in @build/*) printf '%s/%s' "$job_build" "${1#@build/}" ;; *) printf '%s/%s' "$job_wt" "$1" ;; esac; }
+if [ -s "$jd/expect.txt" ]; then
+  while IFS= read -r p; do [ -n "$p" ] && rm -rf "$(expect_path "$p")"; done < "$jd/expect.txt"
+fi
+
+new_id() { printf '%s-%s-%04x' "$(date +%Y%m%dT%H%M%S)" "$job_peer" $(( RANDOM * 2 + RANDOM % 2 )); }
+# A task event for the job's task (job --task): into the outbox for the machine that started the job
+post() { # <id> task <subject> <body> <data json> <seq>
+  local out="$job_bridge/outbox/$job_origin"
+  mkdir -p "$out" "$job_bridge/sent"
+  {
+    printf '{\n  "protocol": "agent-bridge/2",\n  "id": %s,\n  "from": %s,\n  "from_host": %s,\n' \
+      "$(json_str "$1")" "$(json_str "$job_peer/job-$job_name")" "$(json_str "$(hostname -s 2>/dev/null || hostname)")"
+    printf '  "to": %s,\n  "kind": "task",\n  "task": %s,\n  "thread": %s,\n  "reply_to": %s,\n  "seq": %s,\n' \
+      "$(json_str "$job_origin/$job_session")" "$(json_str "$job_task")" "$(json_str "$job_task")" "$(json_str "$job_task")" "$6"
+    printf '  "created_at": %s,\n  "created_epoch": %s,\n  "subject": %s,\n  "body": %s,\n  "data": %s,\n' \
+      "$(json_str "$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/')")" "$(date +%s)" "$(json_str "$3")" "$(json_str "$4")" "$5"
+    printf '  "refs": {"job": %s, "branch": %s, "log": %s, "peer": %s}\n}\n' "$(json_str "$job_name")" \
+      "$(json_str "bridge/$job_origin/$job_name-wt")" "$(json_str "$jd/log.txt")" "$(json_str "$job_peer")"
+  } > "$out/.tmp-$1" && mv -f "$out/.tmp-$1" "$out/$1.json"
+}
+# Push one outbox message to the machine that started the job, when back_ssh works (else the next exchange takes it)
+push() {
+  local f="$job_bridge/outbox/$job_origin/$1.json"
+  [ -n "$job_back_ssh" ] && [ -n "$job_back_recv" ] && [ -f "$f" ] || return 0
+  printf '%s\t%s\n' "$1" "$(base64 < "$f" | tr -d '\n')" > "$jd/push-$1.txt"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+    "$job_back_ssh" "$job_back_recv" < "$jd/push-$1.txt" > /dev/null 2>&1 &
+  local sp=$! wp
+  ( sleep 45; kill "$sp" ) > /dev/null 2>&1 &
+  wp=$!
+  if wait "$sp"; then mv -f "$f" "$job_bridge/sent/$1.json"; fi
+  kill "$wp" 2> /dev/null
+  rm -f "$jd/push-$1.txt"
+}
+nsteps="$(grep -c . "$jd/steps.txt")"; si=0
+# The machine while the job runs: every 5 s, "<epoch> <cpu %> <free RAM GB>" in metrics.tsv (per-step peaks come from it)
+ncpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 1)"
+sample() {
+  local cpu ram
+  cpu="$(ps -A -o %cpu= 2>/dev/null | awk -v n="$ncpu" '{ s += $1 } END { v = s / n; if (v > 100) v = 100; printf "%d", v + 0.5 }')"
+  if [ -r /proc/meminfo ]; then ram="$(awk '/^MemAvailable:/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo)"
+  else ram="$(vm_stat 2>/dev/null | awk '/page size of/ { ps = $8 } /Pages free/ { f = $3 } /Pages inactive/ { i = $3 } /Pages speculative/ { p = $3 } END { printf "%.1f", (f + i + p) * ps / 1073741824 }')"; fi
+  printf '%s %s %s\n' "$(date +%s)" "${cpu:-0}" "${ram:-0}" >> "$jd/metrics.tsv"
+}
+: > "$jd/metrics.tsv"
+( while :; do sample; sleep 5; done ) </dev/null >/dev/null 2>&1 &
+sampler=$!
+slot=""; sdir="${TMPDIR:-/tmp}/agent-bridge-slots-$(id -u)"
+trap 'kill $sampler 2>/dev/null; [ -z "$slot" ] || rm -rf "${sdir:?}/$slot"' EXIT
+# The peer's cap on parallel jobs (max_jobs), shared by every project and every machine that sends jobs here: take a
+# slot (an atomic mkdir) before the first step, or wait as "queued". A slot whose runner died is taken over.
+if [[ ${job_max:-} =~ ^[1-9][0-9]*$ ]]; then
+  mkdir -p "$sdir"; chmod 700 "$sdir" 2>/dev/null
+  while [ -z "$slot" ]; do
+    for (( i = 1; i <= job_max; i++ )); do
+      if mkdir "$sdir/$i" 2>/dev/null; then echo $$ > "$sdir/$i/pid"; slot=$i; break; fi
+      op="$(cat "$sdir/$i/pid" 2>/dev/null)"
+      if [ -n "$op" ] && ! kill -0 "$op" 2>/dev/null; then rm -rf "${sdir:?}/$i"; fi
+    done
+    [ -n "$slot" ] && break
+    [ -e "$jd/queued" ] || { touch "$jd/queued"; log "$tag queued: $job_max job(s) already run on $job_peer (max_jobs)"; }
+    [ -e "$jd/stopped" ] && exit 143
+    sleep 5
+  done
+  [ ! -e "$jd/queued" ] || { rm -f "$jd/queued"; log "$tag got a slot ($slot of $job_max)"; }
+fi
+step_metrics() { # <step> <start epoch>: one "metrics" line for result.txt
+  local now; now=$(date +%s); sample
+  awk -v a="$2" -v b="$now" -v s="$1" '$1 >= a && $1 <= b { if ($2 > p) p = $2; if (m == "" || $3 < m) m = $3 }
+    END { printf "metrics %s: duration_s=%d peak_cpu=%d min_ram_free_gb=%s\n", s, b - a, p, (m == "" ? "-" : m) }' "$jd/metrics.tsv"
+}
+# "started" once it holds a slot (a queued job is not running yet)
+[ -z "${job_task:-}" ] || { tid="$(new_id)"; post "$tid" task "$job_peer job $job_name: started" "Job $job_name started on $job_peer ($nsteps step(s))." '{"event": "started", "pct": 0}' 0; push "$tid" & }
+start=$(date +%s); first=0; : > "$jd/result.txt"
+while IFS= read -r s; do
+  [ -n "$s" ] || continue
+  if [ "$first" -ne 0 ] && [ "$job_fail_fast" = 1 ]; then
+    echo skipped > "$jd/steps/$s.exit"
+    line="step $s: skipped (an earlier step failed)"
+    echo "$line" >> "$jd/result.txt"; log "$tag $line"; continue
+  fi
+  sstart=$(date +%s); sample
+  "$job_shell" -l "$jd/step.sh" "$jd" "$jd/steps/$s.sh" < /dev/null 2>&1 | tee "$jd/steps/$s.log" >> "$jd/log.txt"
+  code=${PIPESTATUS[0]}
+  [ -e "$jd/stopped" ] && exit 143
+  echo "$code" > "$jd/steps/$s.exit"
+  line="step $s: exit $code$(awk -f "$jd/summary.awk" "$jd/steps/$s.log")"
+  echo "$line" >> "$jd/result.txt"; log "$tag $line"
+  step_metrics "$s" "$sstart" >> "$jd/result.txt"
+  if [ "$code" -ne 0 ] && [ "$first" -eq 0 ]; then first=$code; fi
+  si=$(( si + 1 ))
+  if [ -n "${job_task:-}" ] && (( si < nsteps )); then
+    tid="$(new_id)"
+    post "$tid" task "$job_peer job $job_name: step $si/$nsteps" "$line" "{\"event\": \"progress\", \"pct\": $(( 100 * si / nsteps )), \"step\": $(json_str "$s"), \"exit\": $code}" "$si"
+    push "$tid" &
+  fi
+done < "$jd/steps.txt"
+if [ -s "$jd/expect.txt" ]; then
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if [ -e "$(expect_path "$p")" ]; then line="expected output: $p"
+    else line="expected output missing: $p (the job didn't produce it)"; [ "$first" -eq 0 ] && first=65; fi
+    echo "$line" >> "$jd/result.txt"; log "$tag $line"
+  done < "$jd/expect.txt"
+fi
+min=$(awk -v s=$(( $(date +%s) - start )) 'BEGIN { printf "%.1f", s / 60 }')
+log "$tag exit $first after $min min"
+echo "$first" > "$jd/exit"
+[ "$job_bg" = 1 ] || [ -n "${job_task:-}" ] || exit "$first"
+
+# The done message for a background job (or, with a task, the task's last event)
+id="$(new_id)"
+body="Job $job_name on $job_peer ended with exit $first after $min min.
+$(cat "$jd/result.txt")
+Log: $jd/log.txt (agent-bridge $job_peer logs $job_name [--step NN])
+
+Last lines:
+$(tail -n 15 "$jd/log.txt")"
+if [ -n "${job_task:-}" ]; then
+  ev="done"; [ "$first" -eq 0 ] || ev=failed
+  post "$id" task "$job_peer job $job_name: $ev, exit $first after $min min" "$body" "{\"event\": \"$ev\", \"exit\": $first, \"pct\": 100, \"job\": $(json_str "$job_name")}" $(( nsteps + 1 ))
+  push "$id"
+  exit "$first"
+fi
+reply_to=null; [ -z "$job_reply_to" ] || reply_to="$(json_str "$job_reply_to")"
+out="$job_bridge/outbox/$job_origin"
+mkdir -p "$out" "$job_bridge/sent"
+{
+  printf '{\n  "protocol": "agent-bridge/1",\n  "id": %s,\n  "from": %s,\n  "from_host": %s,\n' \
+    "$(json_str "$id")" "$(json_str "$job_peer/job-$job_name")" "$(json_str "$(hostname -s 2>/dev/null || hostname)")"
+  printf '  "to": %s,\n  "kind": "done",\n  "reply_to": %s,\n  "created_at": %s,\n  "created_epoch": %s,\n' \
+    "$(json_str "$job_origin/$job_session")" "$reply_to" "$(json_str "$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/')")" "$(date +%s)"
+  printf '  "subject": %s,\n  "body": %s,\n' "$(json_str "$job_peer job $job_name: exit $first after $min min")" "$(json_str "$body")"
+  printf '  "refs": {"job": %s, "branch": %s, "log": %s, "exit": %s, "peer": %s}\n}\n' "$(json_str "$job_name")" \
+    "$(json_str "bridge/$job_origin/$job_name-wt")" "$(json_str "$jd/log.txt")" "$first" "$(json_str "$job_peer")"
+} > "$out/.tmp-$id" && mv -f "$out/.tmp-$id" "$out/$id.json"
+push "$id"
+exit "$first"

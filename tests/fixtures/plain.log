@@ -1,0 +1,5 @@
+building the docs
+ERROR this is not pytest output, so it is ignored
+FAIL not jest either
+AGENT_BRIDGE_SUMMARY: docs: 12 pages, 0 broken links
+done

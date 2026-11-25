@@ -1,0 +1,25 @@
+{
+  "self": "laptop",
+  "default_peer": "buildbox",
+  "peers": {
+    "buildbox": {
+      "ssh": "bridge-buildbox",
+      "os": "windows",
+      "name": "buildbox.local",
+      "addresses": ["192.0.2.20", "192.0.2.21"],
+      "repo": "C:/src/{project}",
+      "repos": { "legacy-name": "C:/work/legacy-name" },
+      "build_dir": "C:/builds",
+      "jobs": 8,
+      "back_ssh": "bridge-laptop",
+      "allowed_from": ["192.0.2.0/24"]
+    },
+    "linuxbox": {
+      "ssh": "bridge-linuxbox",
+      "os": "linux",
+      "repo": "~/src/{project}",
+      "shell": "bash",
+      "allowed_from": ["192.0.2.10"]
+    }
+  }
+}

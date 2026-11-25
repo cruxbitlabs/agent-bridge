@@ -1,0 +1,13 @@
+{
+  "project": "my-app",
+  "env": { "RUST_BACKTRACE": "1" },
+  "presets": {
+    "test": "cargo test --workspace --locked",
+    "check": ["cargo clippy --workspace --all-targets --locked -- -D warnings", "cargo test --workspace --locked"]
+  },
+  "peers": {
+    "buildbox": {
+      "presets": { "installer": "cargo build --release --locked" }
+    }
+  }
+}

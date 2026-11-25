@@ -1,0 +1,697 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
+# agent-bridge, peer side for macOS and Linux (bash 3.2 or later).
+#
+# Never run by hand. A client (bin/agent-bridge or bin/agent-bridge.ps1) sends this file over SSH, after a preamble of
+# AB_* variables, and ends it with `ab_op <operation>`. Every operation works only inside this machine's copy of the
+# project ($AB_REPO): job worktrees in .claude/worktrees/bridge-<origin>-<job> on branch bridge/<origin>/<job>-wt (base
+# bridge/<origin>/<job>), each marked with an "agent-bridge-job" file in its own git dir; build folders
+# bridge-<origin>-<job>; job logs and messages in .claude/agent-bridge/. The owner's checkout (its branch, index and
+# working tree) is never touched, and nothing without the bridge-<origin>- prefix is ever removed. The one exception is
+# checkout_update (the client's update-checkout): it moves origin/<branch> forward and fast-forwards <branch> when
+# that branch is checked out with no uncommitted changes to tracked files, and otherwise changes nothing.
+#
+# Variables: AB_REPO AB_ORIGIN (the client machine's name, the job prefix) AB_PEER (this machine's name, as the client
+# knows it) AB_NAME (job) AB_SESSION AB_SHELL AB_BUILD_ROOT AB_JOBS AB_CARGO_TARGET AB_ENV_B64 AB_BACK_SSH
+# AB_BACK_RECV AB_ROOT_COMMIT, and per operation the ones named there.
+set -o pipefail
+shopt -s nullglob
+
+ab_fail() { printf 'peer %s: %s\n' "${AB_PEER:-?}" "$1" >&2; exit "${2:-2}"; }
+ab_expand() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s/%s' "$HOME" "${1#\~/}" ;; *) printf '%s' "$1" ;; esac; }
+ab_b64d() { base64 --decode 2>/dev/null; }
+ab_unb64() { printf '%s' "$1" | ab_b64d; }
+
+repo="$(ab_expand "$AB_REPO")"
+bridge="$repo/.claude/agent-bridge"
+pfx="$AB_ORIGIN"
+name="${AB_NAME:-}"
+os="$(uname -s)"
+
+# The login shell's PATH (cargo, node and the rest), without running its interactive startup files
+ab_login_shell() {
+  local s="${AB_SHELL:-}"
+  if [ -z "$s" ]; then case "${SHELL:-}" in */zsh|*/bash|*/sh) s=$SHELL ;; *) s=bash ;; esac; fi
+  printf '%s' "$s"
+}
+lp="$("$(ab_login_shell)" -lc 'printf %s "$PATH"' < /dev/null 2>/dev/null)" && [ -n "$lp" ] && PATH="$lp"
+export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+
+ab_init() {
+  mkdir -p "$bridge/jobs" "$bridge/inbox" "$bridge/read" "$bridge/archive" "$bridge/outbox" "$bridge/sent" \
+    "$bridge/status" "$bridge/bundles" || ab_fail "can't create $bridge"
+  [ -f "$bridge/.gitignore" ] || printf '%s\n' '# agent-bridge: job logs, messages and bundles. Never committed.' '*' > "$bridge/.gitignore"
+}
+wt_of() { printf '%s' "$repo/.claude/worktrees/bridge-$pfx-$1"; }
+br_of() { printf 'bridge/%s/%s' "$pfx" "$1"; }   # the base branch: what the client last synced
+jd_of() { printf '%s' "$bridge/jobs/$pfx-$1"; }
+bd_root() { if [ -n "${AB_BUILD_ROOT:-}" ]; then ab_expand "$AB_BUILD_ROOT"; else printf '%s' "$bridge/build"; fi; }
+bd_of() { printf '%s/bridge-%s-%s' "$(bd_root)" "$pfx" "$1"; }
+# A job worktree counts only when git agrees it is a worktree of its own: a leftover folder (after `git worktree prune`,
+# say) would make `git -C` fall through to the owner's checkout. And it must be this origin's: on its branch.
+wt_real() { local wt; wt="$(wt_of "$1")"; [ -d "$wt" ] && [ "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$wt" && pwd -P)" ]; }
+wt_check() { # 0 = this origin's worktree is there, 1 = no folder; anything else fails
+  local wt; wt="$(wt_of "$1")"
+  [ -e "$wt" ] || return 1
+  wt_real "$1" || ab_fail "$wt is a leftover folder, not a git worktree. Look at it, remove it by hand, and sync again"
+  [ "$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null)" = "$(br_of "$1")-wt" ] \
+    || ab_fail "$wt isn't on $(br_of "$1")-wt: another machine's job (machine names must not be a dash-prefix of each other), or changed by hand"
+  return 0
+}
+jd_check() { local jd; jd="$(jd_of "$1")"; [ ! -d "$jd" ] || [ "$(cat "$jd/origin" 2>/dev/null)" = "$pfx" ] || ab_fail "$jd belongs to another machine (machine names must not be a dash-prefix of each other)"; }
+need_repo() { [ -d "$repo/.git" ] || [ -f "$repo/.git" ] || ab_fail "no git repo at $repo (the peer's \"repo\" in the agent-bridge config)"; }
+
+# run with a wall-clock limit; 124 when it was killed
+ab_limit() {
+  local t=$1; shift
+  "$@" &
+  local pid=$! rc=0
+  ( sleep "$t"; kill -TERM "$pid" 2>/dev/null ) > /dev/null 2>&1 &
+  local dog=$!
+  wait "$pid" || rc=$?
+  if kill -0 "$dog" 2>/dev/null; then kill "$dog" 2>/dev/null; wait "$dog" 2>/dev/null; else rc=124; fi
+  return $rc
+}
+
+ab_state() {
+  local jd p
+  jd="$(jd_of "$1")"
+  [ -d "$jd" ] || { echo none; return; }
+  [ -e "$jd/stopped" ] && { echo stopped; return; }
+  [ -s "$jd/exit" ] && { echo "exit=$(cat "$jd/exit")"; return; }
+  if [ -s "$jd/pid" ]; then
+    p="$(cat "$jd/pid")"
+    ps -p "$p" -o command= 2>/dev/null | grep -q 'runner\.sh' && { echo running; return; }
+  fi
+  [ -e "$jd/started" ] && echo died || echo none
+}
+ab_code_of() { case $1 in exit=*) echo "${1#exit=}" ;; stopped) echo 143 ;; *) echo 125 ;; esac; }
+
+# This origin's jobs: worktrees on branch bridge/<origin>/<job>-wt, and job folders marked with this origin
+ab_job_names() {
+  local d n
+  {
+    for d in "$repo/.claude/worktrees/bridge-$pfx-"*; do
+      [ -d "$d" ] || continue; n="${d##*/}"; n="${n#bridge-"$pfx"-}"
+      [ "$(git -C "$d" symbolic-ref -q --short HEAD 2>/dev/null)" = "$(br_of "$n")-wt" ] && echo "$n"
+    done
+    for d in "$bridge/jobs/$pfx-"*; do
+      [ -d "$d" ] || continue; n="${d##*/}"; n="${n#"$pfx"-}"
+      [ "$(cat "$d/origin" 2>/dev/null)" = "$pfx" ] && echo "$n"
+    done
+  } | sort -u
+}
+ab_kb() { if [ -e "$1" ]; then du -sk "$1" 2>/dev/null | awk '{ print $1 }'; else echo 0; fi; }
+ab_gb() { awk -v k="${1:-0}" 'BEGIN { printf "%.1f", k / 1048576 }'; }
+ab_job_line() {
+  local n=$1 wt jd line ahead f steps=""
+  wt="$(wt_of "$n")"; jd="$(jd_of "$n")"
+  line="job=$n state=$(ab_state "$n")"
+  [ "$line" != "job=$n state=running" ] || [ ! -e "$jd/queued" ] || line="job=$n state=queued"   # running, waiting for a slot (max_jobs)
+  if wt_real "$n"; then
+    ahead="$(git -C "$wt" rev-list --count "$(br_of "$n")..HEAD" 2>/dev/null)" || ahead='?'
+    line="$line branch=$(git -C "$wt" branch --show-current) head=$(git -C "$wt" rev-parse --short HEAD) ahead=$ahead dirty=$(git -C "$wt" status --porcelain | wc -l | tr -d ' ')"
+  else
+    line="$line worktree=none"
+  fi
+  for f in "$jd"/steps/*.exit; do b="${f##*/}"; steps="$steps${steps:+,}${b%.exit}:$(cat "$f")"; done
+  [ -z "$steps" ] || line="$line steps=$steps"
+  line="$line build_gb=$(ab_gb "$(ab_kb "$(bd_of "$n")")")"
+  if [ -n "${2:-}" ]; then
+    line="$line wt_gb=$(ab_gb "$(ab_kb "$wt")")"
+    [ -s "$jd/started" ] && line="$line started=$(cat "$jd/started")"
+    wt_real "$n" && line="$line subject=\"$(git -C "$wt" log -1 --format=%s | tr -d '"\\')\""
+  fi
+  printf '%s\n' "$line"
+}
+ab_unread() { local f n=0 b; for f in "$bridge"/inbox/*.json; do b="${f##*/}"; [ -e "$bridge/read/${b%.json}" ] || n=$((n + 1)); done; echo $n; }
+ab_count() { pgrep -x "$1" 2>/dev/null | wc -l | tr -d ' '; }
+ab_machine_line() {
+  local cpu idle total1 total2 idle1 idle2 cores ram_total ram_free fp swap disk load running=0 out=0 n f hn
+  if [ "$os" = Darwin ]; then
+    idle="$(top -l 2 -s 1 -n 0 2>/dev/null | awk '/CPU usage/ { v = $7 } END { sub("%", "", v); print v + 0 }')"
+    cpu="$(awk -v i="${idle:-0}" 'BEGIN { printf "%d", 100 - i + 0.5 }')"
+    cores="$(sysctl -n hw.ncpu)"; ram_total="$(sysctl -n hw.memsize | awk '{ printf "%.1f", $1 / 1073741824 }')"
+    ram_free="$(vm_stat | awk '/page size of/ { ps = $8 } /Pages free/ { f = $3 } /Pages inactive/ { i = $3 } /Pages speculative/ { s = $3 } END { printf "%.1f", (f + i + s) * ps / 1073741824 }')"
+    fp="$(memory_pressure -Q 2>/dev/null | awk -F': ' '/free percentage/ { sub("%", "", $2); print $2 + 0 }')"
+    swap="$(sysctl -n vm.swapusage | awk '{ gsub("M", "", $6); printf "%.1f", $6 / 1024 }')"
+    hn="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
+  else
+    read -r _ a b c idle1 e f2 g _ < /proc/stat; total1=$((a + b + c + idle1 + e + f2 + g))
+    sleep 1
+    read -r _ a b c idle2 e f2 g _ < /proc/stat; total2=$((a + b + c + idle2 + e + f2 + g))
+    cpu=$(( total2 > total1 ? 100 - 100 * (idle2 - idle1) / (total2 - total1) : 0 ))
+    cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
+    eval "$(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } /^SwapTotal:/ { st = $2 } /^SwapFree:/ { sf = $2 }
+      END { printf "ram_total=%.1f ram_free=%.1f fp=%d swap=%.1f", t / 1048576, a / 1048576, (t ? 100 * a / t : 0), (st - sf) / 1048576 }' /proc/meminfo)"
+    hn="$(hostname -s 2>/dev/null || hostname)"
+  fi
+  disk="$(df -Pk "$repo" | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
+  for n in $(ab_job_names); do [ "$(ab_state "$n")" = running ] && running=$((running + 1)); done
+  for f in "$bridge"/outbox/*/*.json; do out=$((out + 1)); done
+  local rustc; rustc="$(ab_count rustc)"
+  # More of the machine, for status and pick: load averages, power, heat, GPU, the build disk, uptime, top processes
+  local l1=- l5=- l15=- ac=- bat=- thr=- gu=- gmu=- gmt=- bfree up=0 top bt
+  if [ "$os" = Darwin ]; then
+    read -r l1 l5 l15 <<< "$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}')"
+    bt="$(pmset -g batt 2>/dev/null)"
+    case $bt in *"'AC Power'"*) ac=1 ;; *"'Battery Power'"*) ac=0 ;; esac
+    bat="$(printf '%s' "$bt" | grep -oE '[0-9]+%' | head -1 | tr -d %)"; [ -n "$bat" ] || bat=-
+    thr="$(pmset -g therm 2>/dev/null | awk -F'= *' '/CPU_Speed_Limit/ { print ($2 + 0 < 100) ? 1 : 0; f = 1 } END { if (!f) print 0 }')"
+    up=$(( $(date +%s) - $(sysctl -n kern.boottime 2>/dev/null | sed -E 's/^[^0-9]*([0-9]+).*/\1/') ))
+    top="$(ps -Ao pcpu=,comm= -r 2>/dev/null | head -3 | awk '{ n = $2; sub(".*/", "", n); gsub(/[^A-Za-z0-9._-]/, "", n); printf "%s%s:%d", (NR > 1 ? "," : ""), n, $1 + 0.5 }')"
+  else
+    read -r l1 l5 l15 _ < /proc/loadavg 2>/dev/null
+    for bt in /sys/class/power_supply/*; do
+      case "$(cat "$bt/type" 2>/dev/null)" in Mains) [ "$(cat "$bt/online" 2>/dev/null)" = 1 ] && ac=1 || { [ "$ac" = 1 ] || ac=0; } ;; Battery) bat="$(cat "$bt/capacity" 2>/dev/null || echo -)" ;; esac
+    done
+    [ -e /sys/class/power_supply ] && [ "$ac" = - ] && [ "$bat" = - ] && ac=1   # a desktop: no battery, no supply listed
+    up="$(awk '{ printf "%d", $1 }' /proc/uptime 2>/dev/null)"
+    top="$(ps -eo pcpu=,comm= --sort=-pcpu 2>/dev/null | head -3 | awk '{ n = $2; gsub(/[^A-Za-z0-9._-]/, "", n); printf "%s%s:%d", (NR > 1 ? "," : ""), n, $1 + 0.5 }')"
+  fi
+  if command -v nvidia-smi > /dev/null 2>&1; then
+    read -r gu gmu gmt <<< "$(nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | awk -F', *' '{ printf "%d %.1f %.1f", $1, $2 / 1024, $3 / 1024 }')"
+    [ -n "$gu" ] || { gu=-; gmu=-; gmt=-; }
+  fi
+  bfree="$(mkdir -p "$(bd_root)" 2>/dev/null; df -Pk "$(bd_root)" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
+  if [ "${cpu:-0}" -ge 70 ] || [ "${fp:-100}" -lt 15 ]; then load=heavy; elif [ "${cpu:-0}" -ge 20 ] || [ "$rustc" -gt 0 ]; then load=busy; else load=idle; fi
+  local sd slots=0 sp; sd="${TMPDIR:-/tmp}/agent-bridge-slots-$(id -u)"
+  for sp in "$sd"/*/pid; do kill -0 "$(cat "$sp" 2>/dev/null)" 2>/dev/null && slots=$((slots + 1)); done
+  printf 'host=%s os=%s name=%s cpu_pct=%s cores=%s ram_total_gb=%s ram_free_gb=%s mem_free_pct=%s swap_used_gb=%s disk_free_gb=%s cargo=%s rustc=%s node=%s jobs_running=%s load=%s unread=%s outbox=%s load1=%s load5=%s load15=%s ac=%s battery_pct=%s throttled=%s gpu_util=%s gpu_mem_used_gb=%s gpu_mem_total_gb=%s build_free_gb=%s uptime_h=%s max_jobs=%s slots_used=%s top=%s\n' \
+    "$AB_PEER" "$( [ "$os" = Darwin ] && echo macos || echo linux )" "$hn" "$cpu" "$cores" "$ram_total" "$ram_free" "${fp:-?}" "$swap" \
+    "$disk" "$(ab_count cargo)" "$rustc" "$(ab_count node)" "$running" "$load" "$(ab_unread)" "$out" \
+    "${l1:--}" "${l5:--}" "${l15:--}" "$ac" "$bat" "${thr:--}" "$gu" "$gmu" "$gmt" "${bfree:--}" "$(( ${up:-0} / 3600 ))" "${AB_MAX_JOBS:--}" "$slots" "${top:--}"
+}
+ab_who_lines() {
+  local f now jq; now="$(date +%s)"
+  jq="$(command -v jq || true)"
+  for f in "$bridge"/status/*.json; do
+    if [ -z "$jq" ]; then echo "who=? (this peer has no jq to read $f)"; continue; fi
+    "$jq" -r --argjson now "$now" '((($now - .updated_epoch) / 60) | floor) as $a | "who=\(.session) host=\(.host) age_min=\($a)\(if $a > 120 then " stale=1" else "" end) branch=\(.branch) doing=\(.doing | @json)"' "$f" 2>/dev/null
+  done
+}
+# The client checks for commits it hasn't fetched first (done, clean); AB_FORCE=1 also removes uncommitted changes
+ab_remove_job() {
+  local n=$1 wt
+  wt="$(wt_of "$n")"
+  [ "$(ab_state "$n")" = running ] && ab_fail "job '$n' is still running; stop it first (agent-bridge $AB_PEER stop $n)"
+  jd_check "$n"
+  if wt_check "$n"; then
+    if [ "${AB_FORCE:-0}" = 1 ]; then git -C "$repo" worktree remove --force "$wt" || ab_fail "git worktree remove $wt failed"
+    else
+      [ -z "$(git -C "$wt" status --porcelain)" ] || ab_fail "$wt has uncommitted changes; not removing it (--force removes them)"
+      git -C "$repo" worktree remove "$wt" || ab_fail "git worktree remove $wt failed"
+    fi
+  fi
+  git -C "$repo" branch -D "$(br_of "$n")-wt" > /dev/null 2>&1
+  git -C "$repo" branch -D "$(br_of "$n")" > /dev/null 2>&1
+  rm -rf "$(bd_of "$n")" "$(jd_of "$n")" "$bridge/bundles/$pfx-$n.bundle" "$bridge/bundles/$pfx-$n-back.bundle"
+  echo "Removed $AB_PEER's worktree, branches, build folder and job log for '$n'."
+}
+
+# Splits the job script into steps: '# step: <title>' lines start one; text before the first is a prelude every step
+# runs first. Without step lines the whole script is one step, 'main'. Writes steps/NN-name.sh and steps.txt.
+ab_split_steps() {
+  local jd=$1
+  mkdir -p "$jd/steps"
+  awk -v d="$jd/steps" '
+    function slug(s) { s = tolower(s); gsub(/[^a-z0-9]+/, "-", s); gsub(/^-+|-+$/, "", s); s = substr(s, 1, 30); sub(/-+$/, "", s); return s == "" ? "step" : s }
+    { sub(/\r$/, "") }
+    /^#[ \t]*step:/ { n++; t = $0; sub(/^#[ \t]*step:[ \t]*/, "", t); f[n] = sprintf("%02d-%s", n, slug(t)); body[n] = ""; next }
+    { if (n == 0) pre = pre $0 "\n"; else body[n] = body[n] $0 "\n" }
+    END {
+      if (n == 0) { n = 1; f[1] = "01-main"; body[1] = pre; pre = "" }
+      for (i = 1; i <= n; i++) { printf "%s%s", pre, body[i] > (d "/" f[i] ".sh"); close(d "/" f[i] ".sh"); print f[i] }
+    }' "$jd/user.sh" > "$jd/steps.txt"
+}
+ab_q() { printf '%s=%q\n' "$1" "$2"; }
+
+op_job_start() {
+  local wt jd s tp
+  need_repo
+  wt="$(wt_of "$name")"; jd="$(jd_of "$name")"
+  wt_check "$name" || ab_fail "no worktree for job '$name' on $AB_PEER: run agent-bridge $AB_PEER sync $name first"
+  jd_check "$name"
+  [ "$(ab_state "$name")" = running ] && ab_fail "job '$name' is still running on $AB_PEER: agent-bridge $AB_PEER wait $name (or stop $name)"
+  ab_init
+  rm -rf "$jd"; mkdir -p "$jd/steps"
+  echo "$pfx" > "$jd/origin"
+  ab_unb64 "$AB_USER_B64" > "$jd/user.sh"
+  ab_unb64 "$AB_F_RUNNER" > "$jd/runner.sh"
+  ab_unb64 "$AB_F_STEP" > "$jd/step.sh"
+  ab_unb64 "$AB_F_SUMMARY" > "$jd/summary.awk"
+  ab_unb64 "${AB_EXPECT_B64:-}" > "$jd/expect.txt"
+  ab_split_steps "$jd"
+  mkdir -p "$(bd_of "$name")"
+  echo "$pfx" > "$(bd_of "$name")/.agent-bridge-origin"   # the sweep removes only build folders marked with its origin
+  {
+    ab_q job_name "$name"; ab_q job_origin "$pfx"; ab_q job_peer "$AB_PEER"; ab_q job_wt "$wt"; ab_q job_build "$(bd_of "$name")"
+    ab_q job_bridge "$bridge"; ab_q job_bg "$AB_BG"; ab_q job_session "$AB_SESSION"; ab_q job_reply_to "${AB_REPLY_TO:-}"
+    ab_q job_fail_fast "$AB_FAIL_FAST"; ab_q job_shell "$(ab_login_shell)"; ab_q job_back_ssh "${AB_BACK_SSH:-}"
+    ab_q job_back_recv "${AB_BACK_RECV:-}"; ab_q job_task "${AB_TASK:-}"; ab_q job_max "${AB_MAX_JOBS:-}"
+  } > "$jd/job.env"
+  {
+    printf 'export AGENT_BRIDGE_JOB=%q AGENT_BRIDGE_BUILD_DIR=%q\n' "bridge-$pfx-$name" "$(bd_of "$name")"
+    [ "${AB_CARGO_TARGET:-1}" = 1 ] && printf 'export CARGO_TARGET_DIR=%q\n' "$(bd_of "$name")"
+    [ -z "${AB_JOBS:-}" ] || printf 'export AGENT_BRIDGE_JOBS=%q CARGO_BUILD_JOBS=%q\n' "$AB_JOBS" "$AB_JOBS"
+    ab_unb64 "${AB_ENV_B64:-}" | while IFS= read -r kv || [ -n "$kv" ]; do
+      k="${kv%%=*}"
+      case $k in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+      printf 'export %s=%q\n' "$k" "${kv#*=}"
+    done
+  } > "$jd/env.sh"
+  : > "$jd/log.txt"
+  date +%Y-%m-%dT%H:%M:%S%z > "$jd/started"
+  # Detached from this SSH session (nohup, its own stdin and stdout), so a dropped link never kills the job
+  nohup bash "$jd/runner.sh" "$jd" < /dev/null > /dev/null 2>&1 &
+  echo $! > "$jd/pid"
+  disown 2>/dev/null || true
+  if [ "$AB_BG" = 1 ]; then
+    echo "[$AB_PEER job $name] started in the background: pid=$(cat "$jd/pid") steps=$(paste -sd, - < "$jd/steps.txt") log=$jd/log.txt"
+    echo "[$AB_PEER job $name] agent-bridge $AB_PEER logs $name --follow | wait $name | stop $name. A done message comes to your inbox."
+    return 0
+  fi
+  sleep 0.3
+  tail -n +1 -f "$jd/log.txt" &
+  tp=$!
+  while [ "$(ab_state "$name")" = running ]; do sleep 0.5; done
+  sleep 0.5; kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null
+  s="$(ab_state "$name")"
+  exit "$(ab_code_of "$s")"
+}
+
+op_check() {
+  need_repo
+  local hw
+  if [ "$os" = Darwin ]; then
+    hw="$(scutil --get ComputerName 2>/dev/null) | $(sysctl -n machdep.cpu.brand_string 2>/dev/null) | $(sysctl -n hw.ncpu) cores | $(( $(sysctl -n hw.memsize) / 1073741824 )) GB RAM | macOS $(sw_vers -productVersion)"
+  else
+    hw="$(hostname) | $(awk -F': ' '/model name/ { print $2; exit }' /proc/cpuinfo) | $(nproc) cores | $(awk '/MemTotal/ { printf "%d", $2 / 1048576 }' /proc/meminfo) GB RAM | $(uname -sr)"
+  fi
+  echo "$AB_PEER: $hw"
+  echo "Free on the repo's disk: $(df -Ph "$repo" | awk 'NR == 2 { print $4 }')"
+  local c
+  cd "$repo" || exit 2   # in the repo, so pinned toolchains (rust-toolchain.toml, .nvmrc, ...) answer
+  for c in 'git --version' 'cargo --version' 'node --version' 'python3 --version' 'jq --version'; do
+    printf '  %s => %s\n' "$c" "$(eval "$c" 2>&1 | head -1)"
+  done
+  echo "Repo $repo: $(git -C "$repo" status -sb | head -1) $(git -C "$repo" log --oneline -1)"
+  echo "Jobs from $pfx on $AB_PEER: $(ab_job_names | paste -sd, - | sed 's/,/, /g')"
+  [ -d "$bridge" ] && echo "$AB_PEER inbox: $(ab_unread) unread"
+  return 0
+}
+
+op_doctor() {
+  say() { printf '%-5s %s\n' "$1" "$2"; }
+  say ok "login as $USER on $(hostname -s 2>/dev/null || hostname), bash $BASH_VERSION, $(uname -sr)"
+  if [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; then
+    say ok "repo $repo: $(git -C "$repo" log --oneline -1)"
+    if [ -n "${AB_ROOT_COMMIT:-}" ] && ! git -C "$repo" cat-file -e "$AB_ROOT_COMMIT^{commit}" 2>/dev/null; then
+      say FAIL "the repo at $repo doesn't have this project's first commit: it's another project, or a shallow clone"
+    fi
+    git -C "$repo" check-ignore -q ".claude/worktrees/bridge-$pfx-x" 2>/dev/null \
+      || say warn "$repo doesn't ignore .claude/worktrees/: the owner's 'git status' there lists job worktrees as untracked (add it to .gitignore or .git/info/exclude)"
+  else
+    say FAIL "no git repo at $repo (the peer's \"repo\" in the agent-bridge config)"
+  fi
+  if ab_init 2>/dev/null && touch "$bridge/.doctor-$$" && rm -f "$bridge/.doctor-$$"; then say ok "bridge folder writable: $bridge"; else say FAIL "can't write $bridge"; fi
+  local free root
+  root="$(bd_root)"; mkdir -p "$root" 2>/dev/null
+  free="$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
+  if [ -z "$free" ]; then say FAIL "build folder $root isn't usable"
+  elif [ "$free" -lt 20 ]; then say warn "only $free GB free for builds ($root)"; else say ok "build folder $root: $free GB free"; fi
+  local t
+  for t in git ssh base64 awk; do command -v "$t" > /dev/null && say ok "has $t" || say FAIL "missing $t"; done
+  command -v jq > /dev/null || say warn "no jq: the status of agents on $AB_PEER can't be shown (and a client here needs it)"
+  say ok "job shell: $(ab_login_shell) (steps run as login shells with this PATH: $(printf '%s' "$PATH" | cut -c1-120))"
+  if [ "$os" = Darwin ]; then
+    local sl; sl="$(pmset -g 2>/dev/null | awk '$1 == "sleep" { print $2 }')"
+    [ -n "$sl" ] && [ "$sl" != 0 ] && say warn "$AB_PEER sleeps after $sl min idle; jobs keep it awake (caffeinate), but between jobs it may be unreachable"
+  elif command -v loginctl > /dev/null 2>&1; then
+    [ "$(loginctl show-user "$USER" -p Linger 2>/dev/null)" = Linger=yes ] \
+      || say warn "systemd may stop background jobs when the SSH session ends; 'loginctl enable-linger $USER' keeps them (owner's OK first)"
+  fi
+  local n=0 f d names=""
+  for f in "$bridge"/outbox/*/*.json; do n=$((n + 1)); done
+  [ "$n" -gt 0 ] && say warn "$n message(s) wait in $AB_PEER's outbox (agent-bridge $AB_PEER exchange)" || say ok "outbox empty"
+  for d in "$bridge"/outbox/*/; do d="${d%/}"; names="$names ${d##*/}"; done
+  echo "OUTBOXES=$names"
+  if [ -n "${AB_BACK_SSH:-}" ]; then
+    local log; log="$(mktemp "${TMPDIR:-/tmp}/agent-bridge-doctor.XXXXXX")"
+    if ab_limit 25 ssh -o BatchMode=yes -o ConnectTimeout=8 -E "$log" "$AB_BACK_SSH" 'exit 0' < /dev/null > /dev/null 2>&1; then
+      say ok "$AB_PEER -> $pfx ($AB_BACK_SSH): the way back works (done messages arrive at once)"
+    else
+      say warn "$AB_PEER -> $pfx ($AB_BACK_SSH) failed: $(tail -1 "$log" 2>/dev/null). Done messages wait in the outbox until the next exchange."
+    fi
+    rm -f "$log"
+  else
+    say ok "no back_ssh set: done messages wait in $AB_PEER's outbox until the next exchange, watch or wait-reply"
+  fi
+  echo "EPOCH=$(date +%s)"
+}
+
+op_status() { need_repo; ab_machine_line; local n; for n in $(ab_job_names); do ab_job_line "$n"; done; ab_who_lines; }
+
+# The job worktree as it is now, so the client can refuse to overwrite commits it hasn't fetched
+ab_wt_report() {
+  local wt; wt="$(wt_of "$name")"
+  jd_check "$name"
+  if wt_check "$name"; then
+    echo "WT_HEAD=$(git -C "$wt" rev-parse HEAD)"
+    echo "WT_AHEAD=$(git -C "$wt" rev-list --count "$(br_of "$name")..HEAD" 2>/dev/null || echo '?')"
+    echo "WT_DIRTY=$(git -C "$wt" status --porcelain | wc -l | tr -d ' ')"
+  else
+    echo "WT_HEAD=none"; echo "WT_AHEAD=0"; echo "WT_DIRTY=0"
+  fi
+}
+op_sync_prep() {
+  need_repo
+  [ "$(ab_state "$name")" = running ] && ab_fail "job '$name' is running on $AB_PEER; wait for it or stop it before syncing"
+  ab_init
+  rm -f "$bridge/bundles/$pfx-$name.bundle"
+  [ "${AB_FETCH:-1}" = 1 ] && git -C "$repo" remote get-url origin > /dev/null 2>&1 && ab_limit 120 git -C "$repo" fetch -q origin > /dev/null 2>&1
+  git -C "$repo" cat-file -e "$AB_SHA^{commit}" 2>/dev/null && echo HAVE_SHA=1 || echo HAVE_SHA=0
+  ab_have HEAD refs/remotes/origin/HEAD refs/remotes/origin/main refs/remotes/origin/master refs/heads/main refs/heads/master \
+    "refs/heads/$(br_of "$name")" "refs/heads/$(br_of "$name")-wt"
+  ab_wt_report
+}
+# HAVE <commit> for each of these refs that exists here, once each: what the client cuts its bundles against
+ab_have() {
+  local r h seen=" "
+  for r in "$@"; do
+    h="$(git -C "$repo" rev-parse -q --verify "$r^{commit}" 2>/dev/null)" || continue
+    case $seen in *" $h "*) continue ;; esac
+    seen+="$h "; echo "HAVE $h"
+  done
+  return 0
+}
+
+# update-checkout: the owner's checkout as it is, then (with the client's bundle) origin/<branch> forward and a
+# fast-forward of <branch> to the commit the client sent, only when it's checked out and clean
+ab_check_branch() { case $AB_BRANCH in ""|-*|*..*|*[!A-Za-z0-9._/-]*) ab_fail "not a branch name: '$AB_BRANCH'" ;; esac; }
+op_checkout_prep() {
+  need_repo; ab_check_branch; ab_init
+  rm -f "$bridge/bundles/$pfx-checkout.bundle"
+  ab_have "refs/remotes/origin/$AB_BRANCH" "refs/heads/$AB_BRANCH" HEAD
+  echo "ORIGIN=$(git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$AB_BRANCH^{commit}" 2>/dev/null || echo none)"
+  echo "BRANCH=$(git -C "$repo" symbolic-ref -q --short HEAD 2>/dev/null)"
+  echo "HEADSHA=$(git -C "$repo" rev-parse -q --verify HEAD 2>/dev/null || echo none)"
+  echo "DIRTY=$(git -C "$repo" status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')"
+}
+op_checkout_update() {
+  need_repo; ab_check_branch
+  local b="$bridge/bundles/$pfx-checkout.bundle" c cur br dirty o="refs/remotes/origin/$AB_BRANCH"
+  if [ -f "$b" ]; then
+    git -C "$repo" fetch -q "$b" "$AB_TMPREF"; c=$?; rm -f "$b"
+    [ $c -eq 0 ] || ab_fail "git fetch from the bundle failed"
+  fi
+  git -C "$repo" cat-file -e "$AB_SHA^{commit}" 2>/dev/null || ab_fail "$AB_PEER doesn't have $AB_SHA"
+  cur="$(git -C "$repo" rev-parse -q --verify "$o^{commit}" 2>/dev/null)"
+  if [ "$cur" = "$AB_SHA" ]; then :
+  elif [ -z "$cur" ] || git -C "$repo" merge-base --is-ancestor "$cur" "$AB_SHA"; then
+    git -C "$repo" update-ref -m "agent-bridge update-checkout from $pfx" "$o" "$AB_SHA" "$cur" || ab_fail "couldn't update origin/$AB_BRANCH"
+  else
+    echo "origin/$AB_BRANCH on $AB_PEER stays at ${cur:0:9}: it has commits that the client's origin/$AB_BRANCH doesn't."
+  fi
+  echo "origin/$AB_BRANCH on $AB_PEER: $(git -C "$repo" log --oneline -1 "$o")"
+  br="$(git -C "$repo" symbolic-ref -q --short HEAD 2>/dev/null)"
+  dirty="$(git -C "$repo" status --porcelain --untracked-files=no | wc -l | tr -d ' ')"
+  if [ "$br" != "$AB_BRANCH" ]; then echo "Left as it is: the checkout is on '${br:-a detached HEAD}', not $AB_BRANCH (merge origin/$AB_BRANCH there when ready)."
+  elif [ "$dirty" != 0 ]; then echo "Left as it is: $dirty uncommitted change(s) in the checkout (update once they're committed or set aside)."
+  elif [ "$(git -C "$repo" rev-parse HEAD)" = "$AB_SHA" ]; then echo "The checkout's $AB_BRANCH is already at $(git -C "$repo" log --oneline -1)"
+  elif ! git -C "$repo" merge-base --is-ancestor HEAD "$AB_SHA"; then echo "Left as it is: the checkout's $AB_BRANCH has commits that aren't on the client's origin/$AB_BRANCH (merge by hand)."
+  else
+    git -C "$repo" merge -q --ff-only "$AB_SHA" || ab_fail "git merge --ff-only failed (an untracked file in the way?)"
+    echo "The checkout's $AB_BRANCH is now $(git -C "$repo" log --oneline -1)"
+  fi
+}
+
+op_sync() {
+  need_repo
+  local b wt c ahead gd
+  wt="$(wt_of "$name")"
+  b="$bridge/bundles/$pfx-$name.bundle"
+  # Never move a job worktree that holds work the client hasn't fetched (the client checked; this is the backstop)
+  local exists=0
+  wt_check "$name" && exists=1
+  if [ $exists = 1 ]; then
+    [ -z "$(git -C "$wt" status --porcelain)" ] || { rm -f "$b"; ab_fail "the worktree $wt has uncommitted changes; commit and fetch them, or done --force"; }
+    ahead="$(git -C "$wt" rev-list --count "$(br_of "$name")..HEAD" 2>/dev/null || echo '?')"
+    if [ "$ahead" != 0 ] && [ "${AB_FORCE:-0}" != 1 ]; then
+      rm -f "$b"; ab_fail "the worktree $wt has $ahead commit(s) beyond what was synced: agent-bridge $AB_PEER fetch $name first (or sync --force to drop them)"
+    fi
+  fi
+  if [ -f "$b" ]; then
+    git -C "$repo" fetch -q --force "$b" "$AB_TMPREF:refs/heads/$(br_of "$name")"; c=$?; rm -f "$b"
+    [ $c -eq 0 ] || ab_fail "git fetch from the bundle failed ($AB_PEER lacks a commit it was cut against; sync again)"
+  else
+    git -C "$repo" branch -f "$(br_of "$name")" "$AB_SHA" > /dev/null 2>&1 || ab_fail "$AB_PEER doesn't have $AB_SHA"
+  fi
+  if [ $exists = 1 ]; then
+    { git -C "$wt" checkout -q --detach && git -C "$wt" checkout -q -B "$(br_of "$name")-wt" "$(br_of "$name")"; } || ab_fail "couldn't move $wt to $(br_of "$name")"
+  else
+    mkdir -p "$repo/.claude/worktrees"
+    git -C "$repo" worktree add -q -B "$(br_of "$name")-wt" "$wt" "$(br_of "$name")" || ab_fail "couldn't add the worktree $wt"
+  fi
+  # The marker other cleanup tools check before removing a worktree (in the worktree's own git dir: never committed)
+  gd="$(git -C "$wt" rev-parse --absolute-git-dir)"
+  printf 'agent-bridge job\norigin=%s\njob=%s\npeer=%s\nsynced=%s\n' "$pfx" "$name" "$AB_PEER" "$(date +%Y-%m-%dT%H:%M:%S%z)" > "$gd/agent-bridge-job"
+  echo "$AB_PEER worktree $wt at $(git -C "$wt" log --oneline -1)"
+}
+
+op_logs() {
+  local jd log f b
+  jd="$(jd_of "$name")"; log="$jd/log.txt"
+  if [ -n "${AB_STEP:-}" ]; then
+    log=""
+    for f in "$jd"/steps/*.log; do
+      b="${f##*/}"; b="${b%.log}"
+      case $b in "$AB_STEP"|"$AB_STEP"-*|[0-9][0-9]-"$AB_STEP"*|0"$AB_STEP"-*) log=$f; break ;; esac
+    done
+    [ -n "$log" ] || ab_fail "no step '$AB_STEP' in job '$name' (steps: $(paste -sd, - < "$jd/steps.txt" 2>/dev/null))"
+  fi
+  [ -f "$log" ] || ab_fail "no log for job '$name' on $AB_PEER (state: $(ab_state "$name"))"
+  if [ "${AB_FOLLOW:-0}" = 1 ] && [ "$(ab_state "$name")" = running ]; then
+    tail -n "$AB_LINES" -f "$log" &
+    local tp=$!
+    while [ "$(ab_state "$name")" = running ]; do sleep 1; done
+    sleep 0.5; kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null
+  else
+    tail -n "$AB_LINES" "$log"
+  fi
+  local s; s="$(ab_state "$name")"
+  echo "[logs] job=$name state=$s${AB_STEP:+ log=$log}"
+  [ "${AB_FOLLOW:-0}" = 1 ] && exit "$(ab_code_of "$s")"
+  return 0
+}
+
+op_wait() {
+  local s jd start
+  [ "$(ab_state "$name")" = none ] && ab_fail "no job '$name' on $AB_PEER"
+  start="$(date +%s)"
+  while [ "$(ab_state "$name")" = running ]; do
+    if [ "${AB_LIMIT:-0}" -gt 0 ] && [ $(( $(date +%s) - start )) -ge "$AB_LIMIT" ]; then echo "[wait] job=$name still running after ${AB_LIMIT}s"; exit 124; fi
+    sleep 2
+  done
+  s="$(ab_state "$name")"; jd="$(jd_of "$name")"
+  tail -n 20 "$jd/log.txt" 2>/dev/null
+  if [ -s "$jd/result.txt" ]; then echo '[wait] result:'; sed 's/^/  /' "$jd/result.txt"; fi
+  echo "[wait] job=$name state=$s"
+  exit "$(ab_code_of "$s")"
+}
+
+op_stop() {
+  local jd s pids
+  jd_check "$name"
+  jd="$(jd_of "$name")"; s="$(ab_state "$name")"
+  [ "$s" = running ] || { echo "Job '$name' isn't running (state: $s)."; return 0; }
+  date +%Y-%m-%dT%H:%M:%S%z > "$jd/stopped"
+  tree() { local c; for c in $(pgrep -P "$1"); do tree "$c"; done; echo "$1"; }
+  pids="$(tree "$(cat "$jd/pid")")"
+  # shellcheck disable=SC2086
+  kill -TERM $pids 2>/dev/null; sleep 2; kill -KILL $pids 2>/dev/null
+  echo 143 > "$jd/exit"
+  echo "[$AB_PEER job $name] stopped by agent-bridge stop at $(date '+%Y-%m-%d %H:%M:%S')" >> "$jd/log.txt"
+  ab_stop_event "$jd"
+  echo "Stopped job '$name' and its processes."
+}
+# A stopped job that works for a task: its task fails (exit 143), so the creator's task wait ends; into the outbox
+ab_stop_event() {
+  local task origin session id out
+  task="$(sed -n "s/^job_task=//p" "$1/job.env" | tr -d "'")"; [[ $task =~ ^[A-Za-z0-9-]+$ ]] || return 0
+  origin="$(sed -n "s/^job_origin=//p" "$1/job.env" | tr -d "'")"; session="$(sed -n "s/^job_session=//p" "$1/job.env" | tr -d "'")"
+  js() { printf '%s' "$1" | awk 'BEGIN { ORS = ""; printf "\"" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); if (NR > 1) printf "\\n"; printf "%s", $0 } END { printf "\"" }'; }
+  id="$(date +%Y%m%dT%H%M%S)-$AB_PEER-$(printf '%04x' $(( RANDOM * 2 + RANDOM % 2 )))"
+  out="$bridge/outbox/$origin"; mkdir -p "$out"
+  printf '{"protocol": "agent-bridge/2", "id": %s, "from": %s, "from_host": %s, "to": %s, "kind": "task", "task": %s, "thread": %s, "reply_to": %s, "seq": 99999, "created_at": %s, "created_epoch": %s, "subject": %s, "body": %s, "data": {"event": "failed", "exit": 143, "pct": 100, "job": %s}}\n' \
+    "$(js "$id")" "$(js "$AB_PEER/job-$name")" "$(js "$(hostname -s 2>/dev/null || hostname)")" "$(js "$origin/$session")" "$(js "$task")" "$(js "$task")" "$(js "$task")" \
+    "$(js "$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/')")" "$(date +%s)" "$(js "$AB_PEER job $name: stopped")" "$(js "Job $name on $AB_PEER was stopped (agent-bridge stop): exit 143.")" "$(js "$name")" \
+    > "$out/.tmp-$id" && mv -f "$out/.tmp-$id" "$out/$id.json"
+}
+
+op_ls() {
+  local names n
+  names="$(ab_job_names)"
+  [ -n "$names" ] || echo "No jobs from $pfx on $AB_PEER."
+  for n in $names; do ab_job_line "$n" full; done
+}
+
+op_fetch_prep() {
+  local wt n b base
+  wt="$(wt_of "$name")"; base="$(br_of "$name")"
+  wt_check "$name" || ab_fail "no worktree for job '$name' on $AB_PEER"
+  git -C "$repo" rev-parse -q --verify "refs/heads/$base" > /dev/null \
+    || ab_fail "the job's base branch $base is missing on $AB_PEER (removed by another cleanup tool?): its commits can't be told apart. Look with: agent-bridge $AB_PEER run -c 'git -C .claude/worktrees/bridge-$pfx-$name log --oneline -20'"
+  ab_init
+  [ -z "$(git -C "$wt" status --porcelain)" ] || echo "Note: uncommitted changes on $AB_PEER are not fetched (commit them there first)."
+  n="$(git -C "$wt" rev-list --count "$base..HEAD")" || ab_fail "git rev-list $base..HEAD failed in $wt"
+  echo "$n new commit(s) on $AB_PEER"
+  echo "HEAD=$(git -C "$wt" rev-parse HEAD)"
+  b="$bridge/bundles/$pfx-$name-back.bundle"; rm -f "$b"
+  if [ "$n" -gt 0 ]; then git -C "$wt" bundle create -q "$b" "$base..HEAD" || ab_fail 'git bundle create failed'; echo BUNDLE=yes; else echo BUNDLE=none; fi
+}
+op_rm_bundles() { rm -f "$bridge/bundles/$pfx-$name.bundle" "$bridge/bundles/$pfx-$name-back.bundle"; }
+op_remove() { need_repo; local n; for n in $AB_NAMES; do ab_remove_job "$n" || return $?; done; }
+# Where a job's file is, for the client's `get` (it never copies a file that isn't there: scp can hang on one)
+op_locate() {
+  local f
+  case $AB_PATH in @build/*) f="$(bd_of "$name")/${AB_PATH#@build/}" ;; *) f="$(wt_of "$name")/$AB_PATH" ;; esac
+  if [ -f "$f" ]; then echo "FOUND=$f"; echo "SIZE=$(wc -c < "$f" | tr -d ' ')"; else echo "MISSING=$f"; fi
+}
+op_result() { # the job's state and per-step results, for the client's guard
+  local jd; jd="$(jd_of "$name")"
+  echo "STATE=$(ab_state "$name")"
+  [ -f "$jd/result.txt" ] && cat "$jd/result.txt"
+  return 0
+}
+
+ab_mtime() { if [ "$os" = Darwin ]; then stat -f %m "$1"; else stat -c %Y "$1"; fi; }
+# JOB <name> <head> <dirty> <state> <idle minutes> <ahead>. Idle counts from the newest of: the worktree's last commit,
+# its git admin files (HEAD and index move on sync and checkout), the job folder (started, exit, log) and builds in its
+# build folder. ahead = commits beyond the base branch ('?' when the base is missing).
+op_clean_scan() {
+  need_repo
+  local n wt last idle d m head dirty ahead gd
+  for n in $(ab_job_names); do
+    wt="$(wt_of "$n")"; gd=""
+    last=0
+    if wt_real "$n"; then
+      last="$(git -C "$wt" log -1 --format=%ct)"
+      gd="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)"
+    fi
+    for d in ${gd:+"$gd/HEAD" "$gd/index"} "$(jd_of "$n")" "$(jd_of "$n")/started" "$(jd_of "$n")/exit" "$(jd_of "$n")/log.txt" \
+             "$(bd_of "$n")" "$(bd_of "$n")"/* "$(bd_of "$n")"/*/deps "$(bd_of "$n")"/*/*/deps; do
+      [ -e "$d" ] || continue
+      m="$(ab_mtime "$d")"; [ "$m" -gt "$last" ] && last=$m
+    done
+    idle=99999; [ "$last" -gt 0 ] && idle=$(( ($(date +%s) - last) / 60 ))
+    if wt_real "$n"; then
+      head="$(git -C "$wt" rev-parse HEAD)"; dirty="$(git -C "$wt" status --porcelain | wc -l | tr -d ' ')"
+      ahead="$(git -C "$wt" rev-list --count "$(br_of "$n")..HEAD" 2>/dev/null)" || ahead='?'
+    else head=none; dirty=0; ahead=0; fi
+    echo "JOB $n $head $dirty $(ab_state "$n") $idle $ahead"
+  done
+}
+# Build folders this origin made (bridge-<origin>-* marked with its .agent-bridge-origin, never anything else in a shared
+# folder): ORPHAN when its job is gone, STALE when nothing was built in it for AB_STALE_DAYS days. With AB_APPLY=1 they
+# are removed. Lines are tab-separated, so paths with spaces survive.
+op_sweep() {
+  local d n root days=${AB_STALE_DAYS:-7} age a x line tab
+  tab="$(printf '\t')"
+  root="$(bd_root)"
+  for d in "$root/bridge-$pfx-"*; do
+    [ -d "$d" ] || continue
+    [ "$(cat "$d/.agent-bridge-origin" 2>/dev/null)" = "$pfx" ] || continue   # another origin's, or not ours at all
+    n="${d##*/}"; n="${n#bridge-"$pfx"-}"
+    line=""
+    if [ ! -e "$(wt_of "$n")" ] && [ ! -d "$(jd_of "$n")" ]; then line="ORPHAN$tab$d"
+    elif [ "$(ab_state "$n")" != running ]; then
+      age=$(( ($(date +%s) - $(ab_mtime "$d")) / 86400 ))
+      for x in "$d"/* "$d"/*/deps "$d"/*/*/deps; do [ -e "$x" ] || continue; a=$(( ($(date +%s) - $(ab_mtime "$x")) / 86400 )); [ "$a" -lt "$age" ] && age=$a; done
+      [ "$age" -ge "$days" ] && line="STALE$tab$d$tab$age"
+    fi
+    [ -n "$line" ] || continue
+    echo "$line"
+    if [ "${AB_APPLY:-0}" = 1 ]; then rm -rf "$d" && echo "removed$tab$d"; fi
+  done
+}
+
+op_run() {
+  need_repo
+  cd "$repo" || exit 2
+  local code; code="$(ab_unb64 "$AB_USER_B64")"
+  "$(ab_login_shell)" -lc "$code" < /dev/null
+}
+
+op_exchange() {
+  ab_init
+  local id b64 out="$bridge/outbox/$pfx" f b
+  while IFS="$(printf '\t')" read -r id b64; do
+    case $id in ''|*[!A-Za-z0-9-]*) continue ;; esac
+    [ -n "$b64" ] || continue
+    if [ ! -e "$bridge/inbox/$id.json" ] && [ ! -e "$bridge/archive/$id.json" ]; then
+      ab_unb64 "$b64" > "$bridge/inbox/.tmp-$id-$$" && mv -f "$bridge/inbox/.tmp-$id-$$" "$bridge/inbox/$id.json"
+      rm -f "$bridge/inbox/.tmp-$id-$$"
+    fi
+    echo "ACK $id"
+  done <<EOF
+$(ab_unb64 "${AB_INCOMING:-}")
+EOF
+  for f in "$out"/*.json; do b="${f##*/}"; echo "MSG ${b%.json} $(base64 < "$f" | tr -d '\n')"; done
+}
+op_confirm() {
+  local id
+  for id in $AB_IDS; do
+    case $id in *[!A-Za-z0-9-]*) continue ;; esac
+    [ -f "$bridge/outbox/$pfx/$id.json" ] && mv -f "$bridge/outbox/$pfx/$id.json" "$bridge/sent/$id.json"
+  done
+  return 0
+}
+
+# The link answers: who and what this machine is, and how busy, cheaply (no repo needed)
+op_ping() {
+  local up=0 load cores
+  if [ "$os" = Darwin ]; then
+    up=$(( $(date +%s) - $(sysctl -n kern.boottime 2>/dev/null | sed -E 's/^[^0-9]*([0-9]+).*/\1/') ))
+    load="$(sysctl -n vm.loadavg 2>/dev/null | awk '{ print $2 }')"; cores="$(sysctl -n hw.ncpu)"
+  else
+    up="$(awk '{ printf "%d", $1 }' /proc/uptime 2>/dev/null)"; load="$(awk '{ print $1 }' /proc/loadavg 2>/dev/null)"
+    cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
+  fi
+  printf 'PONG=1\nEPOCH=%s\nOS=%s\nHOST=%s\nUSER=%s\nUPTIME_S=%s\nLOAD1=%s\nCORES=%s\nREPO_OK=%s\n' "$(date +%s)" \
+    "$( [ "$os" = Darwin ] && echo macos || echo linux )" "$(hostname -s 2>/dev/null || hostname)" "$USER" "${up:-0}" "${load:-?}" "${cores:-?}" \
+    "$( [ -n "${AB_REPO:-}" ] && { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; } && echo 1 || echo 0)"
+}
+
+# Where this project's clone is on this machine: repos that hold its first commit, the configured one first, then
+# the usual source folders (three levels down; worktrees, dependency and system folders skipped). AB_CHECK=<path>
+# checks just that one.
+op_locate_repo() {
+  local root="${AB_ROOT_COMMIT:-}" d g seen=" " n=0 base
+  [[ $root =~ ^[0-9a-f]{40,64}$ ]] || ab_fail "locate_repo needs the project's first commit"
+  ab_has_root() { { [ -d "$1/.git" ] || [ -f "$1/.git" ]; } && git -C "$1" cat-file -e "$root^{commit}" 2>/dev/null; }
+  ab_found() { local r; r="$(cd "$1" 2>/dev/null && pwd -P)" || return 0; case $seen in *" $r "*) return 0 ;; esac; seen+="$r "; echo "REPO $1"; }
+  if [ -n "${AB_CHECK:-}" ]; then d="$(ab_expand "$AB_CHECK")"; ab_has_root "$d" && ab_found "$d"; return 0; fi
+  { [ -n "${AB_REPO:-}" ] && ab_has_root "$repo" && ab_found "$repo"
+  for base in "$HOME/src" "$HOME/code" "$HOME/GitHub" "$HOME/github" "$HOME/Projects" "$HOME/projects" "$HOME/dev" "$HOME/Developer" \
+      "$HOME/work" "$HOME/repos" "$HOME/git" "$HOME/source" "$HOME/workspace" "$HOME"; do
+    [ -d "$base" ] || continue
+    while IFS= read -r g; do
+      d="${g%/.git}"
+      case $d in */.claude/worktrees/*) continue ;; esac
+      n=$((n + 1)); (( n > 400 )) && break
+      ab_has_root "$d" && ab_found "$d"
+    done < <(find "$base" -maxdepth 3 \( -name node_modules -o -name target -o -name .cache -o -name Library -o -name .Trash \
+               -o -name Documents -o -name Desktop -o -name Downloads -o -name Pictures -o -name Movies -o -name Music -o -name worktrees \) -prune \
+               -o -name .git -print 2>/dev/null)
+  done; } | awk -v p="$AB_PROJECT" '{ n = split($2, x, "/"); if (x[n] == p) print; else rest[++m] = $0 } END { for (i = 1; i <= m; i++) print rest[i] }'
+  return 0
+}
+
+ab_op() {
+  case $1 in
+    check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm|ping|locate_repo)
+      "op_$1" ;;
+    *) ab_fail "unknown operation '$1' (client and peer versions differ?)" ;;
+  esac
+}
