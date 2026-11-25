@@ -17,6 +17,7 @@ keeps it out of git):
 | `read/` | An empty file `<id>` marks that inbox message as read. |
 | `archive/` | Read messages filed away (`archive`). |
 | `status/` | `<machine>-<session>.json`: what each agent here is doing (`status --set`), read by the peers' `status`. |
+| `rejected/`, `rejected.log` | Messages that failed the sender check (below), kept for a look, and why. |
 | `tasks/` | `<task id>.events`: every event of a task, one JSON message per line, each id once. The task's state is folded from it. |
 | `acked/`, `acks-sent/` | An empty file `<id>`: a read receipt came back for that message / was sent for it. |
 | `seq/` | `<peer>`: the last sequence number used for messages to that peer. |
@@ -43,7 +44,8 @@ One UTF-8 JSON file, `<id>.json`, written atomically (a temp file, then a rename
 }
 ```
 
-- `id`: `<local time, yyyyMMddTHHmmss>-<sender machine>-<4 hex digits>`; only letters, digits and `-`. Unique per sender.
+- `id`: `<local time, yyyyMMddTHHmmss>-<sender machine>-<8 hex digits>` (4 before 0.3; both are read); only letters,
+  digits and `-`. Unique per sender: ids are deduplicated, so the random part must not collide.
 - `from` / `to`: `<machine>/<session>`. The machine is the name in the configs; **use the same name for a machine on
   every side** (machine A's `self` is the peer key machine B uses for it). The session is the agent's branch or
   `AGENT_BRIDGE_SESSION`; `any` means whoever is there.
@@ -118,6 +120,10 @@ still prints every event.
   (`back_ssh` in the config); otherwise they wait in its outbox until this machine's next exchange, `watch` or
   `wait-reply` pulls them.
 - **Duplicates** are dropped by id at every step, so a retry after a dropped link never doubles a message.
+- **Each machine speaks for itself.** A delivered message must be JSON, with the id it was sent under, a `from` whose
+  machine is the one that delivered it, and a `to` whose machine is the receiver (1 MB at most). Anything else is
+  acknowledged (so it isn't sent again) but kept in `rejected/`, with a line in `rejected.log`
+  (`<epoch>\t<id>\t<delivered by>\t<reason>`), and never read, listed or folded into a task.
 - **Waking up:** `watch` exchanges every `--interval` seconds (default 15) and prints one line per new message
   (`msg id=... kind=... from=... to=... reply_to=... subject="..."`) and `link down: <peer>: <reason>` / `link up`
   when a peer goes away or comes back. Use it under Monitor, or `watch --once --new` with `run_in_background`.

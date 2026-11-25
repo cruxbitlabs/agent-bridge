@@ -7,7 +7,8 @@
   Administrator here. Safe to run again (for example with new source addresses).
 
 .DESCRIPTION
-  Installs OpenSSH Server and hardens it: key only, this one user only, no forwarding or tunnels of any kind. It allows
+  Installs OpenSSH Server and hardens it: key only, only the users it let in (this one, and those of earlier runs), no
+  forwarding or tunnels of any kind; the old sshd_config is kept until sshd -t accepts the new one. It allows
   the other machine's one public key, usable only from the given source addresses (from="..."), and a firewall rule
   for the SSH port from those addresses only (the installer's any-address rule is turned off). PowerShell 7 becomes
   the SSH shell. At the end it prints the user, this machine's addresses and the host key fingerprint, which the owner
@@ -57,6 +58,10 @@ Start-Service sshd   # creates the default sshd_config on first start
 $cfg = "$env:ProgramData\ssh\sshd_config"
 $begin = '# --- agent-bridge ---'; $end = '# --- end agent-bridge ---'
 $text = Get-Content $cfg -Raw
+# Users an earlier run let in stay in (another administrator's pairing must not be shut out by this one)
+$users = @(@([regex]::Matches($text, "(?s)$([regex]::Escape($begin)).*?$([regex]::Escape($end))") | ForEach-Object {
+        [regex]::Matches($_.Value, '(?m)^AllowUsers[ \t]+(.+)$') | ForEach-Object { $_.Groups[1].Value -split '\s+' } }) + $User |
+    Where-Object { $_ } | Select-Object -Unique)
 $text = [regex]::Replace($text, "(?s)$([regex]::Escape($begin)).*?$([regex]::Escape($end))\r?\n*", '')
 $block = @"
 $begin
@@ -65,7 +70,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitEmptyPasswords no
 PubkeyAuthentication yes
-AllowUsers $User
+AllowUsers $($users -join ' ')
 AllowTcpForwarding no
 AllowStreamLocalForwarding no
 GatewayPorts no
@@ -77,7 +82,17 @@ LoginGraceTime 30
 $end
 
 "@
-Set-Content -Path $cfg -Value ($block + $text) -Encoding ascii -NoNewline
+# A copy first; the new config goes live only if sshd accepts it, otherwise the copy comes back
+$backup = "$cfg.agent-bridge-prev"
+Copy-Item -LiteralPath $cfg -Destination $backup -Force
+Set-Content -Path $cfg -Value ($block + $text) -Encoding utf8NoBOM -NoNewline
+$sshdExe = (Get-Command sshd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $sshdExe) { $sshdExe = "$env:WINDIR\System32\OpenSSH\sshd.exe" }
+$check = & $sshdExe -t 2>&1
+if ($LASTEXITCODE) {
+    Copy-Item -LiteralPath $backup -Destination $cfg -Force
+    throw "sshd rejected the new configuration, so the previous one is back: $($check -join ' ')"
+}
 
 # 3. The key, usable only from the source addresses and without forwarding. An existing line for the same key is
 #    replaced, so a re-run never leaves an old from= behind.
@@ -93,7 +108,11 @@ $existing = @(if (Test-Path $keys) { Get-Content $keys } else { @() })
 $kept = @($existing | Where-Object { $_ -and $_ -notmatch [regex]::Escape($keyBody) })
 $replaced = $existing.Count - $kept.Count - @($existing | Where-Object { -not $_ }).Count
 Set-Content -Path $keys -Value (@($kept) + $line) -Encoding ascii
-if ($isAdmin) { icacls $keys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null }
+# By SID: the group names are translated on non-English Windows
+if ($isAdmin) {
+    icacls $keys /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
+    if (@($kept | Where-Object { $_ -notmatch '^\s*#' }).Count) { Write-Warning "$keys is shared by every administrator on this machine: each key in it can log in as each administrator in AllowUsers ($($users -join ', '))." }
+}
 }
 
 # 4. Firewall: the SSH port from the source addresses only. The installer's own rule allows any address: turn it off.
@@ -106,7 +125,7 @@ if ($Add -and $old) {   # keep the addresses it already admits
 }
 if ($old) { $old | Remove-NetFirewallRule }
 New-NetFirewallRule -Name 'agent-bridge-ssh' -DisplayName 'SSH for agent-bridge (listed addresses only)' -Direction Inbound `
-    -Protocol TCP -LocalPort $Port -RemoteAddress $remote -Action Allow -Profile Any | Out-Null
+    -Protocol TCP -LocalPort $Port -RemoteAddress $remote -Action Allow -Profile Private, Domain | Out-Null
 # mDNS for agent-bridge's own responder (pair, advertise): UDP 5353 into PowerShell 7, from the local subnet only
 $pw = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
 if ($pw) {
@@ -127,7 +146,7 @@ Write-Host "`nUSER: $User"
 Write-Host ("ADDRESSES: " + ((Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }).IPAddress -join ', '))
 Write-Host "PORT: $Port"
 if ($PubKey) { Write-Host "KEY: allowed from $($SourceIPs -join ', ') in $keys$(if ($replaced -gt 0) { " (replaced the key's old line)" })" }
-Write-Host "FIREWALL: port $Port from $($remote -join ', ')"
+Write-Host "FIREWALL: port $Port from $($remote -join ', ') (Private and Domain networks; a network marked Public stays closed)"
 Write-Host "HOST KEY:"
 ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub"
 Write-Host "sshd: $((Get-Service sshd).Status), default shell: $(if ($pwsh) { $pwsh } else { 'unchanged' })"

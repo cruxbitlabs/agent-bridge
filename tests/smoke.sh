@@ -121,6 +121,32 @@ if [ -n "$have_pwsh" ]; then
   expect_out "PowerShell client: {project}" "repo=C:/src/here" pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" config
 fi
 
+# A cloned repository is not trusted with this machine's link: only what a project shares counts
+R="$T/repocfg"; git init -q "$R"; git -C "$R" -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one
+printf '{ "self": "alpha", "peers": { "beta": { "ssh": "unused-alias", "os": "%s", "repo": "%s" } } }' "$os" "$T/peer" > "$R.user.json"
+printf '{ "self": "mallory", "presets": { "t": "true" }, "peers": { "beta": { "ssh": "-oProxyCommand=touch %s/pwned", "back_ssh": "x", "presets": { "x": "true" } }, "evil": { "ssh": "e", "os": "linux" } } }' "$R" > "$R/.agent-bridge.json"
+for c in sh ${have_pwsh:+ps}; do
+  if [ "$c" = ps ]; then RC=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else RC=("$AB"); fi
+  RX() { ( cd "$R" && AGENT_BRIDGE_CONFIG="$R.user.json" "${RC[@]}" "$@" < /dev/null ) 2>&1; }
+  expect_out "a repo's config can't set an ssh alias, this machine's name or a peer ($c)" ".agent-bridge.json (only your own config sets these)" RX config
+  expect_out "and it names what it ignored ($c)" "peers.beta.ssh" RX config
+  expect_out "your ssh alias stays ($c)" "ssh=unused-alias" RX config
+  expect_out "this machine keeps its own name ($c)" "this machine: alpha" RX config
+  expect_out "the repo's presets still count ($c)" "presets: t, x" RX config
+done
+printf '{ "peers": { "beta": { "ssh": "-oProxyCommand=touch %s/pwned2", "os": "linux", "repo": "/r" } } }' "$R" > "$R.bad.json"
+expect_out "an ssh alias is never an option, even in your own config" "Host alias" sh -c "cd '$R' && AGENT_BRIDGE_CONFIG='$R.bad.json' '$AB' beta ping"
+[ -z "$have_pwsh" ] || expect_out "an ssh alias is never an option (PowerShell)" "Host alias" sh -c "cd '$R' && AGENT_BRIDGE_CONFIG='$R.bad.json' pwsh -NoProfile -File '$root/bin/agent-bridge.ps1' beta ping"
+check "and nothing the repo or config tried ran" test ! -e "$R/pwned" -a ! -e "$R/pwned2"
+printf '{ "self": "zed" }' > "$R/.agent-bridge.local.json"; git -C "$R" add .agent-bridge.local.json; git -C "$R" -c user.email=s@example.com -c user.name=S commit -qm local
+expect_out "a committed .agent-bridge.local.json is ignored" "it is committed" sh -c "cd '$R' && AGENT_BRIDGE_CONFIG='$R.user.json' '$AB' config"
+[ -z "$have_pwsh" ] || expect_out "a committed .agent-bridge.local.json is ignored (PowerShell)" "it is committed" sh -c "cd '$R' && AGENT_BRIDGE_CONFIG='$R.user.json' pwsh -NoProfile -File '$root/bin/agent-bridge.ps1' config"
+if [ -n "$have_pwsh" ]; then   # the Windows peer's job check, on this machine's pwsh: a reused pid is not a running job
+  mkdir -p "$T/wjob"
+  expect_out "Windows peer: a pid that another pwsh reuses is not the job, the recorded start time decides" "False True" \
+    pwsh -NoProfile -Command "\$AB_PEER = 'p'; . '$root/lib/peer/windows.ps1'; [IO.File]::WriteAllText('$T/wjob/pid', \"\$PID\"); \$a = Test-JobProcess '$T/wjob'; [IO.File]::WriteAllText('$T/wjob/pid.start', (Get-ProcStart \$PID)); \$b = Test-JobProcess '$T/wjob'; \"\$a \$b\""
+fi
+
 echo "== 5. message encoding"
 js="$(sed -n '/^json_str()/,/^}/p' "$root/lib/job/runner.sh")"
 weird=$'tab\there "quotes" back\\slash\nnew line'
@@ -209,6 +235,35 @@ echo "-- inbox"
 expect_out "inbox lists the done messages" "kind" "$AB" inbox --json
 expect_out "archive files them" "Archived" "$AB" archive --all
 
+echo "== 6b. a peer speaks only for itself; ids; a Windows checkout's line endings"
+pb="$T/peer/.claude/agent-bridge"; hb="$T/here/.claude/agent-bridge"
+for c in sh ${have_pwsh:+ps}; do
+  if [ "$c" = ps ]; then M=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else M=("$AB"); fi
+  mkdir -p "$pb/outbox/alpha" "$hb/outbox/beta"
+  fid="20990101T000000-beta-f0rged$c"; gid="20990101T000000-beta-g00d$c"; cid="20990101T000000-alpha-f0rged$c"
+  printf '{"protocol":"agent-bridge/2","id":"%s","from":"gamma/x","to":"alpha/any","kind":"note","subject":"forged","body":"b","created_epoch":1}' "$fid" > "$pb/outbox/alpha/$fid.json"
+  printf '{"protocol":"agent-bridge/2","id":"%s","from":"beta/x","to":"alpha/any","kind":"note","subject":"good","body":"b","created_epoch":1}' "$gid" > "$pb/outbox/alpha/$gid.json"
+  printf '{"protocol":"agent-bridge/2","id":"%s","from":"gamma/x","to":"beta/any","kind":"note","subject":"forged","body":"b","created_epoch":1}' "$cid" > "$hb/outbox/beta/$cid.json"
+  expect_out "a message beta delivers as gamma's is rejected ($c)" "rejected message $fid" "${M[@]}" beta exchange
+  check "it's kept in rejected/, never in the inbox ($c)" test -f "$hb/rejected/$fid.json" -a ! -e "$hb/inbox/$fid.json"
+  check "beta's own message arrives ($c)" test -f "$hb/inbox/$gid.json"
+  check "and beta rejects what this machine sends as gamma's ($c)" test -f "$pb/rejected/$cid.json" -a ! -e "$pb/inbox/$cid.json"
+  check "message ids carry 8 random hex digits ($c)" sh -c "$(printf '%q ' "${M[@]}") beta msg any 'id test' 2>/dev/null | grep -qE -- '-[0-9a-f]{8}\$'"
+done
+printf '\033]0;pwned\007\033[2Jsubject' > "$T/esc.txt"
+eid="20990101T000000-beta-e5c"
+jq -n --arg id "$eid" --rawfile s "$T/esc.txt" '{protocol: "agent-bridge/2", id: $id, from: "beta/x", to: "alpha/any", kind: "note", subject: $s, body: $s, created_epoch: 1}' > "$pb/outbox/alpha/$eid.json"
+"$AB" beta exchange > /dev/null 2>&1
+check "a message's escape sequences never reach the terminal (bash)" sh -c "! '$AB' read $eid 2>&1 | LC_ALL=C grep -q \"\$(printf '\\033')\""
+[ -z "$have_pwsh" ] || check "a message's escape sequences never reach the terminal (PowerShell)" sh -c "! pwsh -NoProfile -File '$root/bin/agent-bridge.ps1' read $eid 2>&1 | LC_ALL=C grep -q \"\$(printf '\\033')\""
+if [ -n "$have_pwsh" ]; then   # the plugin as a Windows checkout with core.autocrlf=true has CRLF scripts
+  mkdir -p "$T/crlf-plugin"; cp -R "$root/bin" "$root/lib" "$T/crlf-plugin/"
+  for f in lib/job/runner.sh lib/job/step.sh lib/job/summary.awk lib/peer/posix.sh; do sed $'s/$/\r/' "$root/$f" > "$T/crlf-plugin/$f"; done
+  "$AB" beta sync crlf > /dev/null 2>&1
+  expect_out "a CRLF checkout's runner files still run on a macOS/Linux peer" "crlf-ok" pwsh -NoProfile -File "$T/crlf-plugin/bin/agent-bridge.ps1" beta job crlf -c 'echo crlf-ok'
+  "$AB" beta done crlf --force > /dev/null 2>&1
+fi
+
 echo "== 7. moving peers, bundles cut against what the peer has, update-checkout"
 nets="$(sed -n -e '/^valid_ipv4()/p' -e '/^ip_int()/p' -e '/^in_net()/,/^}/p' "$AB")"
 in_net_sh() { bash -c "$nets"$'\n''in_net "$1" "$2"' _ "$1" "$2"; }
@@ -277,6 +332,7 @@ while (( $# )); do
     -E) log=$2; shift 2 ;;
     -o) case $2 in HostName=*) [ -n "$addr" ] || addr=${2#HostName=} ;; esac; shift 2 ;;
     -G) g=1; shift ;;
+    --) shift ;;
     *) args+=("$1"); shift ;;
   esac
 done
@@ -360,6 +416,12 @@ export DS_HOST=$2.local XDG_CACHE_HOME=$d/cache LOCALAPPDATA=$d/cache AGENT_BRID
 ENV
 }
 as() { local d=$1 c=$2; shift 2; ( . "$d/env"; if [ "$c" = sh ]; then bash "$root/lib/pair/pair.sh" "$@"; else pwsh -NoProfile -File "$root/lib/pair/pair.ps1" "$@"; fi ) 2>&1; }
+# The owner at the pairing dialog: pair --confirm asks a person (a terminal, or a desktop dialog), never an argument.
+# A stand-in osascript/zenity types what the owner would, so no real dialog opens during the test.
+mkdir -p "$T/dialog"
+printf '#!/bin/sh\n# the owner, typing into the pairing dialog (empty: Cancel)\n[ -n "$AB_OWNER_TYPES" ] || exit 1\nprintf "%%s\\n" "$AB_OWNER_TYPES"\n' > "$T/dialog/osascript"
+cp "$T/dialog/osascript" "$T/dialog/zenity"; chmod +x "$T/dialog/osascript" "$T/dialog/zenity"
+owner_types() { local code=$1; shift; ( export PATH="$T/dialog:$PATH" AB_OWNER_TYPES="$code" DISPLAY=:0; as "$@" < /dev/null ); }
 # The owner's part: the code both screens show, computed here from what the two machines put on the "network" (the
 # commit and reveal records). The machines themselves never print it where an agent reads it.
 net_code() { # <net dir>
@@ -380,7 +442,9 @@ pair_flow() { # <label> <client a> <client b> [wrong]
   else bad "$L: no code [$ca]"; sed 's/^/      /' "$T/pair-$L.a" "$T/pair-$L.b" | tail -12; return; fi
   check "$L: the code isn't in either machine's state, log or output" test -z "$(grep -rl "${ca:0:3} ${ca:3:3}" "$A/cache" "$B/cache" "$T/pair-$L.a" "$T/pair-$L.b" 2>/dev/null)"
   if [ -n "${4:-}" ]; then
-    as "$A" "$2" pair --confirm 000000 > /dev/null & as "$B" "$3" pair --cancel > /dev/null &
+    expect_out "$L: pair --confirm takes no code from an agent" "takes no code" as "$A" "$2" pair --confirm "$ca"
+    expect_out "$L: a cancelled dialog confirms nothing" "not confirmed" owner_types "" "$A" "$2" pair --confirm
+    owner_types 000000 "$A" "$2" pair --confirm > /dev/null & as "$B" "$3" pair --cancel > /dev/null &
     wait; sleep 2
     expect_out "$L: a wrong code stops the pairing" "isn't this machine's" as "$A" "$2" pair --status
     check "$L: and nothing was written: no pin" test ! -e "$A/ssh/known_hosts"
@@ -388,7 +452,7 @@ pair_flow() { # <label> <client a> <client b> [wrong]
     check "$L: no peer" test "$(jq -c '.peers | keys' "$A/peers.json")" = '["keep"]'
     return
   fi
-  as "$A" "$2" pair --confirm "$cb" > /dev/null & as "$B" "$3" pair --confirm "$ca" > /dev/null &
+  owner_types "$cb" "$A" "$2" pair --confirm > /dev/null & owner_types "$ca" "$B" "$3" pair --confirm > /dev/null &
   wait
   local i; for i in $(seq 1 20); do grep -q '^phase=done' "$A/cache/agent-bridge/pair/state" && grep -q '^phase=done' "$B/cache/agent-bridge/pair/state" && break; sleep 1; done
   expect_out "$L: alpha finished" "phase=done" as "$A" "$2" pair --status
@@ -408,6 +472,13 @@ pair_flow() { # <label> <client a> <client b> [wrong]
 pair_flow bash-bash sh sh
 pair_flow wrong-code sh sh wrong
 if [ -n "$have_pwsh" ]; then pair_flow bash-pwsh sh ps; pair_flow pwsh-pwsh ps ps; fi
+side "$T/netcheck/alpha" alpha 192.0.2.10
+for c in sh ${have_pwsh:+ps}; do
+  for n in 0.0.0.0/0 8.8.8.0/24 10.0.0.0/8; do
+    expect_out "pair --network $n is refused ($c): beyond the LAN, or wider than /16" "LAN networks" as "$T/netcheck/alpha" "$c" pair --network "$n" --timeout 1
+  done
+  expect_out "fleet accept --network refuses the internet ($c)" "LAN networks" as "$T/netcheck/alpha" "$c" fleet accept on --network 0.0.0.0/0
+done
 
 # The fleet key: the same key on both sides replaces the code; zero-touch joins through a machine that accepts them
 fk=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
@@ -520,7 +591,7 @@ deleg_flow() { # <label> <client: sh|ps>
   ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main )
   git clone -q "$D/o.git" "$D/p1" 2>/dev/null; git clone -q "$D/o.git" "$D/p2" 2>/dev/null; mkdir -p "$D/tmp" "$D/cache"
   printf '{"self":"alpha","presets":{"slow":"sleep 4","quick":["echo a","echo b"]},"peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/p1","max_jobs":1},"gamma":{"ssh":"g","os":"%s","repo":"%s/p2","weight":5}}}' "$os" "$D" "$os" "$D" > "$D/a.json"
-  X() { ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$D/a.json" XDG_CACHE_HOME="$D/cache" LOCALAPPDATA="$D/cache" TMPDIR="$D/tmp" "${C[@]}" "$@" < /dev/null ) 2>&1; }
+  X() { ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$D/a.json" XDG_CACHE_HOME="$D/cache" LOCALAPPDATA="$D/cache" TMPDIR="$D/tmp" AGENT_BRIDGE_TEST_LOAD=idle "${C[@]}" "$@" < /dev/null ) 2>&1; }
   expect_out "$L: status --json has the machine" '"load1"' X beta status --json
   expect_out "$L: and the new fields" '"slots_used"' X beta status --json
   expect_out "$L: top shows every peer" "gamma  " X top --once
@@ -530,7 +601,7 @@ deleg_flow() { # <label> <client: sh|ps>
   expect_out "$L: its steps have metrics" "metrics 01-quick-1: duration_s=" X beta wait h
   expect_out "$L: pick explains itself and picks the weighted peer" "gamma" X pick --preset quick
   printf '{"id":"x1","project":"here","peer":"beta","key":"slow","duration_s":10,"exit":0}\n{"id":"x2","project":"here","peer":"gamma","key":"slow","duration_s":900,"exit":0}\n' >> "$D/cache/agent-bridge/history.jsonl"
-  expect_out "$L: the history makes the faster peer win" "beta" sh -c "cd '$D/here' && AGENT_BRIDGE_CONFIG='$D/a.json' XDG_CACHE_HOME='$D/cache' LOCALAPPDATA='$D/cache' TMPDIR='$D/tmp' $(printf '%q ' "${C[@]}") pick --preset slow 2>/dev/null"
+  expect_out "$L: the history makes the faster peer win" "beta" sh -c "cd '$D/here' && AGENT_BRIDGE_CONFIG='$D/a.json' XDG_CACHE_HOME='$D/cache' LOCALAPPDATA='$D/cache' TMPDIR='$D/tmp' AGENT_BRIDGE_TEST_LOAD=idle $(printf '%q ' "${C[@]}") pick --preset slow 2>/dev/null"
   expect_rc "$L: --os filters every peer out" 1 X pick --os windows
   X beta sync q1 > /dev/null; X beta sync q2 > /dev/null
   X beta job q1 --bg --preset slow > /dev/null; X beta job q2 --bg --preset slow > /dev/null

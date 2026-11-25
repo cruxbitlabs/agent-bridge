@@ -11,10 +11,12 @@ only other machine pairing is picked by itself).
    machine now (on Windows: `pwsh -File <plugin>/bin/agent-bridge.ps1 pair`).
 2. `agent-bridge pair --bg $ARGUMENTS`, then `agent-bridge pair --status` until `phase=code` (or `phase=failed`: report
    the reason and stop).
-3. Show the user this machine's code, the other machine's name, address and host-key fingerprint. Ask the user, with
-   the question tool, **which code the other machine shows**. Do not offer this machine's code as an answer.
-4. `agent-bridge pair --confirm <the code the user typed>`. If it says the codes differ, stop and tell the user:
-   something else answered, or a side restarted; nothing was written here.
+3. Show the user the other machine's name, address and host-key fingerprint, and tell them this machine's code is in
+   its desktop notification.
+4. `agent-bridge pair --confirm` (it takes no code). It opens a dialog on this machine where **the user** types the
+   code the other machine shows: tell them it's there, and never answer it yourself. If it says the codes differ,
+   stop and tell the user: something else answered, or a side restarted; nothing was written here. If there is no
+   desktop, the user runs `agent-bridge pair --confirm` in a terminal on this machine.
 5. `agent-bridge pair --status` until `phase=done`. Report the `link=` line. If a `sshd:` line says NOT updated,
    show the user the command it names (they run it: sudo, or an elevated PowerShell). Never run sudo yourself
    without the user, and never change the other machine's settings over the link.

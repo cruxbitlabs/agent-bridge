@@ -11,7 +11,9 @@
   pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg]
                                        pair with a machine running `pair` at the same time: both show the same
                                        6-digit code; the owner confirms it on each, and only then is anything written
-  pair --status | --confirm <code> | --cancel
+  pair --status | --confirm | --cancel
+                                       --confirm asks the owner (this console, or a dialog on this machine's desktop)
+                                       for the code the OTHER machine shows; it takes no code itself
   unpair <peer> [--yes]                remove what pairing wrote here for <peer>
   advertise --install | --uninstall | --status | --run
   fleet init | join | show | status | leave | accept on|off [--network CIDR]
@@ -120,6 +122,16 @@ function Get-Sha256([string]$s) { [Convert]::ToHexString([Security.Cryptography.
 function Get-RandHex([int]$n) { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes($n)).ToLowerInvariant() }
 function Test-IPv4([string]$a) { $a -match '^\d{1,3}(\.\d{1,3}){3}$' -and -not @($a -split '\.' | Where-Object { [int]$_ -gt 255 }).Count }
 function Test-Cidr([string]$a) { $n, $b = $a -split '/', 2; (Test-IPv4 $n) -and ($null -eq $b -or $b -match '^([0-9]|[12][0-9]|3[0-2])$') }
+# Where the owner may let peers in from: a private (RFC 1918) or carrier-grade NAT (VPN) range, or a documentation
+# range (the examples), /16 or narrower. Never the internet, never "everywhere".
+function Test-LanCidr([string]$a) {
+    if (-not (Test-Cidr $a)) { return $false }
+    $n, $b = $a -split '/', 2; $bits = if ($null -eq $b) { 32 } else { [int]$b }
+    if ($bits -lt 16) { return $false }
+    $o = [int[]]($n -split '\.'); $x = $o[0]; $y = $o[1]
+    $x -eq 10 -or ($x -eq 172 -and $y -ge 16 -and $y -le 31) -or ($x -eq 192 -and $y -eq 168) -or ($x -eq 100 -and $y -ge 64 -and $y -le 127) -or
+        ($x -eq 192 -and $y -eq 0) -or ($x -eq 198 -and $y -in 18, 19, 51) -or ($x -eq 203 -and $y -eq 0)
+}
 function Test-List([scriptblock]$Test, [string]$List) { $xs = @($List -split ',' | Where-Object { $_ }); $xs.Count -gt 0 -and -not @($xs | Where-Object { -not (& $Test $_) }).Count }
 function Test-Key([string]$k) { $k -cmatch '^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}=*$' }
 function Test-Name([string]$n) { $n -cmatch '^[a-z0-9][a-z0-9-]{0,23}$' }
@@ -188,7 +200,7 @@ function Invoke-Fleet([string[]]$A) {
         'leave' { Remove-Item -LiteralPath $FleetFile -ErrorAction SilentlyContinue; Out-Line 'Left the fleet (the key is removed here). Pairings made stay; unpair them one by one if needed.'; Write-FleetLog 'fleet leave' }
         'accept' {
             $on = [string]$A[1]; $net = ''
-            for ($i = 2; $i -lt $A.Count; $i++) { if ($A[$i] -eq '--network') { $net = [string]$A[++$i]; if (-not (Test-List { param($x) Test-Cidr $x } $net)) { Stop-Usage '--network takes IPv4 networks or addresses, comma-separated' } } else { Stop-Usage 'fleet accept on|off [--network CIDR[,...]]' } }
+            for ($i = 2; $i -lt $A.Count; $i++) { if ($A[$i] -eq '--network') { $net = [string]$A[++$i]; if (-not (Test-List { param($x) Test-LanCidr $x } $net)) { Stop-Usage "--network takes LAN networks or addresses (private ranges, /16 or narrower), comma-separated: '$net'" } } else { Stop-Usage 'fleet accept on|off [--network CIDR[,...]]' } }
             if ($on -notin 'on', 'off') { Stop-Usage 'fleet accept on|off [--network CIDR[,...]]' }
             New-Item -ItemType Directory -Force (Split-Path $UserCfg) | Out-Null; Save-Backup $UserCfg
             $c = Read-Cfg; if (-not $c.fleet) { $c.fleet = [ordered]@{} }
@@ -263,7 +275,9 @@ function Grant-Peer([string]$p, [string]$ck, [string]$from) {
     if ($env:AGENT_BRIDGE_PAIR_SSHD -eq 'skip' -or -not $IsWindows) {
         Save-Backup $AkFile
         $opts = if ($IsWindows) { 'no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty' } else { 'restrict' }
-        $keep = @(Read-Lines $AkFile | Where-Object { $_ -and -not $_.Contains($ck) -and -not $_.EndsWith(" $(Get-AkTag $p)") })
+        # This peer's earlier line, and an agent-bridge line for the same key under another name, go; a line for that
+        # key that agent-bridge didn't write (the owner's own) stays exactly as it is
+        $keep = @(Read-Lines $AkFile | Where-Object { $_ -and -not ($_.Contains($ck) -and $_ -cmatch ' agent-bridge [a-z0-9-]+ to [a-z0-9-]+$') -and -not $_.EndsWith(" $(Get-AkTag $p)") })
         New-Item -ItemType Directory -Force $SshDir | Out-Null
         Write-Atomic $AkFile ((@($keep) + "from=`"$from`",$opts $line" -join "`n") + "`n")
         if ($env:AGENT_BRIDGE_PAIR_SSHD -eq 'skip') { return "sshd: left as it is (AGENT_BRIDGE_PAIR_SSHD=skip)" }
@@ -272,6 +286,7 @@ function Grant-Peer([string]$p, [string]$ck, [string]$from) {
     $script = Join-Path $Root 'setup/enable-ssh-windows.ps1'
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Add', '-SourceIPs', $from, '-PubKey', $line, '-User', $MyUser)
     if (Test-Admin) { & $Pwsh @a | Out-Host; if ($LASTEXITCODE -eq 0) { return "sshd: lets $p in from $from (key, firewall rule)" } }
+    elseif ($env:AGENT_BRIDGE_UNATTENDED -eq '1') { }   # an unattended join (advertise): a UAC prompt nobody answers would block it
     else {
         try {
             $proc = Start-Process -FilePath $Pwsh -ArgumentList (ConvertTo-ArgList $a) -Verb RunAs -Wait -PassThru
@@ -344,6 +359,31 @@ function Show-CodeNotice([string]$PeerName, [string]$Code) {
         elseif (Get-Command notify-send -ErrorAction SilentlyContinue) { & notify-send -u critical 'agent-bridge pair' $text 2>$null }
     } catch { }
 }
+# The code from the owner, for pair --confirm: typed at this console, or into a dialog on this machine's desktop.
+# Never from an argument, a pipe or a file, so an agent can't confirm a pairing in the owner's place.
+# The code; '' when not confirmed; $null when there is no console and no desktop to ask on.
+function Read-OwnerCode {
+    $t = Get-StateText
+    $kv = { param($k) if ($t -match "(?m)^$k=(.*)$") { $Matches[1].Trim() } else { '' } }
+    $peerName = & $kv 'peer'; $from = & $kv 'accept_from'
+    $msg = "Pairing $Self with $peerName ($(& $kv 'peer_addresses')), host key $(& $kv 'peer_host_key')."
+    if ($from -and $from -ne '-') { $msg += " $peerName will be let in here from $from." }
+    $msg += " Type the 6-digit code that $peerName shows (the other machine's screen, not this one's):"
+    $c = $null; $global:LASTEXITCODE = 0
+    if (-not [Console]::IsInputRedirected) { [Console]::Error.WriteLine($msg); $c = Read-Host 'Code' }
+    elseif ($IsWindows) {
+        try { Add-Type -AssemblyName Microsoft.VisualBasic; $c = [Microsoft.VisualBasic.Interaction]::InputBox($msg, 'agent-bridge pair', '') } catch { return $null }
+    } elseif (Get-Command osascript -ErrorAction SilentlyContinue) {
+        $c = & osascript -e 'on run argv' -e 'display dialog (item 1 of argv) default answer "" with title "agent-bridge pair" buttons {"Cancel", "Pair"} default button "Pair" with icon caution giving up after 240' -e 'text returned of result' -e 'end run' $msg 2>$null
+        if ($LASTEXITCODE) { return '' }
+    } elseif (($env:DISPLAY -or $env:WAYLAND_DISPLAY) -and (Get-Command zenity -ErrorAction SilentlyContinue)) {
+        $c = & zenity --entry --title 'agent-bridge pair' --text $msg --timeout 240 2>$null; if ($LASTEXITCODE) { return '' }
+    } elseif (($env:DISPLAY -or $env:WAYLAND_DISPLAY) -and (Get-Command kdialog -ErrorAction SilentlyContinue)) {
+        $c = & kdialog --title 'agent-bridge pair' --inputbox $msg 2>$null; if ($LASTEXITCODE) { return '' }
+    } else { return $null }
+    $c = ([string]$c) -replace '[^0-9]', ''
+    if ($c -match '^\d{6}$') { $c } else { '' }
+}
 function Set-State([string]$Phase, [string[]]$Extra = @()) { Write-Atomic $StFile ((@("phase=$Phase") + $Extra) -join "`n") }
 function Get-StateText { if (Test-Path -LiteralPath $StFile) { [IO.File]::ReadAllText($StFile) } else { '' } }
 
@@ -371,15 +411,18 @@ function Invoke-Pair([string[]]$A) {
                 return
             }
             '--confirm' {
-                $c = ([string]$A[++$i]) -replace ' ', ''
-                if ($c -notmatch '^\d{6}$') { Stop-Usage '--confirm takes the 6-digit code shown on the OTHER machine' }
+                if ($i + 1 -lt $A.Count -and -not ([string]$A[$i + 1]).StartsWith('-')) { Stop-Usage "pair --confirm takes no code: run it, and the owner types the code the OTHER machine shows into the prompt or dialog it opens here (an agent can't)" }
                 if (-not (Test-WorkerAlive)) { Stop-Usage 'no pairing is waiting here (agent-bridge pair --status)' }
+                if ((Get-StateText) -notmatch '(?m)^phase=code') { Stop-Usage "this pairing isn't waiting for a code (agent-bridge pair --status)" }
+                $c = Read-OwnerCode
+                if ($null -eq $c) { Stop-Usage "no console or desktop here to ask the owner: run 'agent-bridge pair --confirm' in a terminal on this machine" }
+                if (-not $c) { Stop-Usage 'not confirmed (cancelled, timed out, or not a 6-digit code): the pairing still waits; run pair --confirm again, or pair --cancel' }
                 Write-Atomic (Join-Path $StateDir 'confirm') $c
                 for ($k = 0; $k -lt 30; $k++) { Start-Sleep 1; if ((Get-StateText) -match '(?m)^phase=(applying|applied|done|failed)') { break } }
                 Out-Line (Get-StateText).TrimEnd(); return
             }
             '--cancel' { if (Test-WorkerAlive) { New-Item -ItemType File -Force (Join-Path $StateDir 'cancel') | Out-Null; Out-Line 'Cancelling.' } else { Out-Line 'No pairing is running.' }; return }
-            '--network' { $network = [string]$A[++$i]; if (-not (Test-List { param($x) Test-Cidr $x } $network)) { Stop-Usage "--network takes IPv4 networks or addresses, comma-separated: '$network'" } }
+            '--network' { $network = [string]$A[++$i]; if (-not (Test-List { param($x) Test-LanCidr $x } $network)) { Stop-Usage "--network takes LAN networks or addresses (private ranges, /16 or narrower), comma-separated: '$network'" } }
             '--no-accept' { $accept = $false }
             '--timeout' { $timeout = [int]$A[++$i] }
             '--bg' { $bg = $true }
@@ -405,7 +448,7 @@ function Invoke-Pair([string[]]$A) {
         [IO.File]::WriteAllText((Join-Path $StateDir 'pid'), "$($proc.Id)")
         for ($k = 0; $k -lt 60; $k++) { Start-Sleep 1; if ((Get-StateText) -match '(?m)^phase=(code|failed)') { break } }
         $t = Get-StateText; if ($t) { Out-Line $t.TrimEnd() }
-        if ($t -match '(?m)^phase=code') { Out-Line 'Ask the owner for the code the OTHER machine shows (this one''s isn''t printed here: an agent must not be able to read it), then: agent-bridge pair --confirm <code>' }
+        if ($t -match '(?m)^phase=code') { Out-Line 'Next: agent-bridge pair --confirm. It asks the owner, in a dialog on this machine (or this console), for the code the OTHER machine shows; an agent can''t answer it' }
         elseif (Test-WorkerAlive) { Out-Line 'Still looking (agent-bridge pair --status).' }
         return
     }
@@ -541,6 +584,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     if ($fleetOnly -and -not $fleetOk) { Stop-Failed "$peer didn't prove it holds this fleet's key: pair with the code instead (agent-bridge pair $peer, on both)" }
 
     $code = Get-Code $mine $theirs
+    if ($env:AGENT_BRIDGE_FLEET_NET -and -not (Test-List { param($x) Test-LanCidr $x } $env:AGENT_BRIDGE_FLEET_NET)) { Stop-Failed "AGENT_BRIDGE_FLEET_NET isn't a list of LAN networks or addresses: '$($env:AGENT_BRIDGE_FLEET_NET)'. Nothing was written" }
     $from = if ($network) { $network } elseif ($env:AGENT_BRIDGE_FLEET_NET) { $env:AGENT_BRIDGE_FLEET_NET } elseif ($fleetOk -and $Cfg.fleet -and $Cfg.fleet.network) { [string]$Cfg.fleet.network } else { [string]$t.ip }
     Set-State 'code' @("peer=$peer", "peer_os=$($t.os)", "peer_user=$($t.user)", "peer_host=$($t.host)", "peer_addresses=$($t.ip)",
         "peer_host_key=$(if ($t.hk -eq '-') { 'none (it only connects out)' } else { Get-Fp $t.hk })", "accept_from=$(if ($hk -eq '-') { '-' } else { $from })")
@@ -553,7 +597,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         else {
             Show-CodeNotice $peer (Format-Code $code)
             Out-Line "This machine's code isn't printed here (an agent could read it). Compare the code the OTHER machine shows"
-            Out-Line "with this machine's notification (if any), then pass the other machine's code: agent-bridge pair --confirm <code>"
+            Out-Line "with this machine's notification (if any): agent-bridge pair --confirm asks the owner for the other machine's code"
         }
     }
     if ($fleetOk) {
@@ -563,7 +607,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         $ans = Read-Host "Does $peer show the same code? [y/N]"
         if ($ans -notin 'y', 'Y', 'yes', 'YES') { Stop-Failed 'not confirmed. Nothing was written' }
     } else {
-        Out-Line "Waiting for the owner: agent-bridge pair --confirm <the code $peer shows>"
+        Out-Line "Waiting for the owner: agent-bridge pair --confirm (the owner types the code $peer shows)"
         $cf = Join-Path $StateDir 'confirm'
         while ($true) {
             Assert-NotCancelled; if ([DateTime]::UtcNow -gt $deadline) { Stop-Failed "not confirmed within ${timeout}s. Nothing was written" }
@@ -647,6 +691,9 @@ function Invoke-Advertise([string[]]$A) {
             try {
                 while ($true) {   # re-announce when the addresses change, or the announcer stopped
                     if ($tick % 30 -eq 0) {
+                        # "fleet accept off" reaches a running advertiser here (turning it on takes a restart of advertise)
+                        $c = Read-Cfg
+                        if ($fl -and -not ($c.fleet -and $c.fleet.accept -eq $true)) { $fl = ''; $last = ''; Stop-Watch $w; $w = $null; Write-FleetLog 'advertise: fleet accept is off now: no more joins' }
                         $ips = Get-MyIPs
                         if ($ips -ne $last -or ($h -and $h.Proc -and $h.Proc.HasExited)) {
                             Stop-Publish $h; $h = $null; $last = $ips
@@ -657,13 +704,17 @@ function Invoke-Advertise([string[]]$A) {
                         foreach ($r in @((Get-Seen $w).Values)) {
                             $n = $r.Inst
                             if ($n -match '_' -or -not (Test-Name $n) -or $n -eq $Self -or $r.Txt.fl -ne $fl -or $r.Txt.want -ne $Self) { continue }
-                            $c = Read-Cfg; if ($c.peers -and $c.peers.Contains($n)) { continue }
+                            $c = Read-Cfg
+                            if (-not ($c.fleet -and $c.fleet.accept -eq $true)) { Write-FleetLog "advertise: $n asks to join, but fleet accept is off now: refused"; break }
+                            if ($c.peers -and $c.peers.Contains($n)) { continue }
                             if (Test-WorkerAlive) { continue }
                             # One try per machine every 10 minutes: a stale or forged join request can't keep this loop busy
                             if ($tried.ContainsKey($n) -and ([DateTime]::UtcNow - $tried[$n]).TotalMinutes -lt 10) { continue }
                             $tried[$n] = [DateTime]::UtcNow
                             Write-FleetLog "advertise: $n asks to join (fleet $fl)"
+                            $env:AGENT_BRIDGE_UNATTENDED = '1'
                             $out = & $Pwsh -NoProfile -File $PSCommandPath pair $n --fleet-only --timeout 120 2>&1 | Out-String
+                            $env:AGENT_BRIDGE_UNATTENDED = $null
                             [IO.File]::AppendAllText($FleetLog, $out)
                             Write-FleetLog "advertise: $(if ($LASTEXITCODE -eq 0) { "paired with $n" } else { "pairing with $n failed" })"
                         }

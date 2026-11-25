@@ -11,11 +11,12 @@
 # the sources replace the old ones.
 #
 # What it does, and nothing else:
-# - an sshd drop-in (/etc/ssh/sshd_config.d/010-agent-bridge.conf, read before the distribution's own): no passwords,
-#   no root, only <user> and only from the sources, no forwarding of any kind, few auth tries; checked with `sshd -t`
-#   (removed again if sshd rejects it), then sshd is reloaded;
+# - an sshd drop-in (/etc/ssh/sshd_config.d/010-agent-bridge.conf, read before the distribution's own) with a Match
+#   block for <user> from the sources: key only, no forwarding of any kind, few auth tries. Other users and other
+#   addresses keep the server's own settings; if the server already limits logins with AllowUsers, <user>@<source> is
+#   added to it. Checked with `sshd -t` (the old drop-in comes back if sshd rejects it), then sshd is reloaded;
 # - with a public key: writes it to ~<user>/.ssh/authorized_keys as from="<sources>",restrict <key>, replacing any
-#   earlier line for the same key.
+#   earlier line for the same key (a symlinked ~/.ssh or authorized_keys is refused).
 # It needs an sshd that reads sshd_config.d (Debian 11+, Ubuntu 20.04+, Fedora, Arch): it stops otherwise. It doesn't
 # install the server (apt install openssh-server, or your distribution's package) or open a firewall port.
 # To undo: delete the drop-in and reload sshd. Safe to run again.
@@ -40,29 +41,43 @@ grep -qsE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/ss
 
 dropin=/etc/ssh/sshd_config.d/010-agent-bridge.conf
 allow=""; seen=" "
-if [[ -n $add && -f $dropin ]]; then   # keep what's there: every user@source of the AllowUsers line
-  for e in $(awk '$1 == "AllowUsers" { for (i = 2; i <= NF; i++) print $i }' "$dropin"); do
+if [[ -n $add && -f $dropin ]]; then   # keep what's there: every user@source (the sources line, or an older AllowUsers)
+  for e in $(awk '$1 == "AllowUsers" { for (i = 2; i <= NF; i++) print $i } $1 == "#" && $2 == "agent-bridge-sources:" { for (i = 3; i <= NF; i++) print $i }' "$dropin"); do
     [[ $seen == *" $e "* ]] || { allow+=" $e"; seen+="$e "; }
   done
 fi
 for ip in "${list[@]}"; do [[ $seen == *" $user@$ip "* ]] || { allow+=" $user@$ip"; seen+="$user@$ip "; }; done
+# Does the server already limit logins with AllowUsers (outside this drop-in)? Then these must be on that list too
+# (AllowUsers lines add up). Without one, adding it here would shut out every other account.
+other_allow=""
+for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+  [[ -f $f && $f != "$dropin" ]] || continue
+  grep -qiE '^[[:space:]]*AllowUsers[[:space:]]' "$f" && other_allow=1
+  grep -qiE '^[[:space:]]*AllowGroups[[:space:]]' "$f" && echo "Note: $f has AllowGroups: $user must be in one of those groups to log in." >&2
+done
+# One Match block per user, for that user's sources: only those logins are changed
+match_blocks() {
+  local u
+  # shellcheck disable=SC2086
+  for u in $(printf '%s\n' $allow | sed 's/@.*//' | sort -u); do
+    # shellcheck disable=SC2086
+    printf 'Match User %s Address %s\n' "$u" "$(printf '%s\n' $allow | sed -n "s/^$u@//p" | paste -sd, -)"
+    printf '  PasswordAuthentication no\n  KbdInteractiveAuthentication no\n  PermitEmptyPasswords no\n  PubkeyAuthentication yes\n'
+    printf '  DisableForwarding yes\n  PermitTunnel no\n  MaxAuthTries 3\n'
+  done
+  printf 'Match all\n'
+}
 
 mkdir -p /etc/ssh/sshd_config.d
 # The new drop-in goes in place only once sshd accepts it; otherwise the one there before comes back
 prev=""; if [[ -f $dropin ]]; then prev="$dropin.agent-bridge-prev"; cp -p "$dropin" "$prev"; fi
-cat > "$dropin" <<EOF
-# agent-bridge: key only, this user only, from the listed addresses only. Written by setup/enable-ssh-linux.sh
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PermitEmptyPasswords no
-PermitRootLogin no
-PubkeyAuthentication yes
-AllowUsers$allow
-DisableForwarding yes
-PermitTunnel no
-MaxAuthTries 3
-LoginGraceTime 30
-EOF
+{
+  echo "# agent-bridge: for these users from these sources only: key only, no forwarding. Other logins keep the"
+  echo "# server's own settings. Written by setup/enable-ssh-linux.sh"
+  echo "# agent-bridge-sources:$allow"
+  [[ -z $other_allow ]] || echo "AllowUsers$allow"
+  match_blocks
+} > "$dropin"
 chmod 644 "$dropin"
 ssh-keygen -A >/dev/null
 "$sshd" -t || { echo "sshd rejected the configuration; $( [[ -n $prev ]] && echo "the previous one is back" || echo "removing it" )." >&2
@@ -73,10 +88,12 @@ if [[ -n $pubkey ]]; then
   home="$(getent passwd "$user" | cut -d: -f6)"
   body="$(awk '{ print $2 }' <<< "$pubkey")"
   ak="$home/.ssh/authorized_keys"
+  # Never follow a link the user made: root would read, chown or write wherever it points
+  [[ ! -L $home/.ssh && ! -L $ak ]] || { echo "$home/.ssh or its authorized_keys is a symbolic link: not touching it." >&2; exit 1; }
   install -d -m 700 -o "$user" "$home/.ssh"
-  touch "$ak"
-  { grep -vF "$body" "$ak" || true; echo "from=\"$ips\",restrict $pubkey"; } > "$ak.new"
-  mv "$ak.new" "$ak"; chown "$user" "$ak"; chmod 600 "$ak"
+  t="$(mktemp "$home/.ssh/.authorized_keys.XXXXXX")"
+  { [[ ! -f $ak ]] || grep -vF "$body" "$ak" || true; echo "from=\"$ips\",restrict $pubkey"; } > "$t"
+  chown "$user" "$t"; chmod 600 "$t"; mv -f "$t" "$ak"
   echo "Key: allowed from $ips in $ak"
 fi
 
@@ -89,7 +106,7 @@ else
 fi
 
 echo
-echo "Allowed (AllowUsers):$allow; key only"
+echo "Allowed (user@source):$allow; key only$( [[ -z $other_allow ]] || echo ", added to the server's AllowUsers")"
 echo "ADDRESSES: $(ip -4 -o addr show 2>/dev/null | awk '{ sub("/.*", "", $4); if ($4 !~ /^127\./) print $4 }' | paste -sd, -)"
 echo "HOST KEY: $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo 'none')"
 if command -v loginctl >/dev/null 2>&1 && [ "$(loginctl show-user "$user" -p Linger 2>/dev/null)" != Linger=yes ]; then

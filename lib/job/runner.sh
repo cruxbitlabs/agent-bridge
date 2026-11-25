@@ -27,7 +27,7 @@ if [ -s "$jd/expect.txt" ]; then
   while IFS= read -r p; do [ -n "$p" ] && rm -rf "$(expect_path "$p")"; done < "$jd/expect.txt"
 fi
 
-new_id() { printf '%s-%s-%04x' "$(date +%Y%m%dT%H%M%S)" "$job_peer" $(( RANDOM * 2 + RANDOM % 2 )); }
+new_id() { printf '%s-%s-%s' "$(date +%Y%m%dT%H%M%S)" "$job_peer" "$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | grep -E '^[0-9a-f]{8}$' || printf '%04x%04x' $RANDOM $RANDOM)"; }
 # A task event for the job's task (job --task): into the outbox for the machine that started the job
 post() { # <id> task <subject> <body> <data json> <seq>
   local out="$job_bridge/outbox/$job_origin"
@@ -47,9 +47,10 @@ post() { # <id> task <subject> <body> <data json> <seq>
 push() {
   local f="$job_bridge/outbox/$job_origin/$1.json"
   [ -n "$job_back_ssh" ] && [ -n "$job_back_recv" ] && [ -f "$f" ] || return 0
+  [[ $job_back_ssh =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 0   # an ssh Host alias, never an option
   printf '%s\t%s\n' "$1" "$(base64 < "$f" | tr -d '\n')" > "$jd/push-$1.txt"
   ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
-    "$job_back_ssh" "$job_back_recv" < "$jd/push-$1.txt" > /dev/null 2>&1 &
+    -- "$job_back_ssh" "$job_back_recv" < "$jd/push-$1.txt" > /dev/null 2>&1 &
   local sp=$! wp
   ( sleep 45; kill "$sp" ) > /dev/null 2>&1 &
   wp=$!

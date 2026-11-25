@@ -13,6 +13,7 @@ $job = [IO.File]::ReadAllText("$jd/job.json") | ConvertFrom-Json
 $log = "$jd\log.txt"
 $tag = "[$($job.peer) job $($job.name)]"
 [IO.File]::WriteAllText("$jd/pid", "$PID")
+try { [IO.File]::WriteAllText("$jd/pid.start", (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)) } catch { }
 . "$jd/summary.ps1"
 try {
     Add-Type -Namespace AgentBridge -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'
@@ -35,7 +36,7 @@ function Copy-New([string]$From, [long]$Pos) {
 function Get-ExpectPath([string]$p) { if ($p.StartsWith('@build/')) { Join-Path $job.build $p.Substring(7) } else { Join-Path $job.wt $p } }
 $expect = @($job.expect | Where-Object { $_ })
 foreach ($p in $expect) { $f = Get-ExpectPath $p; if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force } }
-function New-MsgId { (Get-Date -Format 'yyyyMMddTHHmmss') + "-$($job.peer)-" + ('{0:x4}' -f (Get-Random -Maximum 65536)) }
+function New-MsgId { (Get-Date -Format 'yyyyMMddTHHmmss') + "-$($job.peer)-" + [guid]::NewGuid().ToString('N').Substring(0, 8) }
 $outDir = "$($job.bridge)/outbox/$($job.origin)"
 foreach ($d in $outDir, "$($job.bridge)/sent") { if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Force $d) } }
 # A task event for the job's task (job --task), into the outbox for the machine that started the job
@@ -52,8 +53,9 @@ function Send-Back([string]$Id) {
     $file = "$outDir/$Id.json"
     $ssh = (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     if (-not ($ssh -and $job.back_ssh -and $job.back_recv -and (Test-Path -LiteralPath $file))) { return }
+    if ($job.back_ssh -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { return }   # an ssh Host alias, never an option
     $si = [Diagnostics.ProcessStartInfo]::new($ssh)
-    foreach ($a in '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', $job.back_ssh, $job.back_recv) { $si.ArgumentList.Add($a) }
+    foreach ($a in '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '--', $job.back_ssh, $job.back_recv) { $si.ArgumentList.Add($a) }
     $si.UseShellExecute = $false; $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.RedirectStandardError = $true; $si.CreateNoWindow = $true
     try {
         $sp = [Diagnostics.Process]::Start($si)

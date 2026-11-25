@@ -11,8 +11,9 @@
 #                                             show the same 6-digit code; the owner confirms it on each, and only
 #                                             then is anything written (see below)
 #   pair --bg [<peer>] [options]              the same in the background, for an agent session; then
-#   pair --status | --confirm <code> | --cancel
-#                                             --confirm takes the code the owner reads off the OTHER machine's screen
+#   pair --status | --confirm | --cancel
+#                                             --confirm asks the owner (this terminal, or a dialog on this machine's
+#                                             desktop) for the code the OTHER machine shows; it takes no code itself
 #   unpair <peer> [--yes]                     remove what pairing wrote here for <peer>
 #   advertise --install | --uninstall | --status | --run
 #                                             keep announcing this machine (name, OS, addresses, host key) so paired
@@ -91,11 +92,23 @@ rand_hex() { # <bytes>
 }
 valid_ipv4() { [[ ${1:-} =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1; local IFS=. o; for o in $1; do (( 10#$o <= 255 )) || return 1; done; }
 valid_cidr() { [[ ${1:-} =~ ^([0-9.]+)(/([0-9]|[12][0-9]|3[0-2]))?$ ]] && valid_ipv4 "${BASH_REMATCH[1]}"; }
+# Where the owner may let peers in from: a private (RFC 1918) or carrier-grade NAT (VPN) range, or a documentation
+# range (the examples), /16 or narrower. Never the internet, never "everywhere".
+valid_lan_cidr() {
+  valid_cidr "$1" || return 1
+  local bits=32 a b; case $1 in */*) bits="${1#*/}" ;; esac
+  (( bits >= 16 )) || return 1
+  IFS=. read -r a b _ <<< "${1%/*}"; a=$((10#$a)); b=$((10#$b))
+  (( a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127) \
+     || (a == 192 && b == 0) || (a == 198 && (b == 18 || b == 19 || b == 51)) || (a == 203 && b == 0) ))
+}
 valid_list() { local x ok=1; IFS=, read -ra xs <<< "$2"; (( ${#xs[@]} )) || return 1; for x in "${xs[@]}"; do "$1" "$x" || ok=0; done; (( ok )); }
 valid_key() { [[ ${1:-} =~ ^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}=*$ ]]; }   # an ssh-ed25519 public key's base64
 valid_name() { [[ ${1:-} =~ ^[a-z0-9][a-z0-9-]{0,23}$ ]]; }
 fp_of() { printf 'ssh-ed25519 %s\n' "$1" | ssh-keygen -lf - 2>/dev/null | awk '{ print $2 }'; }
 write_atomic() { local t="$1.tmp-$$"; cat > "$t" && chmod "${2:-600}" "$t" && mv -f "$t" "$1"; }
+# peers.json only ever becomes a JSON object: when the jq before it failed, the file stays as it was
+write_json() { local t="$1.tmp-$$"; cat > "$t"; if "$jq" -e 'type == "object"' "$t" >/dev/null 2>&1; then chmod "${2:-600}" "$t" && mv -f "$t" "$1"; else rm -f "$t"; die "couldn't update $1 (nothing changed there)"; fi; }
 
 # The fields one side announces, in a fixed order: the commitment covers them, and the code covers both sides'
 side_str() { printf 'name=%s;os=%s;user=%s;host=%s;ip=%s;hk=%s;ck=%s;n=%s' "$@"; }
@@ -168,10 +181,10 @@ do_fleet() {
     leave) rm -f "$fleet_file"; echo "Left the fleet (the key is removed here). Pairings made stay; unpair them one by one if needed."; flog "fleet leave" ;;
     accept)
       local on="${1:-}" net=""; shift || true
-      while (( $# )); do case $1 in --network) net="${2:?}"; valid_list valid_cidr "$net" || die "--network takes IPv4 networks or addresses, comma-separated"; shift 2 ;; *) die "fleet accept on|off [--network CIDR[,...]]" ;; esac; done
+      while (( $# )); do case $1 in --network) net="${2:?}"; valid_list valid_lan_cidr "$net" || die "--network takes LAN networks or addresses (private ranges, /16 or narrower), comma-separated: '$net'"; shift 2 ;; *) die "fleet accept on|off [--network CIDR[,...]]" ;; esac; done
       case $on in on|off) ;; *) die "fleet accept on|off [--network CIDR[,...]]" ;; esac
       mkdir -p "$(dirname "$user_cfg")"; [ -f "$user_cfg" ] && backup_once "$user_cfg"
-      "$jq" --arg on "$on" --arg net "$net" '.fleet.accept = ($on == "on") | if $net != "" then .fleet.network = $net else . end' <<< "$CFG" | write_atomic "$user_cfg" 600
+      "$jq" --arg on "$on" --arg net "$net" '.fleet.accept = ($on == "on") | if $net != "" then .fleet.network = $net else . end' <<< "$CFG" | write_json "$user_cfg" 600
       CFG="$(cat "$user_cfg")"
       if [ "$on" = on ]; then
         [ -n "$(cfg_fleet network)" ] || echo "Note: without --network, a joining machine is let in from its own addresses, which sshd here must already allow; with --network the fleet's network (which sshd must allow: setup/enable-ssh-$my_os.sh --add <network> $my_user)."
@@ -224,9 +237,13 @@ sc_set() { # <peer> <user> <host>: the block goes before the first Host/Match li
 sc_rm() { local f; f="$(sc_file)"; [ -f "$f" ] || return 0; sc_strip "$1" "$f" | write_atomic "$f" 600; }
 
 ak_tag() { printf 'agent-bridge %s to %s' "$1" "$self"; }
+# Replaces this peer's earlier line, and an agent-bridge line for the same key under another name. A line for that key
+# that agent-bridge didn't write (the owner's own, say) is left exactly as it is: a peer that announces someone
+# else's public key must not be able to restrict it.
 ak_set() { # <peer> <ck> <from>
   local f tag; f="$(ak_file)"; tag="$(ak_tag "$1")"; touch "$f"; backup_once "$f"
-  { awk -v k="$2" -v t=" $tag" 'index($0, k) == 0 && substr($0, length($0) - length(t) + 1) != t' "$f"
+  { awk -v k="$2" -v t=" $tag" 'substr($0, length($0) - length(t) + 1) == t { next }
+      index($0, k) && $0 ~ / agent-bridge [a-z0-9-]+ to [a-z0-9-]+$/ { next } { print }' "$f"
     printf 'from="%s",restrict ssh-ed25519 %s %s\n' "$3" "$2" "$tag"; } | write_atomic "$f" 600
 }
 ak_rm() { local f t; f="$(ak_file)"; [ -f "$f" ] || return 0; t=" $(ak_tag "$1")"; awk -v t="$t" 'substr($0, length($0) - length(t) + 1) != t' "$f" | write_atomic "$f" 600; }
@@ -239,13 +256,13 @@ cfg_set_peer() { # <peer> <os> <host> <ips> <back_ssh or ""> <allowed_from or ""
     .self //= $self
     | .peers[$p] = ((.peers[$p] // {}) * ({ssh: ("bridge-" + $p), os: $os, name: $host, addresses: ($ips | split(","))}
         + (if $back != "" then {back_ssh: $back} else {} end)
-        + (if $af != "" then {allowed_from: ($af | split(","))} else {} end)))' <<< "$CFG" | write_atomic "$user_cfg" 600
+        + (if $af != "" then {allowed_from: ($af | split(","))} else {} end)))' <<< "$CFG" | write_json "$user_cfg" 600
   CFG="$(cat "$user_cfg")"
 }
 cfg_rm_peer() {
   [ -f "$user_cfg" ] || return 0
   CFG="$(cat "$user_cfg")"
-  "$jq" --arg p "$1" 'del(.peers[$p]) | if .default_peer == $p then del(.default_peer) else . end' <<< "$CFG" | write_atomic "$user_cfg" 600
+  "$jq" --arg p "$1" 'del(.peers[$p]) | if .default_peer == $p then del(.default_peer) else . end' <<< "$CFG" | write_json "$user_cfg" 600
   CFG="$(cat "$user_cfg")"
 }
 
@@ -327,7 +344,7 @@ do_lookup() {
 # --- pair ---
 state_dir="$cache_dir/pair"
 st_file="$state_dir/state"
-pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --status | --confirm <code> | --cancel"; }
+pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --status | --confirm | --cancel"; }
 worker_alive() { [ -f "$state_dir/pid" ] && kill -0 "$(cat "$state_dir/pid")" 2>/dev/null; }
 
 do_pair() {
@@ -336,14 +353,17 @@ do_pair() {
     case $1 in
       --status) [ -f "$st_file" ] || { echo "No pairing has run on this machine."; exit 0; }
         cat "$st_file"; worker_alive || echo "(not running)"; [ -f "$state_dir/log" ] && { echo "--- log"; tail -15 "$state_dir/log"; }; exit 0 ;;
-      --confirm) local c="${2:-}"; c="${c// /}"
-        [[ $c =~ ^[0-9]{6}$ ]] || die "--confirm takes the 6-digit code shown on the OTHER machine"
+      --confirm) case ${2:-} in ""|-*) ;; *) die "pair --confirm takes no code: run it, and the owner types the code the OTHER machine shows into the prompt or dialog it opens here (an agent can't)" ;; esac
         worker_alive || die "no pairing is waiting here (agent-bridge pair --status)"
+        grep -q '^phase=code' "$st_file" 2>/dev/null || die "this pairing isn't waiting for a code (agent-bridge pair --status)"
+        local c rc=0; c="$(ask_owner_code)" || rc=$?
+        (( rc != 2 )) || die "no terminal or desktop here to ask the owner: run 'agent-bridge pair --confirm' in a terminal on this machine"
+        (( rc == 0 )) || die "not confirmed (cancelled, timed out, or not a 6-digit code): the pairing still waits; run pair --confirm again, or pair --cancel"
         printf '%s\n' "$c" > "$state_dir/confirm"
         local _i; for _i in $(seq 1 30); do sleep 1; grep -qE '^phase=(applying|applied|done|failed)' "$st_file" 2>/dev/null && break; done
         cat "$st_file"; exit 0 ;;
       --cancel) worker_alive || { echo "No pairing is running."; exit 0; }; touch "$state_dir/cancel"; echo "Cancelling."; exit 0 ;;
-      --network) network="${2:?--network takes CIDR[,...]}"; valid_list valid_cidr "$network" || die "--network takes IPv4 networks or addresses, comma-separated: '$network'"; shift 2 ;;
+      --network) network="${2:?--network takes CIDR[,...]}"; valid_list valid_lan_cidr "$network" || die "--network takes LAN networks or addresses (private ranges, /16 or narrower), comma-separated: '$network'"; shift 2 ;;
       --no-accept) accept=""; shift ;;
       --timeout) timeout="${2:?}"; [[ $timeout =~ ^[0-9]+$ ]] || die "--timeout takes seconds"; shift 2 ;;
       --bg) bg=1; shift ;;
@@ -366,7 +386,7 @@ do_pair() {
     echo $! > "$state_dir/pid"
     local _i; for _i in $(seq 1 60); do sleep 1; grep -qE '^phase=(code|failed)' "$st_file" 2>/dev/null && break; done
     cat "$st_file" 2>/dev/null
-    grep -q '^phase=code' "$st_file" 2>/dev/null && echo "Ask the owner for the code the OTHER machine shows (this one's isn't printed here: an agent must not be able to read it), then: agent-bridge pair --confirm <code>"
+    grep -q '^phase=code' "$st_file" 2>/dev/null && echo "Next: agent-bridge pair --confirm. It asks the owner, in a dialog on this machine (or this terminal), for the code the OTHER machine shows; an agent can't answer it"
     worker_alive && ! grep -q '^phase=code' "$st_file" 2>/dev/null && echo "Still looking (agent-bridge pair --status)."
     exit 0
   fi
@@ -407,6 +427,29 @@ pair_cleanup() {
   rm -f "$state_dir/pid"
 }
 # A desktop notification with the code (macOS, or Linux with notify-send); nothing when there's no desktop
+# The code from the owner, for pair --confirm: typed at this terminal, or into a dialog on this machine's desktop.
+# Never from an argument, a pipe or a file, so an agent can't confirm a pairing in the owner's place.
+# 0 and the code; 1 not confirmed; 2 no terminal and no desktop to ask on.
+ask_owner_code() {
+  local peer addr fp from msg c=""
+  st_kv() { sed -n "s/^$1=//p" "$st_file" | head -1; }
+  peer="$(st_kv peer)"; addr="$(st_kv peer_addresses)"; fp="$(st_kv peer_host_key)"; from="$(st_kv accept_from)"
+  msg="Pairing $self with $peer ($addr), host key $fp."
+  [ -z "$from" ] || [ "$from" = - ] || msg+=" $peer will be let in here from $from."
+  msg+=" Type the 6-digit code that $peer shows (the other machine's screen, not this one's):"
+  if is_tty; then printf '%s\nCode: ' "$msg" > /dev/tty; IFS= read -r c < /dev/tty
+  elif command -v osascript >/dev/null 2>&1; then
+    c="$(osascript -e 'on run argv' -e 'display dialog (item 1 of argv) default answer "" with title "agent-bridge pair" buttons {"Cancel", "Pair"} default button "Pair" with icon caution giving up after 240' \
+      -e 'text returned of result' -e 'end run' "$msg" 2>/dev/null)" || return 1
+  elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+    c="$(zenity --entry --title "agent-bridge pair" --text "$msg" --timeout 240 2>/dev/null)" || return 1
+  elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
+    c="$(kdialog --title "agent-bridge pair" --inputbox "$msg" 2>/dev/null)" || return 1
+  else return 2; fi
+  c="$(printf '%s' "$c" | tr -dc 0-9)"
+  [[ $c =~ ^[0-9]{6}$ ]] || return 1
+  printf '%s\n' "$c"
+}
 notify_code() {
   [ "${AGENT_BRIDGE_PAIR_NOTIFY:-}" != off ] || return 0
   if command -v osascript >/dev/null 2>&1; then
@@ -546,6 +589,8 @@ pair_run() {
 
   # 5. The code
   local code; code="$(code_of "$mine" "$theirs")"
+  [ -z "${AGENT_BRIDGE_FLEET_NET:-}" ] || valid_list valid_lan_cidr "$AGENT_BRIDGE_FLEET_NET" \
+    || fail "AGENT_BRIDGE_FLEET_NET isn't a list of LAN networks or addresses: '$AGENT_BRIDGE_FLEET_NET'. Nothing was written"
   local from="${network:-${AGENT_BRIDGE_FLEET_NET:-}}"
   [ -n "$from" ] || { [ -n "$fleet_ok" ] && from="$(cfg_fleet network)"; }
   from="${from:-$p_ip}"
@@ -561,7 +606,7 @@ pair_run() {
     else
       notify_code "$peer" "$(show_code "$code")"
       echo "This machine's code isn't printed here (an agent could read it). Compare the code the OTHER machine shows"
-      echo "with this machine's notification (if any), then pass the other machine's code: agent-bridge pair --confirm <code>"
+      echo "with this machine's notification (if any): agent-bridge pair --confirm asks the owner for the other machine's code"
     fi
   fi
   local ok=""
@@ -574,7 +619,7 @@ pair_run() {
     case $ans in y|Y|yes|YES) ok=1 ;; esac
     [ -n "$ok" ] || fail "not confirmed. Nothing was written"
   else
-    echo "Waiting for the owner: agent-bridge pair --confirm <the code $peer shows>"
+    echo "Waiting for the owner: agent-bridge pair --confirm (the owner types the code $peer shows)"
     while :; do
       check_cancel; (( $(date +%s) < deadline )) || fail "not confirmed within ${timeout}s. Nothing was written"
       if [ -s "$state_dir/confirm" ]; then
@@ -667,6 +712,9 @@ do_advertise() {
       trap '[ -z "$pid" ] || ds_unpublish "$pid"; [ -z "$wp" ] || ds_unpublish "$wp"; [ -z "$raw" ] || rm -f "$raw"; exit 0' INT TERM
       while :; do   # re-announce when this machine's addresses change
         if (( tick % 30 == 0 )); then
+          # "fleet accept off" reaches a running advertiser here (turning it on takes a restart of advertise)
+          CFG="$(cat "$user_cfg" 2>/dev/null || echo '{}')"
+          if [ -n "$acc" ] && [ "$(cfg_fleet accept)" != true ]; then acc=""; last=""; flog "advertise: fleet accept is off now: no more joins"; fi
           ips="$(my_ips)"
           if [ "$ips" != "$last" ]; then
             [ -z "$pid" ] || ds_unpublish "$pid"
@@ -679,6 +727,7 @@ do_advertise() {
             n="${line%%$'\t'*}"
             valid_name "$n" && [ "$n" != "$self" ] && [ "$(ds_get "$line" fl)" = "$fl" ] && [ "$(ds_get "$line" want)" = "$self" ] || continue
             CFG="$(cat "$user_cfg" 2>/dev/null || echo '{}')"
+            [ "$(cfg_fleet accept)" = true ] || { acc=""; flog "advertise: $n asks to join, but fleet accept is off now: refused"; break; }
             "$jq" -e --arg p "$n" '.peers[$p]' <<< "$CFG" >/dev/null 2>&1 && continue   # paired already: the owner re-pairs by hand
             worker_alive && continue
             # One try per machine every 10 minutes: a stale or forged join request can't keep this loop busy

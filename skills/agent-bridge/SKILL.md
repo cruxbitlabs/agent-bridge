@@ -38,7 +38,7 @@ Linux. Write `-c` for the peer, not for this machine.
 |---|---|
 | `peers` / `ping` | Every peer at once: up (round trip, OS, load, cores, clock skew) or down and why; plus unpaired machines seen on the LAN. `ping` is one peer. Both work outside a repo. |
 | `discover` | Machines running agent-bridge on the LAN right now (pairing, or advertising), and whether each is paired here. |
-| `pair --bg` / `--status` / `--confirm <code>` | Pair with another machine (W0). Only the owner can finish it. |
+| `pair --bg` / `--status` / `--confirm` | Pair with another machine (W0). Only the owner can finish it: `--confirm` asks them, in a dialog. |
 | `locate-repo` | Where this project's clone is on the peer. A peer without `repo` gets it found (by the project's first commit) and saved the first time it's used. |
 | `doctor` | Checks everything, both directions: ssh config, key, host-key pin, address vs `allowed_from`, port, login, repo, tools, disk, sleep settings, clocks, the way back. One `ok`/`warn`/`FAIL` line each, with the fix. Exit 1 on a FAIL. |
 | `check` | Quick: the link works; the peer's hardware, tool versions (in its repo, so pinned toolchains answer), its repo, your jobs there. |
@@ -116,11 +116,12 @@ Each one is a pipeline to follow step by step. Replace the example commands with
 
 1. `agent-bridge discover`: what's on the LAN. Tell the owner to run `agent-bridge pair` on the other machine (or
    `pwsh -File <plugin>/bin/agent-bridge.ps1 pair` on Windows), then start this side: `agent-bridge pair --bg [<name>]`.
-2. `agent-bridge pair --status` until it shows `phase=code`. Tell the owner the code, the other machine's name,
-   address and host-key fingerprint from that output, and **ask the owner for the code the other machine shows**.
-3. Only with the code the owner gave you: `agent-bridge pair --confirm <that code>`. Never pass the code from this
-   machine's own output, never guess it, and never confirm on the owner's behalf: a code that doesn't match means
-   something else answered, and the pairing must stop. If it differs, say so and stop.
+2. `agent-bridge pair --status` until it shows `phase=code`. Tell the owner the other machine's name, address and
+   host-key fingerprint from that output, and where this machine's code is (a desktop notification here).
+3. `agent-bridge pair --confirm` (no code: it takes none). It opens a dialog on this machine's desktop, where **the
+   owner** types the code the other machine shows; tell them it's there. Never try to answer it, compute the code,
+   or confirm on the owner's behalf. If it says the codes differ, something else answered: say so and stop. If it
+   says there is no desktop, the owner runs `agent-bridge pair --confirm` in a terminal on this machine.
 4. The owner confirms on the other machine too. `pair --status` ends with `phase=done` and `link=up`; a `sshd:` line
    that says NOT updated gives the one command the owner runs (sudo, or an elevated PowerShell on Windows).
 5. Inside the project: `agent-bridge <peer> doctor` (the repo there is found by itself).

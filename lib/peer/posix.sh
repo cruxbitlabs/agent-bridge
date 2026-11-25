@@ -22,6 +22,8 @@ ab_expand() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s/%s' "$HOM
 ab_b64d() { base64 --decode 2>/dev/null; }
 ab_unb64() { printf '%s' "$1" | ab_b64d; }
 
+# The way back is an ssh Host alias, never an option: anything else is dropped (done messages then wait in the outbox)
+[[ ${AB_BACK_SSH:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { AB_BACK_SSH=""; AB_BACK_RECV=""; }
 repo="$(ab_expand "$AB_REPO")"
 bridge="$repo/.claude/agent-bridge"
 pfx="$AB_ORIGIN"
@@ -129,19 +131,28 @@ ab_count() { pgrep -x "$1" 2>/dev/null | wc -l | tr -d ' '; }
 ab_machine_line() {
   local cpu idle total1 total2 idle1 idle2 cores ram_total ram_free fp swap disk load running=0 out=0 n f hn
   if [ "$os" = Darwin ]; then
-    idle="$(top -l 2 -s 1 -n 0 2>/dev/null | awk '/CPU usage/ { v = $7 } END { sub("%", "", v); print v + 0 }')"
-    cpu="$(awk -v i="${idle:-0}" 'BEGIN { printf "%d", 100 - i + 0.5 }')"
-    cores="$(sysctl -n hw.ncpu)"; ram_total="$(sysctl -n hw.memsize | awk '{ printf "%.1f", $1 / 1073741824 }')"
+    cores="$(sysctl -n hw.ncpu)"
+    if [ "${AB_QUICK:-0}" = 1 ]; then   # pick and top: the 1-minute load average stands in for a 1-second CPU sample
+      cpu="$(sysctl -n vm.loadavg 2>/dev/null | awk -v c="$cores" '{ v = 100 * $2 / (c ? c : 1); if (v > 100) v = 100; printf "%d", v + 0.5 }')"
+    else
+      idle="$(top -l 2 -s 1 -n 0 2>/dev/null | awk '/CPU usage/ { v = $7 } END { sub("%", "", v); print v + 0 }')"
+      cpu="$(awk -v i="${idle:-0}" 'BEGIN { printf "%d", 100 - i + 0.5 }')"
+    fi
+    ram_total="$(sysctl -n hw.memsize | awk '{ printf "%.1f", $1 / 1073741824 }')"
     ram_free="$(vm_stat | awk '/page size of/ { ps = $8 } /Pages free/ { f = $3 } /Pages inactive/ { i = $3 } /Pages speculative/ { s = $3 } END { printf "%.1f", (f + i + s) * ps / 1073741824 }')"
     fp="$(memory_pressure -Q 2>/dev/null | awk -F': ' '/free percentage/ { sub("%", "", $2); print $2 + 0 }')"
     swap="$(sysctl -n vm.swapusage | awk '{ gsub("M", "", $6); printf "%.1f", $6 / 1024 }')"
     hn="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
   else
-    read -r _ a b c idle1 e f2 g _ < /proc/stat; total1=$((a + b + c + idle1 + e + f2 + g))
-    sleep 1
-    read -r _ a b c idle2 e f2 g _ < /proc/stat; total2=$((a + b + c + idle2 + e + f2 + g))
-    cpu=$(( total2 > total1 ? 100 - 100 * (idle2 - idle1) / (total2 - total1) : 0 ))
     cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
+    if [ "${AB_QUICK:-0}" = 1 ]; then   # pick and top: the 1-minute load average stands in for a 1-second CPU sample
+      cpu="$(awk -v c="$cores" '{ v = 100 * $1 / (c ? c : 1); if (v > 100) v = 100; printf "%d", v + 0.5 }' /proc/loadavg 2>/dev/null)"
+    else
+      read -r _ a b c idle1 e f2 g _ < /proc/stat; total1=$((a + b + c + idle1 + e + f2 + g))
+      sleep 1
+      read -r _ a b c idle2 e f2 g _ < /proc/stat; total2=$((a + b + c + idle2 + e + f2 + g))
+      cpu=$(( total2 > total1 ? 100 - 100 * (idle2 - idle1) / (total2 - total1) : 0 ))
+    fi
     eval "$(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } /^SwapTotal:/ { st = $2 } /^SwapFree:/ { sf = $2 }
       END { printf "ram_total=%.1f ram_free=%.1f fp=%d swap=%.1f", t / 1048576, a / 1048576, (t ? 100 * a / t : 0), (st - sf) / 1048576 }' /proc/meminfo)"
     hn="$(hostname -s 2>/dev/null || hostname)"
@@ -175,6 +186,9 @@ ab_machine_line() {
   fi
   bfree="$(mkdir -p "$(bd_root)" 2>/dev/null; df -Pk "$(bd_root)" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
   if [ "${cpu:-0}" -ge 70 ] || [ "${fp:-100}" -lt 15 ]; then load=heavy; elif [ "${cpu:-0}" -ge 20 ] || [ "$rustc" -gt 0 ]; then load=busy; else load=idle; fi
+  # The smoke test's fake peers are this machine: its own load and power must not decide what pick does there
+  # (only an environment variable of a local run: nothing over SSH sets it)
+  if [ -n "${AGENT_BRIDGE_TEST_LOAD:-}" ]; then load=$AGENT_BRIDGE_TEST_LOAD; ac=1; fi
   local sd slots=0 sp; sd="${TMPDIR:-/tmp}/agent-bridge-slots-$(id -u)"
   for sp in "$sd"/*/pid; do kill -0 "$(cat "$sp" 2>/dev/null)" 2>/dev/null && slots=$((slots + 1)); done
   printf 'host=%s os=%s name=%s cpu_pct=%s cores=%s ram_total_gb=%s ram_free_gb=%s mem_free_pct=%s swap_used_gb=%s disk_free_gb=%s cargo=%s rustc=%s node=%s jobs_running=%s load=%s unread=%s outbox=%s load1=%s load5=%s load15=%s ac=%s battery_pct=%s throttled=%s gpu_util=%s gpu_mem_used_gb=%s gpu_mem_total_gb=%s build_free_gb=%s uptime_h=%s max_jobs=%s slots_used=%s top=%s\n' \
@@ -338,7 +352,7 @@ op_doctor() {
   echo "OUTBOXES=$names"
   if [ -n "${AB_BACK_SSH:-}" ]; then
     local log; log="$(mktemp "${TMPDIR:-/tmp}/agent-bridge-doctor.XXXXXX")"
-    if ab_limit 25 ssh -o BatchMode=yes -o ConnectTimeout=8 -E "$log" "$AB_BACK_SSH" 'exit 0' < /dev/null > /dev/null 2>&1; then
+    if ab_limit 25 ssh -o BatchMode=yes -o ConnectTimeout=8 -E "$log" -- "$AB_BACK_SSH" 'exit 0' < /dev/null > /dev/null 2>&1; then
       say ok "$AB_PEER -> $pfx ($AB_BACK_SSH): the way back works (done messages arrive at once)"
     else
       say warn "$AB_PEER -> $pfx ($AB_BACK_SSH) failed: $(tail -1 "$log" 2>/dev/null). Done messages wait in the outbox until the next exchange."
@@ -521,7 +535,7 @@ ab_stop_event() {
   task="$(sed -n "s/^job_task=//p" "$1/job.env" | tr -d "'")"; [[ $task =~ ^[A-Za-z0-9-]+$ ]] || return 0
   origin="$(sed -n "s/^job_origin=//p" "$1/job.env" | tr -d "'")"; session="$(sed -n "s/^job_session=//p" "$1/job.env" | tr -d "'")"
   js() { printf '%s' "$1" | awk 'BEGIN { ORS = ""; printf "\"" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); if (NR > 1) printf "\\n"; printf "%s", $0 } END { printf "\"" }'; }
-  id="$(date +%Y%m%dT%H%M%S)-$AB_PEER-$(printf '%04x' $(( RANDOM * 2 + RANDOM % 2 )))"
+  id="$(date +%Y%m%dT%H%M%S)-$AB_PEER-$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | grep -E '^[0-9a-f]{8}$' || printf '%04x%04x' $RANDOM $RANDOM)"
   out="$bridge/outbox/$origin"; mkdir -p "$out"
   printf '{"protocol": "agent-bridge/2", "id": %s, "from": %s, "from_host": %s, "to": %s, "kind": "task", "task": %s, "thread": %s, "reply_to": %s, "seq": 99999, "created_at": %s, "created_epoch": %s, "subject": %s, "body": %s, "data": {"event": "failed", "exit": 143, "pct": 100, "job": %s}}\n' \
     "$(js "$id")" "$(js "$AB_PEER/job-$name")" "$(js "$(hostname -s 2>/dev/null || hostname)")" "$(js "$origin/$session")" "$(js "$task")" "$(js "$task")" "$(js "$task")" \
@@ -623,6 +637,21 @@ op_run() {
   "$(ab_login_shell)" -lc "$code" < /dev/null
 }
 
+# A message from the client must be from the client's machine and for this one: a client can't speak for a third
+# machine. Without jq here, nothing on this machine folds or reads the inbox anyway (its client needs jq).
+AB_MSG_CHECK='def m: if type == "string" then split("/")[0] else null end;
+  if type != "object" then "not a JSON object" elif .id != $id then "its id is not \($id)"
+  elif (.from | m) != $from then "it says it is from \(.from | tostring), but \($from) delivered it"
+  elif (.to | m) != $to then "it is for \(.to | tostring), not \($to)" else "ok" end'
+ab_accept() { # <decoded file> <id>
+  local t=$1 id=$2 why=ok jq; jq="$(command -v jq || true)"
+  if [ "$(wc -c < "$t" | tr -d ' ')" -gt 1048576 ]; then why="larger than 1 MB"
+  elif [ -n "$jq" ]; then why="$("$jq" -r --arg id "$id" --arg from "$pfx" --arg to "$AB_PEER" "$AB_MSG_CHECK" "$t" 2>/dev/null)" || why="not JSON"; fi
+  if [ "$why" = ok ]; then mv -f "$t" "$bridge/inbox/$id.json"; return 0; fi
+  mkdir -p "$bridge/rejected"; mv -f "$t" "$bridge/rejected/$id.json"
+  printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "$pfx" "$why" >> "$bridge/rejected.log"
+  echo "REJECTED $id $why"
+}
 op_exchange() {
   ab_init
   local id b64 out="$bridge/outbox/$pfx" f b
@@ -630,7 +659,7 @@ op_exchange() {
     case $id in ''|*[!A-Za-z0-9-]*) continue ;; esac
     [ -n "$b64" ] || continue
     if [ ! -e "$bridge/inbox/$id.json" ] && [ ! -e "$bridge/archive/$id.json" ]; then
-      ab_unb64 "$b64" > "$bridge/inbox/.tmp-$id-$$" && mv -f "$bridge/inbox/.tmp-$id-$$" "$bridge/inbox/$id.json"
+      ab_unb64 "$b64" > "$bridge/inbox/.tmp-$id-$$" && ab_accept "$bridge/inbox/.tmp-$id-$$" "$id"
       rm -f "$bridge/inbox/.tmp-$id-$$"
     fi
     echo "ACK $id"

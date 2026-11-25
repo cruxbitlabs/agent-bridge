@@ -4,6 +4,8 @@
 # Stops at the first failing command, native ones too, and exits with that command's own code.
 param([string]$Step)
 $ErrorActionPreference = 'Stop'
+# Before 7.4 this preference does nothing, and a failing native command would let the step pass: refuse instead
+if ($PSVersionTable.PSVersion -lt [version]'7.4') { "agent-bridge: this step needs PowerShell 7.4 or later (this is $($PSVersionTable.PSVersion)), so a failing command stops it. winget upgrade Microsoft.PowerShell"; exit 2 }
 $PSNativeCommandUseErrorActionPreference = $true
 $ProgressPreference = 'SilentlyContinue'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }

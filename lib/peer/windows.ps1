@@ -16,6 +16,10 @@ if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
 $global:LASTEXITCODE = 0
 $Inv = [Globalization.CultureInfo]::InvariantCulture
+# The way back is an ssh Host alias, never an option: anything else is dropped (done messages then wait in the outbox)
+if ($AB_BACK_SSH -and $AB_BACK_SSH -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { $AB_BACK_SSH = ''; $AB_BACK_RECV = '' }
+if ($AB_REPO -match '^~[/\\]') { $AB_REPO = $HOME + $AB_REPO.Substring(1) }
+if ($AB_BUILD_ROOT -match '^~[/\\]') { $AB_BUILD_ROOT = $HOME + $AB_BUILD_ROOT.Substring(1) }
 $Repo = ($AB_REPO -replace '\\', '/').TrimEnd('/')
 $Bridge = "$Repo/.claude/agent-bridge"
 $Pfx = $AB_ORIGIN
@@ -62,17 +66,27 @@ function Assert-JobDir([string]$n) {
     if ((Test-Path -LiteralPath $jd) -and (Read-Text "$jd/origin") -ne $Pfx) { Fail "$jd belongs to another machine (machine names must not be a dash-prefix of each other)" }
 }
 function Read-Text([string]$p) { if (Test-Path -LiteralPath $p) { ([IO.File]::ReadAllText($p)).Trim() } else { '' } }
+# The job's runner is alive: its pid, started at the time recorded with it (a pid is reused after a reboot or a crash,
+# often by another pwsh), or, for a job from before pid.start, a pwsh whose command line runs this job's runner.ps1
+function Get-ProcStart([int]$Id) { try { (Get-Process -Id $Id -ErrorAction Stop).StartTime.ToUniversalTime().Ticks.ToString($Inv) } catch { '' } }
+function Test-JobProcess([string]$jd) {
+    $p = Read-Text "$jd/pid"
+    if ($p -notmatch '^\d+$') { return $false }
+    $proc = Get-Process -Id ([int]$p) -ErrorAction SilentlyContinue
+    if (-not $proc -or $proc.ProcessName -ne 'pwsh') { return $false }
+    $st = Read-Text "$jd/pid.start"
+    if ($st) { return (Get-ProcStart ([int]$p)) -eq $st }
+    $cl = try { [string](Get-CimInstance Win32_Process -Filter "ProcessId = $p" -ErrorAction Stop).CommandLine } catch { '' }
+    $leaf = Split-Path -Leaf $jd
+    ($cl -like '*runner.ps1*') -and ($cl -like "*$leaf*")
+}
 function Get-JobState([string]$n) {
     $jd = Get-JobDir $n
     if (-not (Test-Path -LiteralPath $jd)) { return 'none' }
     if (Test-Path -LiteralPath "$jd/stopped") { return 'stopped' }
     $e = Read-Text "$jd/exit"
     if ($e -ne '') { return "exit=$e" }
-    $p = Read-Text "$jd/pid"
-    if ($p -match '^\d+$') {
-        $proc = Get-Process -Id ([int]$p) -ErrorAction SilentlyContinue
-        if ($proc -and $proc.ProcessName -eq 'pwsh') { return 'running' }
-    }
+    if (Test-JobProcess $jd) { return 'running' }
     if (Test-Path -LiteralPath "$jd/started") { return 'died' }
     'none'
 }
@@ -156,7 +170,10 @@ function Get-MachineLine {
 function Get-WhoLines {
     $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     foreach ($f in @(Get-ChildItem -LiteralPath "$Bridge/status" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
-        try { $s = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json -DateKind String } catch { continue }
+        # -DateKind is 7.5+: on 7.4 the plain parse (these fields are no dates anyway)
+        $t = try { [IO.File]::ReadAllText($f.FullName) } catch { continue }
+        $s = try { $t | ConvertFrom-Json -DateKind String } catch [System.Management.Automation.ParameterBindingException] { try { $t | ConvertFrom-Json } catch { $null } } catch { $null }
+        if (-not $s) { continue }
         $age = [int][Math]::Floor(($now - [long]$s.updated_epoch) / 60)
         "who=$($s.session) host=$($s.host) age_min=$age$(if ($age -gt 120) { ' stale=1' }) branch=$($s.branch) doing=$(ConvertTo-Json -Compress ([string]$s.doing))"
     }
@@ -254,6 +271,7 @@ function Op-JobStart {
     [IO.File]::WriteAllText("$jd/started", (Get-Date -Format o))
     $procId = Start-Detached "`"$Pwsh`" -NoProfile -NonInteractive -File `"$jdWin\runner.ps1`"" $jdWin
     [IO.File]::WriteAllText("$jd/pid", "$procId")
+    $st = Get-ProcStart ([int]$procId); if ($st) { [IO.File]::WriteAllText("$jd/pid.start", $st) }
     if ($AB_BG -eq '1') {
         "[$AB_PEER job $Name] started in the background: pid=$procId steps=$($job.steps -join ',') log=$jd/log.txt"
         "[$AB_PEER job $Name] agent-bridge $AB_PEER logs $Name --follow | wait $Name | stop $Name. A done message comes to your inbox."
@@ -282,6 +300,7 @@ function Op-Check {
 function Op-Doctor {
     function Say([string]$s, [string]$m) { '{0,-5} {1}' -f $s, $m }
     Say ok "login as $env:USERNAME on $env:COMPUTERNAME, pwsh $($PSVersionTable.PSVersion)"
+    if ($PSVersionTable.PSVersion -lt [version]'7.4') { Say FAIL "PowerShell $($PSVersionTable.PSVersion) here: jobs need 7.4 or later (before it, a failing native command doesn't stop a step). winget upgrade Microsoft.PowerShell" }
     if (Test-Repo) {
         Say ok "repo ${Repo}: $(git -C $Repo log --oneline -1)"
         if ($AB_ROOT_COMMIT) { git -C $Repo cat-file -e "$AB_ROOT_COMMIT^{commit}" 2>$null; if ($LASTEXITCODE) { Say FAIL "the repo at $Repo doesn't have this project's first commit: it's another project, or a shallow clone" } }
@@ -293,7 +312,7 @@ function Op-Doctor {
     try { Initialize-Bridge; $t = "$Bridge/.doctor-$PID"; [IO.File]::WriteAllText($t, 'x'); Remove-Item -LiteralPath $t; Say ok "bridge folder writable: $Bridge" } catch { Say FAIL "can't write ${Bridge}: $_" }
     $root = Get-BuildRoot
     try { [void](New-Item -ItemType Directory -Force $root); $free = Get-DriveFree $root
-        if ($free -lt 30GB) { Say warn "only $(Gb $free) GB free for builds ($root)" } else { Say ok "build folder ${root}: $(Gb $free) GB free" }
+        if ($free -lt 20GB) { Say warn "only $(Gb $free) GB free for builds ($root)" } else { Say ok "build folder ${root}: $(Gb $free) GB free" }
     } catch { Say FAIL "build folder $root isn't usable: $_" }
     foreach ($t in 'git', 'ssh') { if (Get-Command $t -ErrorAction SilentlyContinue) { Say ok "has $t" } else { Say FAIL "missing $t" } }
     $shell = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction SilentlyContinue).DefaultShell
@@ -312,7 +331,7 @@ function Op-Doctor {
         $script = @'
 try {
     $si = [Diagnostics.ProcessStartInfo]::new('ssh')
-    foreach ($a in '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-E', '__TMP__.log', '__ALIAS__', 'exit 0') { $si.ArgumentList.Add($a) }
+    foreach ($a in '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-E', '__TMP__.log', '--', '__ALIAS__', 'exit 0') { $si.ArgumentList.Add($a) }
     $si.UseShellExecute = $false; $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
     $p = [Diagnostics.Process]::Start($si); $p.StandardInput.Close()
     $rc = if (-not $p.WaitForExit(25000)) { $p.Kill($true); 'timeout' } else { $p.ExitCode }
@@ -456,7 +475,7 @@ function Op-Logs {
     $jd = Get-JobDir $Name; $log = "$jd/log.txt"
     if ($AB_STEP) {
         $f = @(Get-ChildItem -LiteralPath "$jd/steps" -Filter '*.log' -File -ErrorAction SilentlyContinue | Sort-Object Name |
-            Where-Object { $_.BaseName -eq $AB_STEP -or $_.BaseName.StartsWith("$AB_STEP-") -or $_.BaseName -like "??-$AB_STEP*" -or $_.BaseName.StartsWith("0$AB_STEP-") } | Select-Object -First 1)
+            Where-Object { $_.BaseName -ceq $AB_STEP -or $_.BaseName.StartsWith("$AB_STEP-", [StringComparison]::Ordinal) -or $_.BaseName -cmatch ('^[0-9][0-9]-' + [regex]::Escape($AB_STEP)) -or $_.BaseName.StartsWith("0$AB_STEP-", [StringComparison]::Ordinal) } | Select-Object -First 1)
         if (-not $f) { Fail "no step '$AB_STEP' in job '$Name' (steps: $(@(Get-ChildItem -LiteralPath "$jd/steps" -Filter '*.log' -ErrorAction SilentlyContinue).BaseName -join ', '))" }
         $log = $f[0].FullName
     }
@@ -490,14 +509,17 @@ function Op-Stop {
     $jd = Get-JobDir $Name; $s = Get-JobState $Name
     if ($s -ne 'running') { "Job '$Name' isn't running (state: $s)."; return }
     [IO.File]::WriteAllText("$jd/stopped", (Get-Date -Format o))
-    taskkill /PID (Read-Text "$jd/pid") /T /F 2>&1 | Out-Null
+    $jp = Read-Text "$jd/pid"
+    taskkill /PID $jp /T 2>&1 | Out-Null   # politely first (windowed tools close), then the whole tree by force
+    Start-Sleep -Seconds 2
+    if (Test-JobProcess $jd) { taskkill /PID $jp /T /F 2>&1 | Out-Null }
     [IO.File]::WriteAllText("$jd/exit", '143')
     [IO.File]::AppendAllText("$jd/log.txt", "[$AB_PEER job $Name] stopped by agent-bridge stop at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`n")
     # A stopped job that works for a task: its task fails (exit 143), so the creator's task wait ends
     try {
         $job = [IO.File]::ReadAllText("$jd/job.json") | ConvertFrom-Json
         if ($job.task -match '^[A-Za-z0-9-]+$') {
-            $id = (Get-Date -Format 'yyyyMMddTHHmmss') + "-$AB_PEER-" + ('{0:x4}' -f (Get-Random -Maximum 65536))
+            $id = (Get-Date -Format 'yyyyMMddTHHmmss') + "-$AB_PEER-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
             $out = "$Bridge/outbox/$($job.origin)"; [void](New-Item -ItemType Directory -Force $out)
             $m = [ordered]@{ protocol = 'agent-bridge/2'; id = $id; from = "$AB_PEER/job-$Name"; from_host = $env:COMPUTERNAME; to = "$($job.origin)/$($job.session)"; kind = 'task'
                 task = $job.task; thread = $job.task; reply_to = $job.task; seq = 99999; created_at = (Get-Date -Format o); created_epoch = [DateTimeOffset]::Now.ToUnixTimeSeconds()
@@ -594,6 +616,24 @@ function Op-Run {
     & ([scriptblock]::Create((Get-Unb64 $AB_USER_B64)))
 }
 
+# A message from the client must be from the client's machine and for this one: a client can't speak for a third
+# machine. Anything else is kept in rejected/ (with a line in rejected.log) and never folded or read.
+function Test-Msg([string]$Path, [string]$Id, [string]$From, [string]$To) {
+    if ([IO.FileInfo]::new($Path).Length -gt 1MB) { return 'larger than 1 MB' }
+    try { $m = [IO.File]::ReadAllText($Path) | ConvertFrom-Json -AsHashtable } catch { return 'not JSON' }
+    if ($m -isnot [Collections.IDictionary]) { return 'not a JSON object' }
+    if ([string]$m['id'] -cne $Id) { return "its id is not $Id" }
+    $fm = if ($m['from'] -is [string]) { ($m['from'] -split '/', 2)[0] } else { $null }
+    if ($fm -cne $From) { return "it says it is from $($m['from']), but $From delivered it" }
+    $tm = if ($m['to'] -is [string]) { ($m['to'] -split '/', 2)[0] } else { $null }
+    if ($tm -cne $To) { return "it is for $($m['to']), not $To" }
+    'ok'
+}
+function Save-Rejected([string]$File, [string]$Id, [string]$From, [string]$Why) {
+    $rd = "$Bridge/rejected"; if (-not (Test-Path -LiteralPath $rd)) { [void](New-Item -ItemType Directory -Force $rd) }
+    [IO.File]::Move($File, "$rd/$Id.json", $true)
+    [IO.File]::AppendAllText("$Bridge/rejected.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$Id`t$From`t$Why`n")
+}
 function Op-Exchange {
     Initialize-Bridge
     foreach ($line in ((Get-Unb64 $AB_INCOMING) -split "`n")) {
@@ -602,8 +642,10 @@ function Op-Exchange {
         $id = $parts[0]; $dst = "$Bridge/inbox/$id.json"
         if (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Bridge/archive/$id.json")) {
             $t = "$Bridge/inbox/.tmp-$id-$PID"
-            [IO.File]::WriteAllBytes($t, [Convert]::FromBase64String($parts[1]))
-            try { [IO.File]::Move($t, $dst) } catch { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
+            try { [IO.File]::WriteAllBytes($t, [Convert]::FromBase64String($parts[1])) } catch { [IO.File]::WriteAllText($t, '') }
+            $why = Test-Msg $t $id $Pfx $AB_PEER
+            if ($why -eq 'ok') { try { [IO.File]::Move($t, $dst) } catch { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue } }
+            else { Save-Rejected $t $id $Pfx $why; "REJECTED $id $why" }
         }
         "ACK $id"
     }

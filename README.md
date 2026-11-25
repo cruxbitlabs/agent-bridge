@@ -55,8 +55,19 @@ SSH (git credential helpers and keychains can need the owner's desktop session),
   network can make the two codes match by trying. The 6-digit code covers both sides' names, users, addresses, host
   keys and client keys: when both screens show the same code, each has the other's real keys. That replaces reading
   a fingerprint aloud; nothing is written before the owner's yes, and a wrong code (or a timeout) writes nothing. An
-  agent may start a pairing (`pair --bg`), but only the owner can finish it: `pair --confirm` takes the code the
-  owner reads off the *other* machine's screen.
+  agent may start a pairing (`pair --bg`), but only the owner can finish it: `pair --confirm` takes no code itself;
+  it asks a person, at this terminal or in a dialog on this machine's desktop, for the code the *other* machine
+  shows, and refuses when there is neither. `--network` takes LAN ranges only (private, VPN or documentation
+  ranges, /16 or narrower).
+- **A cloned repository can't change the link.** `<repo>/.agent-bridge.json` may set only what a project shares
+  (`presets`, `env`, `default_peer`, `default_branch`, `fetch_origin`, `project`, and `presets`/`env` of peers you
+  already have);
+  anything else in it (an ssh alias, a repo path, this machine's name, the way back) is ignored with one warning.
+  `<repo>/.agent-bridge.local.json` counts as yours only while git doesn't track it. ssh aliases are checked before
+  any ssh or scp runs, and never reach them as options.
+- **A peer speaks only for itself.** A message that arrives must say it comes from the machine that delivered it, and
+  be for this machine; anything else (a peer speaking for a third machine, say) is kept in
+  `.claude/agent-bridge/rejected/` with the reason in `rejected.log`, and never read or folded into a task.
 - **A fleet key is a standing yes.** `agent-bridge fleet init` makes a random 256-bit key; the owner types it into
   `agent-bridge fleet join` on each machine (never a chat, a message or a command line; it is kept in
   `~/.config/agent-bridge/fleet.key`, readable by the user only). Machines holding the same key prove it to each
@@ -146,7 +157,8 @@ first commit, in the usual source folders), and kept in `peers.json`; `agent-bri
 candidates when there are several. Then, inside a project: `agent-bridge <peer> doctor`.
 
 From an agent session (no terminal for the prompt): `agent-bridge pair --bg`, then `agent-bridge pair --status`
-shows the code, and `agent-bridge pair --confirm <code>` with the code the owner reads off the other machine.
+shows where it is, and `agent-bridge pair --confirm` opens a dialog on this machine where the owner types the code the
+other machine shows (in a terminal, it asks there instead).
 `agent-bridge unpair <peer>` removes what pairing wrote on that machine (run it on both).
 
 **A fleet of machines.** Instead of a code per pair, give every machine the same fleet key once: `agent-bridge
@@ -177,12 +189,14 @@ twice with the roles swapped. Names and addresses below are examples: the client
      PowerShell 7 the SSH shell, and prints the user, addresses and host-key fingerprint. Run again with new addresses,
      it replaces the key's line and the firewall rule.
    - macOS: `sudo setup/enable-ssh-macos.sh 192.0.2.10,192.0.2.11 <user> 'ssh-ed25519 AAAA… agent-bridge laptop to buildbox'`
-     It writes an sshd drop-in (key only, that user from those addresses only, no forwarding), checks it with
-     `sshd -t`, turns Remote Login on for that user only, adds the key as `from="…",restrict`, and prints the host-key
-     fingerprint. Remote Login does not get Full Disk Access; leave that switch off.
+     It writes an sshd drop-in with a `Match` block for that user from those addresses (key only, no forwarding;
+     other users and addresses keep the server's settings), checks it with `sshd -t`, turns Remote Login on (adding
+     the user to its "only these users" list when that list is in use), adds the key as `from="…",restrict`, and
+     prints the host-key fingerprint. Remote Login does not get Full Disk Access; leave that switch off.
    - Linux: `sudo setup/enable-ssh-linux.sh 192.0.2.10,192.0.2.11 <user> 'ssh-ed25519 AAAA… agent-bridge laptop to buildbox'`
-     It writes the same kind of drop-in (`/etc/ssh/sshd_config.d/010-agent-bridge.conf`), checks it with `sshd -t`,
-     reloads sshd and adds the key as `from="…",restrict`. If systemd stops background processes at logout,
+     It writes the same kind of drop-in (`/etc/ssh/sshd_config.d/010-agent-bridge.conf`; if the server already limits
+     logins with `AllowUsers`, it adds the user there too), checks it with `sshd -t`, reloads sshd and adds the key as
+     `from="…",restrict`. If systemd stops background processes at logout,
      `loginctl enable-linger <user>`.
 3. **Pin the host key, on the client, after the owner confirms it:** `ssh-keyscan -t ed25519 buildbox.local | tee /tmp/k`
    then `ssh-keygen -lf /tmp/k`. Only if that fingerprint matches what the peer printed, add it under the alias:
@@ -212,8 +226,12 @@ Three JSON files are merged, later ones winning key by key (objects merge, other
 
 1. `$AGENT_BRIDGE_CONFIG` if set, else `~/.config/agent-bridge/peers.json` (on Windows too): this machine and its
    peers. Personal; never commit it.
-2. `<repo>/.agent-bridge.json`: project settings to share (presets, env). Commit it if you like.
-3. `<repo>/.agent-bridge.local.json`: personal overrides for this project. Don't commit it.
+2. `<repo>/.agent-bridge.json`: project settings to share. Commit it if you like. It may set only `presets`, `env`,
+   `default_peer`, `default_branch`, `fetch_origin`, `project`, and `presets`/`env` under peers that the first file
+   already has:
+   a cloned repository is not trusted with this machine's link. Other keys are ignored, with a warning.
+3. `<repo>/.agent-bridge.local.json`: personal overrides for this project, anything the first file can hold. Read only
+   while git doesn't track it (a committed one is ignored, with a warning).
 
 Environment: `AGENT_BRIDGE_PEER` (the default peer), `AGENT_BRIDGE_SELF` (this machine's name),
 `AGENT_BRIDGE_SESSION` (your name in messages; default: your branch). `agent-bridge config` shows the result and the
@@ -275,7 +293,7 @@ prints the full list.
 | Command | What it does |
 |---|---|
 | `discover [--seconds N] [--json]` | Machines running agent-bridge on the LAN: pairing now, or advertising; whether each is paired here, and whether its host key is still the pinned one. |
-| `pair [<peer>] [--network CIDR] [--no-accept] [--timeout S]` | Pair with a machine running `pair` at the same time (see [Pair two machines](#pair-two-machines-recommended)). `--bg`, `--status`, `--confirm <code>`, `--cancel` for agent sessions. |
+| `pair [<peer>] [--network CIDR] [--no-accept] [--timeout S]` | Pair with a machine running `pair` at the same time (see [Pair two machines](#pair-two-machines-recommended)). `--bg`, `--status`, `--confirm` (asks the owner for the other machine's code, in a dialog or this terminal), `--cancel` for agent sessions. |
 | `unpair <peer> [--yes]` | Remove what pairing wrote on this machine for `<peer>`. |
 | `advertise --install \| --uninstall \| --status` | Announce this machine on the LAN from now on (opt-in), so paired peers find it at a new address. |
 | `fleet init \| join \| show \| status \| leave \| accept on\|off [--network CIDR]` | The fleet key: machines that hold it pair without the code; `accept on` (with `advertise` running) answers joins by itself. |
