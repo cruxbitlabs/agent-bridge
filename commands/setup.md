@@ -1,0 +1,50 @@
+---
+description: Guided setup of an agent-bridge link between this machine and a peer (keys, sshd, host-key pin, config)
+argument-hint: "[peer name]"
+---
+
+Walk the user through linking this machine with a peer. Use the agent-bridge skill and the README's "Setup" section.
+Go one step at a time, show each command before it runs, and wait for the user where a step happens on the other
+machine or needs their eyes. Never print, copy or send a private key. Peer name: `$ARGUMENTS` (ask if empty: short,
+lowercase, e.g. `pc`, `mac`, `linux`).
+
+1. **Facts.** Ask: the peer's OS (windows, macos, linux), its LAN address, the user name there, this project's repo
+   path there (it must be a clone of the same repo), and this machine's LAN address(es) as the peer will see them
+   (show `ifconfig`/`Get-NetIPAddress` output to help). Pick this machine's name (`self`) and the peer's name; the same
+   names must be used on both machines.
+2. **Key (here).** `ssh-keygen -t ed25519 -N '' -C 'agent-bridge <self> to <peer>' -f ~/.ssh/agent_bridge_<peer>_ed25519`
+   (skip if it exists). Show the user the `.pub` line only.
+3. **Peer side (the user runs it there, as admin).**
+   - Windows: copy `${CLAUDE_PLUGIN_ROOT}/setup/enable-ssh-windows.ps1` to the PC and run in an elevated pwsh:
+     `.\enable-ssh-windows.ps1 -SourceIPs <this machine's IPs> -PubKey '<the .pub line>'`.
+   - macOS: `sudo setup/enable-ssh-macos.sh <this machine's IPs, comma-separated> <user> '<the .pub line>'`.
+   - Linux: follow the README's manual sshd drop-in, with `from="<IPs>",restrict <key>` in `~/.ssh/authorized_keys`.
+   The script prints the user, addresses and a `HOST KEY` fingerprint. Ask the user to read the fingerprint to you
+   from the peer's own screen.
+4. **Pin the host key, only after the owner confirms it.** Run `ssh-keyscan -t ed25519 <ip>` here and show its
+   fingerprint (`ssh-keygen -lf -` on that output). Only if it matches what the peer printed, append it to
+   `~/.ssh/known_hosts`. If it doesn't match, stop: something else answers at that address.
+5. **ssh config (here).** Add to `~/.ssh/config`:
+   ```
+   Host <alias>
+     HostName <peer ip>
+     User <user>
+     IdentityFile ~/.ssh/agent_bridge_<peer>_ed25519
+     IdentitiesOnly yes
+     StrictHostKeyChecking yes
+     ForwardAgent no
+     ForwardX11 no
+     ClearAllForwardings yes
+   ```
+6. **agent-bridge config (here).** Create or extend `~/.config/agent-bridge/peers.json` (see
+   `${CLAUDE_PLUGIN_ROOT}/examples/peers.example.json`): `self`, and under `peers.<name>`: `ssh` (the alias), `os`,
+   `repo` (or `repos` per project), `allowed_from` (this machine's IPs), and optionally `build_dir`, `cargo_jobs`
+   (Windows: about half its threads), `back_ssh` (the peer's alias for this machine, once the reverse link exists).
+   Project-wide presets can go in the repo's `.agent-bridge.json`.
+7. **Check.** `agent-bridge <peer> doctor`, and fix what it reports. If the peer's repo doesn't ignore
+   `.claude/worktrees/`, suggest adding it to that repo's `.gitignore` (or its `.git/info/exclude`).
+8. **The other direction (optional).** For done messages to arrive at once and for the peer's agent to use this
+   machine, repeat steps 2 to 7 from the peer, with the roles swapped, then set `back_ssh` on both sides.
+
+Ask before installing anything, and never widen the link (more addresses, forwarding, a password login, a port open to
+everyone) without the user's explicit OK.

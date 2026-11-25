@@ -1,0 +1,12 @@
+{
+  "name": "cruxbitlabs",
+  "description": "Claude Code plugins from Cruxbit Labs",
+  "owner": { "name": "Cruxbit Labs" },
+  "plugins": [
+    {
+      "name": "agent-bridge",
+      "source": "./",
+      "description": "Offload builds and tests to another machine on your LAN, sync code with it, and message its Claude Code agent, over plain SSH."
+    }
+  ]
+}

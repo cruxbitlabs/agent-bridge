@@ -1,0 +1,23 @@
+{
+  "self": "mac",
+  "default_peer": "pc",
+  "peers": {
+    "pc": {
+      "ssh": "bridge-pc",
+      "os": "windows",
+      "repo": "D:/src/{project}",
+      "repos": { "legacy-name": "D:/work/legacy-name" },
+      "build_dir": "D:/builds",
+      "cargo_jobs": 12,
+      "back_ssh": "bridge-mac",
+      "allowed_from": ["192.0.2.10", "192.0.2.11"]
+    },
+    "linux": {
+      "ssh": "bridge-linux",
+      "os": "linux",
+      "repo": "~/src/{project}",
+      "shell": "bash",
+      "allowed_from": ["192.0.2.10"]
+    }
+  }
+}

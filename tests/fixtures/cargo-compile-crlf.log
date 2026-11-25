@@ -1,0 +1,4 @@
+   Compiling demo v0.1.0 (/work/demo)
+error[E0425]: cannot find value `x` in this scope
+error: aborting due to 1 previous error
+error: could not compile `demo` (lib) due to 1 previous error

@@ -1,0 +1,511 @@
+# agent-bridge, peer side for Windows (PowerShell 7).
+#
+# Never run by hand. A client (bin/agent-bridge or bin/agent-bridge.ps1) sends this file over SSH, after a preamble of
+# $AB_* variables, and ends it with `Invoke-AbOp <operation>`. Every operation works only inside this machine's copy of
+# the project ($AB_REPO): job worktrees in .claude/worktrees/bridge-<origin>-<job> on branch bridge/<origin>/<job>-wt
+# (base bridge/<origin>/<job>), each marked with an "agent-bridge-job" file in its own git dir; build folders
+# bridge-<origin>-<job>; job logs and messages in .claude/agent-bridge/. The owner's checkout (its branch, index and
+# working tree) is never touched, and nothing without the bridge-<origin>- prefix is ever removed.
+# The same operations, variables and output formats as lib/peer/posix.sh.
+$ProgressPreference = 'SilentlyContinue'
+if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
+$global:LASTEXITCODE = 0
+$Inv = [Globalization.CultureInfo]::InvariantCulture
+$Repo = ($AB_REPO -replace '\\', '/').TrimEnd('/')
+$Bridge = "$Repo/.claude/agent-bridge"
+$Pfx = $AB_ORIGIN
+$Name = $AB_NAME
+$Pwsh = (Get-Process -Id $PID).Path
+$env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
+
+function Fail([string]$Message, [int]$Code = 2) { [Console]::Error.WriteLine("peer ${AB_PEER}: $Message"); exit $Code }
+function Get-Unb64([string]$s) { if (-not $s) { return '' }; [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }
+function Initialize-Bridge {
+    foreach ($d in 'jobs', 'inbox', 'read', 'archive', 'outbox', 'sent', 'status', 'bundles') {
+        if (-not (Test-Path -LiteralPath "$Bridge/$d")) { [void](New-Item -ItemType Directory -Force "$Bridge/$d") }
+    }
+    if (-not (Test-Path -LiteralPath "$Bridge/.gitignore")) {
+        [IO.File]::WriteAllText("$Bridge/.gitignore", "# agent-bridge: job logs, messages and bundles. Never committed.`n*`n")
+    }
+}
+function Test-Repo { (Test-Path -LiteralPath "$Repo/.git") }
+function Assert-Repo { if (-not (Test-Repo)) { Fail "no git repo at $Repo (the peer's `"repo`" in the agent-bridge config)" } }
+function Get-Wt([string]$n) { "$Repo/.claude/worktrees/bridge-$Pfx-$n" }
+function Get-Br([string]$n) { "bridge/$Pfx/$n" }   # the base branch: what the client last synced
+function Get-JobDir([string]$n) { "$Bridge/jobs/$Pfx-$n" }
+function Get-BuildRoot { if ($AB_BUILD_ROOT) { ($AB_BUILD_ROOT -replace '\\', '/').TrimEnd('/') } else { "$Bridge/build" } }
+function Get-BuildDir([string]$n) { "$(Get-BuildRoot)/bridge-$Pfx-$n" }
+function Read-Text([string]$p) { if (Test-Path -LiteralPath $p) { ([IO.File]::ReadAllText($p)).Trim() } else { '' } }
+function Get-JobState([string]$n) {
+    $jd = Get-JobDir $n
+    if (-not (Test-Path -LiteralPath $jd)) { return 'none' }
+    if (Test-Path -LiteralPath "$jd/stopped") { return 'stopped' }
+    $e = Read-Text "$jd/exit"
+    if ($e -ne '') { return "exit=$e" }
+    $p = Read-Text "$jd/pid"
+    if ($p -match '^\d+$') {
+        $proc = Get-Process -Id ([int]$p) -ErrorAction SilentlyContinue
+        if ($proc -and $proc.ProcessName -eq 'pwsh') { return 'running' }
+    }
+    if (Test-Path -LiteralPath "$jd/started") { return 'died' }
+    'none'
+}
+function Get-CodeOf([string]$s) { if ($s -match '^exit=(-?\d+)$') { [int]$Matches[1] } elseif ($s -eq 'stopped') { 143 } else { 125 } }
+function Get-Bytes([string]$p) {
+    if (-not (Test-Path -LiteralPath $p)) { return 0L }
+    $o = [IO.EnumerationOptions]::new(); $o.RecurseSubdirectories = $true; $o.IgnoreInaccessible = $true
+    $o.AttributesToSkip = [IO.FileAttributes]::ReparsePoint
+    $s = 0L; foreach ($f in [IO.DirectoryInfo]::new($p).EnumerateFiles('*', $o)) { $s += $f.Length }; $s
+}
+function Gb([double]$b) { ($b / 1GB).ToString('0.0', $Inv) }
+function Get-JobNames {
+    $names = @()
+    foreach ($d in @(Get-ChildItem -LiteralPath "$Repo/.claude/worktrees" -Directory -Filter "bridge-$Pfx-*" -ErrorAction SilentlyContinue)) {
+        $n = $d.Name.Substring("bridge-$Pfx-".Length)
+        if ("$(git -C $d.FullName symbolic-ref -q --short HEAD 2>$null)" -eq "$(Get-Br $n)-wt") { $names += $n }
+    }
+    foreach ($d in @(Get-ChildItem -LiteralPath "$Bridge/jobs" -Directory -Filter "$Pfx-*" -ErrorAction SilentlyContinue)) {
+        if ((Read-Text "$($d.FullName)/origin") -eq $Pfx) { $names += $d.Name.Substring($Pfx.Length + 1) }
+    }
+    $global:LASTEXITCODE = 0
+    @($names | Sort-Object -Unique)
+}
+function Get-JobLine([string]$n, [switch]$Full) {
+    $wt = Get-Wt $n
+    $s = "job=$n state=$(Get-JobState $n)"
+    if (Test-Path -LiteralPath $wt) {
+        $ahead = git -C $wt rev-list --count "$(Get-Br $n)..HEAD" 2>$null; if (-not $ahead) { $ahead = '?' }
+        $s += " branch=$(git -C $wt branch --show-current) head=$(git -C $wt rev-parse --short HEAD) ahead=$ahead dirty=$(@(git -C $wt status --porcelain 2>$null).Count)"
+    } else { $s += ' worktree=none' }
+    $steps = @(Get-ChildItem -LiteralPath "$(Get-JobDir $n)/steps" -Filter '*.exit' -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "$($_.BaseName):$(Read-Text $_.FullName)" })
+    if ($steps) { $s += " steps=$($steps -join ',')" }
+    $s += " build_gb=$(Gb (Get-Bytes (Get-BuildDir $n)))"
+    if ($Full) {
+        $s += " wt_gb=$(Gb (Get-Bytes $wt))"
+        $started = Read-Text "$(Get-JobDir $n)/started"; if ($started) { $s += " started=$started" }
+        if (Test-Path -LiteralPath $wt) { $s += ' subject="' + ([string](git -C $wt log -1 --format=%s) -replace '["\\]', '') + '"' }
+    }
+    $global:LASTEXITCODE = 0
+    $s
+}
+function Get-Unread { @(Get-ChildItem -LiteralPath "$Bridge/inbox" -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path -LiteralPath "$Bridge/read/$($_.BaseName)") }).Count }
+function Get-OutboxCount { @(Get-ChildItem -LiteralPath "$Bridge/outbox" -Recurse -Filter '*.json' -File -ErrorAction SilentlyContinue).Count }
+function Get-DriveFree([string]$p) {
+    try { $q = (Resolve-Path -LiteralPath $p -ErrorAction Stop).Path } catch { $q = $p }
+    (Get-PSDrive -Name ($q.Substring(0, 1)) -ErrorAction SilentlyContinue).Free
+}
+function Get-MachineLine {
+    $os = Get-CimInstance Win32_OperatingSystem
+    $cpu = [int]((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average)
+    $commitLimit = $os.TotalVirtualMemorySize * 1KB; $commitUsed = $commitLimit - $os.FreeVirtualMemory * 1KB
+    $procs = @(Get-Process -Name cargo, rustc, link, node -ErrorAction SilentlyContinue)
+    $count = { param($n) @($procs | Where-Object ProcessName -eq $n).Count }
+    $rustc = & $count 'rustc'
+    $running = @(Get-JobNames | Where-Object { (Get-JobState $_) -eq 'running' }).Count
+    $load = if ($cpu -ge 70 -or $commitUsed / $commitLimit -ge 0.85) { 'heavy' } elseif ($cpu -ge 20 -or $rustc -gt 0) { 'busy' } else { 'idle' }
+    $root = Get-BuildRoot; if (-not (Test-Path -LiteralPath $root)) { $root = $Repo }
+    "host=$AB_PEER os=windows name=$env:COMPUTERNAME cpu_pct=$cpu threads=$([Environment]::ProcessorCount) ram_total_gb=$(Gb ($os.TotalVisibleMemorySize * 1KB)) ram_free_gb=$(Gb ($os.FreePhysicalMemory * 1KB)) commit_used_gb=$(Gb $commitUsed) commit_limit_gb=$(Gb $commitLimit) disk_free_gb=$(Gb (Get-DriveFree $root)) cargo=$(& $count 'cargo') rustc=$rustc link=$(& $count 'link') node=$(& $count 'node') jobs_running=$running load=$load unread=$(Get-Unread) outbox=$(Get-OutboxCount)"
+}
+function Get-WhoLines {
+    $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Bridge/status" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        try { $s = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json -DateKind String } catch { continue }
+        $age = [int][Math]::Floor(($now - [long]$s.updated_epoch) / 60)
+        "who=$($s.session) host=$($s.host) age_min=$age$(if ($age -gt 120) { ' stale=1' }) branch=$($s.branch) doing=$(ConvertTo-Json -Compress ([string]$s.doing))"
+    }
+}
+# The client checks for commits it hasn't fetched first (done, clean); AB_FORCE=1 also removes uncommitted changes
+function Remove-BridgeJob([string]$n) {
+    if ((Get-JobState $n) -eq 'running') { Fail "job '$n' is still running; stop it first (agent-bridge $AB_PEER stop $n)" }
+    $wt = Get-Wt $n
+    if (Test-Path -LiteralPath $wt) {
+        if ($AB_FORCE -eq '1') { git -C $Repo worktree remove --force $wt }
+        else {
+            if (git -C $wt status --porcelain) { Fail "$wt has uncommitted changes; not removing it (--force removes them)" }
+            git -C $Repo worktree remove $wt
+        }
+        if ($LASTEXITCODE) { Fail "git worktree remove $wt failed" }
+    }
+    foreach ($b in "$(Get-Br $n)-wt", (Get-Br $n)) { git -C $Repo branch -D $b 2>$null | Out-Null }
+    foreach ($p in (Get-BuildDir $n), (Get-JobDir $n), "$Bridge/bundles/$Pfx-$n.bundle", "$Bridge/bundles/$Pfx-$n-back.bundle") {
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+    }
+    $global:LASTEXITCODE = 0
+    "Removed $AB_PEER's worktree, branches, build folder and job log for '$n'."
+}
+# Print a growing log until $Alive says the writer is gone (then one last read)
+function Watch-Log([string]$Log, [scriptblock]$Alive, [long]$From = 0) {
+    $pos = $From; $dec = [Text.Encoding]::UTF8.GetDecoder(); $buf = [byte[]]::new(65536); $chars = [char[]]::new(65538)
+    while ($true) {
+        $writing = & $Alive
+        if (Test-Path -LiteralPath $Log) {
+            $fs = [IO.FileStream]::new($Log, 'Open', 'Read', 'ReadWrite, Delete')
+            try {
+                $fs.Position = $pos
+                while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) { $pos += $n; $c = $dec.GetChars($buf, 0, $n, $chars, 0); [Console]::Out.Write($chars, 0, $c) }
+            } finally { $fs.Dispose() }
+            [Console]::Out.Flush()
+        }
+        if (-not $writing) { break }
+        Start-Sleep -Milliseconds 500
+    }
+}
+# Starts a process outside this SSH session (WMI): a child of sshd dies with the session, and ssh.exe hangs inside one
+function Start-Detached([string]$CommandLine, [string]$Dir) {
+    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $CommandLine; CurrentDirectory = $Dir }
+    if ($r.ReturnValue -ne 0) { Fail "couldn't start a process (Win32_Process.Create returned $($r.ReturnValue))" 1 }
+    $r.ProcessId
+}
+# The job's steps: '# step: <title>' lines start one; text before the first is a prelude every step runs first.
+# Without step lines the whole script is one step, 'main'.
+function Split-Steps([string]$Code) {
+    $pre = [Text.StringBuilder]::new(); $steps = [Collections.Generic.List[object]]::new(); $cur = $null
+    foreach ($line in (($Code -replace "`r", '') -split "`n")) {
+        if ($line -cmatch '^#\s*step:\s*(.*?)\s*$') { $cur = [pscustomobject]@{ Title = $Matches[1]; Body = [Text.StringBuilder]::new() }; $steps.Add($cur) }
+        elseif ($cur) { [void]$cur.Body.AppendLine($line) } else { [void]$pre.AppendLine($line) }
+    }
+    if (-not $steps.Count) { $steps.Add([pscustomobject]@{ Title = 'main'; Body = $pre }); $pre = [Text.StringBuilder]::new() }
+    $i = 0
+    foreach ($s in $steps) {
+        $i++; $slug = ($s.Title.ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
+        if ($slug.Length -gt 30) { $slug = $slug.Substring(0, 30).Trim('-') }; if (-not $slug) { $slug = 'step' }
+        [pscustomobject]@{ Id = ('{0:00}-{1}' -f $i, $slug); Text = $pre.ToString() + $s.Body.ToString() }
+    }
+}
+
+function Op-JobStart {
+    Assert-Repo
+    $wt = Get-Wt $Name
+    if (-not (Test-Path -LiteralPath $wt)) { Fail "no worktree for job '$Name' on ${AB_PEER}: run agent-bridge $AB_PEER sync $Name first" }
+    if ((Get-JobState $Name) -eq 'running') { Fail "job '$Name' is still running on ${AB_PEER}: agent-bridge $AB_PEER wait $Name (or stop $Name)" }
+    Initialize-Bridge
+    $jd = Get-JobDir $Name
+    if (Test-Path -LiteralPath $jd) { Remove-Item -LiteralPath $jd -Recurse -Force }
+    [void](New-Item -ItemType Directory -Force "$jd/steps")
+    [void](New-Item -ItemType Directory -Force (Get-BuildDir $Name))
+    $jdWin = (Resolve-Path -LiteralPath $jd).Path
+    $user = Get-Unb64 $AB_USER_B64
+    $steps = @(Split-Steps $user)
+    foreach ($s in $steps) { [IO.File]::WriteAllText("$jd/steps/$($s.Id).ps1", $s.Text) }
+    $envMap = [ordered]@{}
+    foreach ($kv in ((Get-Unb64 $AB_ENV_B64) -split "`n")) { if ($kv -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { $envMap[$Matches[1]] = $Matches[2] } }
+    $job = [ordered]@{ name = $Name; origin = $Pfx; peer = $AB_PEER; wt = $wt; build = (Get-BuildDir $Name); bridge = $Bridge
+        bg = ($AB_BG -eq '1'); session = $AB_SESSION; reply_to = $AB_REPLY_TO; fail_fast = ($AB_FAIL_FAST -eq '1')
+        back_ssh = $AB_BACK_SSH; back_recv = $AB_BACK_RECV; steps = @($steps | ForEach-Object Id); env = $envMap
+        cargo_target = ($AB_CARGO_TARGET -ne '0'); cargo_jobs = $AB_CARGO_JOBS; started = (Get-Date -Format o)
+        expect = @((Get-Unb64 $AB_EXPECT_B64) -split "`n" | Where-Object { $_ }) }
+    [IO.File]::WriteAllText("$jd/job.json", ($job | ConvertTo-Json -Depth 4))
+    [IO.File]::WriteAllText("$jd/origin", $Pfx)
+    [IO.File]::WriteAllText("$jd/user.ps1", $user)
+    [IO.File]::WriteAllText("$jd/runner.ps1", (Get-Unb64 $AB_F_RUNNER))
+    [IO.File]::WriteAllText("$jd/step.ps1", (Get-Unb64 $AB_F_STEP))
+    [IO.File]::WriteAllText("$jd/summary.ps1", (Get-Unb64 $AB_F_SUMMARY))
+    [IO.File]::WriteAllText("$jd/log.txt", '')
+    [IO.File]::WriteAllText("$jd/started", (Get-Date -Format o))
+    $procId = Start-Detached "`"$Pwsh`" -NoProfile -NonInteractive -File `"$jdWin\runner.ps1`"" $jdWin
+    [IO.File]::WriteAllText("$jd/pid", "$procId")
+    if ($AB_BG -eq '1') {
+        "[$AB_PEER job $Name] started in the background: pid=$procId steps=$($job.steps -join ',') log=$jd/log.txt"
+        "[$AB_PEER job $Name] agent-bridge $AB_PEER logs $Name --follow | wait $Name | stop $Name. A done message comes to your inbox."
+        return
+    }
+    Start-Sleep -Milliseconds 300
+    Watch-Log "$jd/log.txt" { (Get-JobState $Name) -eq 'running' }
+    exit (Get-CodeOf (Get-JobState $Name))
+}
+
+function Op-Check {
+    Assert-Repo
+    $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+    "${AB_PEER}: $env:COMPUTERNAME | $($cpu.Name.Trim()) | $($cpu.NumberOfCores) cores / $($cpu.NumberOfLogicalProcessors) threads | $(Gb (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory) GB RAM | Windows $([Environment]::OSVersion.Version)"
+    $root = Get-BuildRoot; if (-not (Test-Path -LiteralPath $root)) { $root = $Repo }
+    "Build folder: $(Get-BuildRoot), free $(Gb (Get-DriveFree $root)) GB"
+    Set-Location -LiteralPath $Repo   # in the repo, so pinned toolchains (rust-toolchain.toml, .nvmrc, ...) answer
+    foreach ($c in 'git --version', 'cargo --version', 'node --version', 'python --version') {
+        $o = try { & ([scriptblock]::Create("$c 2>&1")) | Select-Object -First 1 } catch { 'missing' }; "  $c => $o" }
+    "Repo ${Repo}: " + (git -C $Repo status -sb | Select-Object -First 1) + ' ' + (git -C $Repo log --oneline -1)
+    "Jobs from $Pfx on ${AB_PEER}: $((Get-JobNames) -join ', ')"
+    if (Test-Path -LiteralPath $Bridge) { "$AB_PEER inbox: $(Get-Unread) unread" }
+    $global:LASTEXITCODE = 0
+}
+
+function Op-Doctor {
+    function Say([string]$s, [string]$m) { '{0,-5} {1}' -f $s, $m }
+    Say ok "login as $env:USERNAME on $env:COMPUTERNAME, pwsh $($PSVersionTable.PSVersion)"
+    if (Test-Repo) {
+        Say ok "repo ${Repo}: $(git -C $Repo log --oneline -1)"
+        if ($AB_ROOT_COMMIT) { git -C $Repo cat-file -e "$AB_ROOT_COMMIT^{commit}" 2>$null; if ($LASTEXITCODE) { Say FAIL "the repo at $Repo doesn't have this project's first commit: it's another project, or a shallow clone" } }
+        git -C $Repo check-ignore -q ".claude/worktrees/bridge-$Pfx-x" 2>$null
+        if ($LASTEXITCODE) { Say warn "$Repo doesn't ignore .claude/worktrees/: the owner's 'git status' there lists job worktrees as untracked (add it to .gitignore or .git/info/exclude)" }
+        $ac = "$(git -C $Repo config core.autocrlf)"
+        if ($ac -eq 'true') { Say warn "core.autocrlf=true here: files check out with CRLF; a test that compares committed files byte for byte needs '-text' in .gitattributes" }
+    } else { Say FAIL "no git repo at $Repo (the peer's `"repo`" in the agent-bridge config)" }
+    try { Initialize-Bridge; $t = "$Bridge/.doctor-$PID"; [IO.File]::WriteAllText($t, 'x'); Remove-Item -LiteralPath $t; Say ok "bridge folder writable: $Bridge" } catch { Say FAIL "can't write ${Bridge}: $_" }
+    $root = Get-BuildRoot
+    try { [void](New-Item -ItemType Directory -Force $root); $free = Get-DriveFree $root
+        if ($free -lt 30GB) { Say warn "only $(Gb $free) GB free for builds ($root)" } else { Say ok "build folder ${root}: $(Gb $free) GB free" }
+    } catch { Say FAIL "build folder $root isn't usable: $_" }
+    foreach ($t in 'git', 'ssh') { if (Get-Command $t -ErrorAction SilentlyContinue) { Say ok "has $t" } else { Say FAIL "missing $t" } }
+    $shell = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction SilentlyContinue).DefaultShell
+    if ($shell -like '*pwsh*') { Say ok "sshd's default shell: $shell" } else { Say warn "sshd's default shell isn't pwsh ($shell); setup/enable-ssh-windows.ps1 sets it" }
+    $commit = Get-CimInstance Win32_OperatingSystem
+    Say ok "commit limit $(Gb ($commit.TotalVirtualMemorySize * 1KB)) GB, $([Environment]::ProcessorCount) threads (cap parallel builds with cargo_jobs if you see os error 1455)"
+    $st = powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 2>$null | Select-String 'Current AC' | ForEach-Object { [Convert]::ToInt32(($_.Line -split ':')[1].Trim(), 16) }
+    $hi = powercfg /query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 2>$null | Select-String 'Current AC' | ForEach-Object { [Convert]::ToInt32(($_.Line -split ':')[1].Trim(), 16) }
+    foreach ($x in @(@('sleeps', $st), @('hibernates', $hi))) { if ($x[1]) { Say warn "$AB_PEER $($x[0]) after $([int]($x[1] / 60)) min idle (on AC); jobs keep it awake while they run, but between jobs it may be unreachable" } }
+    $n = Get-OutboxCount
+    if ($n) { Say warn "$n message(s) wait in $AB_PEER's outbox (agent-bridge $AB_PEER exchange)" } else { Say ok 'outbox empty' }
+    "OUTBOXES=" + ((@(Get-ChildItem -LiteralPath "$Bridge/outbox" -Directory -ErrorAction SilentlyContinue) | ForEach-Object Name) -join ' ')
+    if ($AB_BACK_SSH) {
+        # From a process outside this SSH session: Windows ssh.exe hangs inside one
+        $tmp = Join-Path $env:TEMP "agent-bridge-doctor-$PID"
+        $script = @'
+try {
+    $si = [Diagnostics.ProcessStartInfo]::new('ssh')
+    foreach ($a in '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-E', '__TMP__.log', '__ALIAS__', 'exit 0') { $si.ArgumentList.Add($a) }
+    $si.UseShellExecute = $false; $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($si); $p.StandardInput.Close()
+    $rc = if (-not $p.WaitForExit(25000)) { $p.Kill($true); 'timeout' } else { $p.ExitCode }
+} catch { $rc = "error: $($_.Exception.Message)" }
+Set-Content -LiteralPath '__TMP__.rc' -Value $rc
+'@
+        $script = $script.Replace('__TMP__', $tmp.Replace("'", "''")).Replace('__ALIAS__', $AB_BACK_SSH.Replace("'", "''"))
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+        [void](Start-Detached "`"$Pwsh`" -NoProfile -NonInteractive -EncodedCommand $enc" $env:TEMP)
+        $deadline = (Get-Date).AddSeconds(35)
+        while (-not (Test-Path -LiteralPath "$tmp.rc") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+        $rc = Read-Text "$tmp.rc"
+        if ($rc -eq '0') { Say ok "$AB_PEER -> $Pfx ($AB_BACK_SSH): the way back works (done messages arrive at once)" }
+        else { Say warn "$AB_PEER -> $Pfx ($AB_BACK_SSH) failed ($(if ($rc) { $rc } else { 'no answer' })): $((Get-Content -LiteralPath "$tmp.log" -ErrorAction SilentlyContinue | Select-Object -Last 1)). Done messages wait in the outbox until the next exchange." }
+        Remove-Item -LiteralPath "$tmp.rc", "$tmp.log", "$tmp.out" -ErrorAction SilentlyContinue
+    } else { Say ok "no back_ssh set: done messages wait in $AB_PEER's outbox until the next exchange, watch or wait-reply" }
+    "EPOCH=$([DateTimeOffset]::Now.ToUnixTimeSeconds())"
+    $global:LASTEXITCODE = 0
+}
+
+function Op-Status { Assert-Repo; Get-MachineLine; foreach ($n in Get-JobNames) { Get-JobLine $n }; Get-WhoLines }
+
+# The job worktree as it is now, so the client can refuse to overwrite commits it hasn't fetched
+function Get-WtReport {
+    $wt = Get-Wt $Name
+    if (Test-Path -LiteralPath $wt) {
+        "WT_HEAD=$(git -C $wt rev-parse HEAD)"
+        $a = git -C $wt rev-list --count "$(Get-Br $Name)..HEAD" 2>$null; "WT_AHEAD=$(if ($a) { $a } else { '?' })"
+        "WT_DIRTY=$(@(git -C $wt status --porcelain).Count)"
+    } else { 'WT_HEAD=none'; 'WT_AHEAD=0'; 'WT_DIRTY=0' }
+    $global:LASTEXITCODE = 0
+}
+function Op-SyncPrep {
+    Assert-Repo
+    if ((Get-JobState $Name) -eq 'running') { Fail "job '$Name' is running on $AB_PEER; wait for it or stop it before syncing" }
+    Initialize-Bridge
+    Remove-Item -LiteralPath "$Bridge/bundles/$Pfx-$Name.bundle" -ErrorAction SilentlyContinue
+    if ($AB_FETCH -ne '0') {
+        # Over an ssh remote git would run ssh.exe inside this SSH session, where it hangs: skip it then
+        $url = "$(git -C $Repo remote get-url origin 2>$null)"
+        if (-not $LASTEXITCODE -and $url -notmatch '^(ssh://|[^/:]+@[^/:]+:)') {
+            $j = Start-Job { param($r) git -C $r fetch -q origin 2>$null } -ArgumentList $Repo
+            if (-not (Wait-Job $j -Timeout 120)) { Stop-Job $j }
+            Remove-Job $j -Force
+        }
+    }
+    git -C $Repo cat-file -e "$AB_SHA^{commit}" 2>$null; "HAVE_SHA=$(if ($LASTEXITCODE) { 0 } else { 1 })"
+    $hb = 0; if ($AB_BASE) { git -C $Repo cat-file -e "$AB_BASE^{commit}" 2>$null; if (-not $LASTEXITCODE) { $hb = 1 } }
+    "HAVE_BASE=$hb"
+    Get-WtReport
+}
+
+function Op-Sync {
+    Assert-Repo
+    $b = "$Bridge/bundles/$Pfx-$Name.bundle"
+    $wt = Get-Wt $Name
+    # Never move a job worktree that holds work the client hasn't fetched (the client checked; this is the backstop)
+    if (Test-Path -LiteralPath $wt) {
+        if (git -C $wt status --porcelain) { Remove-Item -LiteralPath $b -ErrorAction SilentlyContinue; Fail "the worktree $wt has uncommitted changes; commit and fetch them, or done --force" }
+        $ahead = "$(git -C $wt rev-list --count "$(Get-Br $Name)..HEAD" 2>$null)"; if (-not $ahead) { $ahead = '0' }
+        if ($ahead -ne '0' -and $AB_FORCE -ne '1') {
+            Remove-Item -LiteralPath $b -ErrorAction SilentlyContinue
+            Fail "the worktree $wt has $ahead commit(s) beyond what was synced: agent-bridge $AB_PEER fetch $Name first (or sync --force to drop them)"
+        }
+    }
+    if (Test-Path -LiteralPath $b) {
+        git -C $Repo fetch -q --force $b "${AB_TMPREF}:refs/heads/$(Get-Br $Name)"
+        $c = $LASTEXITCODE; Remove-Item -LiteralPath $b
+        if ($c) { Fail "git fetch from the bundle failed (does $AB_PEER lack the commits it builds on? agent-bridge $AB_PEER run -c 'git fetch origin')" }
+    } else {
+        git -C $Repo branch -f (Get-Br $Name) $AB_SHA 2>$null
+        if ($LASTEXITCODE) { Fail "$AB_PEER doesn't have $AB_SHA" }
+    }
+    if (Test-Path -LiteralPath $wt) {
+        git -C $wt checkout -q --detach; git -C $wt checkout -q -B "$(Get-Br $Name)-wt" (Get-Br $Name)
+    } else {
+        [void](New-Item -ItemType Directory -Force "$Repo/.claude/worktrees")
+        git -C $Repo worktree add -q -B "$(Get-Br $Name)-wt" $wt (Get-Br $Name)
+    }
+    if ($LASTEXITCODE) { Fail "couldn't put the worktree $wt on $(Get-Br $Name)" }
+    # The marker other cleanup tools check before removing a worktree (in the worktree's own git dir: never committed)
+    $gd = "$(git -C $wt rev-parse --absolute-git-dir)"
+    [IO.File]::WriteAllText("$gd/agent-bridge-job", "agent-bridge job`norigin=$Pfx`njob=$Name`npeer=$AB_PEER`nsynced=$(Get-Date -Format o)`n")
+    "$AB_PEER worktree $wt at " + (git -C $wt log --oneline -1)
+}
+
+function Op-Logs {
+    $jd = Get-JobDir $Name; $log = "$jd/log.txt"
+    if ($AB_STEP) {
+        $f = @(Get-ChildItem -LiteralPath "$jd/steps" -Filter '*.log' -File -ErrorAction SilentlyContinue | Sort-Object Name |
+            Where-Object { $_.BaseName -eq $AB_STEP -or $_.BaseName.StartsWith("$AB_STEP-") -or $_.BaseName -like "??-$AB_STEP*" -or $_.BaseName.StartsWith("0$AB_STEP-") } | Select-Object -First 1)
+        if (-not $f) { Fail "no step '$AB_STEP' in job '$Name' (steps: $(@(Get-ChildItem -LiteralPath "$jd/steps" -Filter '*.log' -ErrorAction SilentlyContinue).BaseName -join ', '))" }
+        $log = $f[0].FullName
+    }
+    if (-not (Test-Path -LiteralPath $log)) { Fail "no log for job '$Name' on $AB_PEER (state: $(Get-JobState $Name))" }
+    Get-Content -LiteralPath $log -Tail ([int]$AB_LINES)
+    if ($AB_FOLLOW -eq '1' -and (Get-JobState $Name) -eq 'running') {
+        Watch-Log $log { (Get-JobState $Name) -eq 'running' } ([IO.FileInfo]::new($log).Length)
+    }
+    $s = Get-JobState $Name
+    "[logs] job=$Name state=$s" + $(if ($AB_STEP) { " log=$log" })
+    if ($AB_FOLLOW -eq '1') { exit (Get-CodeOf $s) }
+}
+
+function Op-Wait {
+    if ((Get-JobState $Name) -eq 'none') { Fail "no job '$Name' on $AB_PEER" }
+    $limit = [int]$AB_LIMIT
+    $deadline = if ($limit -gt 0) { (Get-Date).AddSeconds($limit) }
+    while ((Get-JobState $Name) -eq 'running') {
+        if ($deadline -and (Get-Date) -gt $deadline) { "[wait] job=$Name still running after ${limit}s"; exit 124 }
+        Start-Sleep -Seconds 2
+    }
+    $s = Get-JobState $Name; $jd = Get-JobDir $Name
+    Get-Content -LiteralPath "$jd/log.txt" -Tail 20 -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath "$jd/result.txt") { '[wait] result:'; Get-Content -LiteralPath "$jd/result.txt" | ForEach-Object { "  $_" } }
+    "[wait] job=$Name state=$s"
+    exit (Get-CodeOf $s)
+}
+
+function Op-Stop {
+    $jd = Get-JobDir $Name; $s = Get-JobState $Name
+    if ($s -ne 'running') { "Job '$Name' isn't running (state: $s)."; return }
+    [IO.File]::WriteAllText("$jd/stopped", (Get-Date -Format o))
+    taskkill /PID (Read-Text "$jd/pid") /T /F 2>&1 | Out-Null
+    [IO.File]::WriteAllText("$jd/exit", '143')
+    [IO.File]::AppendAllText("$jd/log.txt", "[$AB_PEER job $Name] stopped by agent-bridge stop at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`n")
+    $global:LASTEXITCODE = 0
+    "Stopped job '$Name' and its processes."
+}
+
+function Op-Ls {
+    $names = Get-JobNames
+    if (-not $names) { "No jobs from $Pfx on $AB_PEER." }
+    foreach ($n in $names) { Get-JobLine $n -Full }
+}
+
+function Op-FetchPrep {
+    $wt = Get-Wt $Name; $base = Get-Br $Name
+    if (-not (Test-Path -LiteralPath $wt)) { Fail "no worktree for job '$Name' on $AB_PEER" }
+    git -C $Repo rev-parse -q --verify "refs/heads/$base" 2>$null | Out-Null
+    if ($LASTEXITCODE) { Fail "the job's base branch $base is missing on $AB_PEER (removed by another cleanup tool?): its commits can't be told apart. Look with: agent-bridge $AB_PEER run -c 'git -C .claude/worktrees/bridge-$Pfx-$Name log --oneline -20'" }
+    Initialize-Bridge
+    if (git -C $wt status --porcelain) { "Note: uncommitted changes on $AB_PEER are not fetched (commit them there first)." }
+    $n = "$(git -C $wt rev-list --count "$base..HEAD")"
+    if ($LASTEXITCODE -or $n -notmatch '^\d+$') { Fail "git rev-list $base..HEAD failed in $wt" }
+    "$n new commit(s) on $AB_PEER"
+    "HEAD=$(git -C $wt rev-parse HEAD)"
+    $b = "$Bridge/bundles/$Pfx-$Name-back.bundle"
+    Remove-Item -LiteralPath $b -ErrorAction SilentlyContinue
+    if ([int]$n -gt 0) { git -C $wt bundle create -q $b "$base..HEAD"; if ($LASTEXITCODE) { Fail 'git bundle create failed' }; 'BUNDLE=yes' } else { 'BUNDLE=none' }
+    $global:LASTEXITCODE = 0
+}
+function Op-RmBundles { Remove-Item -LiteralPath "$Bridge/bundles/$Pfx-$Name.bundle", "$Bridge/bundles/$Pfx-$Name-back.bundle" -ErrorAction SilentlyContinue }
+function Op-Remove { Assert-Repo; foreach ($n in ($AB_NAMES -split '\s+' | Where-Object { $_ })) { Remove-BridgeJob $n } }
+# Where a job's file is, for the client's `get` (it never copies a file that isn't there: Windows scp hangs on one)
+function Op-Locate {
+    $f = if ($AB_PATH.StartsWith('@build/')) { "$(Get-BuildDir $Name)/$($AB_PATH.Substring(7))" } else { "$(Get-Wt $Name)/$AB_PATH" }
+    if (Test-Path -LiteralPath $f -PathType Leaf) { "FOUND=$f"; "SIZE=$((Get-Item -LiteralPath $f).Length)" } else { "MISSING=$f" }
+}
+function Op-Result { "STATE=$(Get-JobState $Name)"; $r = "$(Get-JobDir $Name)/result.txt"; if (Test-Path -LiteralPath $r) { Get-Content -LiteralPath $r } }
+
+function Get-Mtime([string]$p) { [DateTimeOffset]::new((Get-Item -LiteralPath $p -Force).LastWriteTimeUtc).ToUnixTimeSeconds() }
+# JOB <name> <head> <dirty> <state> <idle minutes> <ahead>. Idle counts from the newest of: the worktree's last commit,
+# its git admin files (HEAD and index move on sync and checkout), the job folder (started, exit, log) and builds in its
+# build folder. ahead = commits beyond the base branch ('?' when the base is missing).
+function Op-CleanScan {
+    Assert-Repo
+    foreach ($n in Get-JobNames) {
+        $wt = Get-Wt $n; $jd = Get-JobDir $n; $bd = Get-BuildDir $n
+        $last = 0; $paths = @("$jd", "$jd/started", "$jd/exit", "$jd/log.txt", $bd)
+        if (Test-Path -LiteralPath $wt) {
+            $last = [int64](git -C $wt log -1 --format=%ct)
+            $gd = "$(git -C $wt rev-parse --absolute-git-dir 2>$null)"; if ($gd) { $paths += "$gd/HEAD", "$gd/index" }
+            $head = "$(git -C $wt rev-parse HEAD)"; $dirty = @(git -C $wt status --porcelain).Count
+            $ahead = "$(git -C $wt rev-list --count "$(Get-Br $n)..HEAD" 2>$null)"; if (-not $ahead) { $ahead = '?' }
+        } else { $head = 'none'; $dirty = 0; $ahead = 0 }
+        if (Test-Path -LiteralPath $bd) {
+            $paths += @(Get-ChildItem -LiteralPath $bd -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName)
+            $paths += @(Get-ChildItem -LiteralPath $bd -Directory -Recurse -Depth 2 -Filter deps -ErrorAction SilentlyContinue | ForEach-Object FullName)
+        }
+        foreach ($p in $paths) { if (Test-Path -LiteralPath $p) { $t = Get-Mtime $p; if ($t -gt $last) { $last = $t } } }
+        $idle = if ($last) { [int](([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $last) / 60) } else { 99999 }
+        "JOB $n $head $dirty $(Get-JobState $n) $idle $ahead"
+    }
+    $global:LASTEXITCODE = 0
+}
+# Build folders this origin made (bridge-<origin>-* only, never anything else in a shared folder): ORPHAN when its job
+# is gone, STALE when nothing was built in it for AB_STALE_DAYS days. With AB_APPLY=1 they are removed.
+function Op-Sweep {
+    $days = if ($AB_STALE_DAYS) { [int]$AB_STALE_DAYS } else { 7 }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    foreach ($d in @(Get-ChildItem -LiteralPath (Get-BuildRoot) -Directory -Filter "bridge-$Pfx-*" -ErrorAction SilentlyContinue)) {
+        $n = $d.Name.Substring("bridge-$Pfx-".Length); $path = $d.FullName -replace '\\', '/'
+        $line = $null
+        if (-not (Test-Path -LiteralPath (Get-Wt $n)) -and -not (Test-Path -LiteralPath (Get-JobDir $n))) { $line = "ORPHAN $path" }
+        elseif ((Get-JobState $n) -ne 'running') {
+            $newest = Get-Mtime $d.FullName
+            foreach ($x in @(Get-ChildItem -LiteralPath $d.FullName -Directory -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath $d.FullName -Directory -Recurse -Depth 2 -Filter deps -ErrorAction SilentlyContinue)) {
+                $t = Get-Mtime $x.FullName; if ($t -gt $newest) { $newest = $t } }
+            $age = [int][Math]::Floor(($now - $newest) / 86400)
+            if ($age -ge $days) { $line = "STALE $path $age" }
+        }
+        if ($line) { $line; if ($AB_APPLY -eq '1') { Remove-Item -LiteralPath $d.FullName -Recurse -Force; "removed $path" } }
+    }
+}
+
+function Op-Run {
+    Assert-Repo
+    Set-Location -LiteralPath $Repo
+    $global:LASTEXITCODE = 0
+    & ([scriptblock]::Create((Get-Unb64 $AB_USER_B64)))
+}
+
+function Op-Exchange {
+    Initialize-Bridge
+    foreach ($line in ((Get-Unb64 $AB_INCOMING) -split "`n")) {
+        $parts = $line.Trim() -split "`t", 2
+        if ($parts.Count -ne 2 -or $parts[0] -notmatch '^[A-Za-z0-9-]+$') { continue }
+        $id = $parts[0]; $dst = "$Bridge/inbox/$id.json"
+        if (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Bridge/archive/$id.json")) {
+            $t = "$Bridge/inbox/.tmp-$id-$PID"
+            [IO.File]::WriteAllBytes($t, [Convert]::FromBase64String($parts[1]))
+            try { [IO.File]::Move($t, $dst) } catch { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
+        }
+        "ACK $id"
+    }
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Bridge/outbox/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        "MSG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+    }
+}
+function Op-Confirm {
+    foreach ($id in ($AB_IDS -split '\s+')) {
+        if ($id -match '^[A-Za-z0-9-]+$' -and (Test-Path -LiteralPath "$Bridge/outbox/$Pfx/$id.json")) { [IO.File]::Move("$Bridge/outbox/$Pfx/$id.json", "$Bridge/sent/$id.json", $true) }
+    }
+}
+
+function Invoke-AbOp([string]$Op) {
+    $map = @{ check = 'Op-Check'; doctor = 'Op-Doctor'; status = 'Op-Status'; sync_prep = 'Op-SyncPrep'; sync = 'Op-Sync'
+        job_start = 'Op-JobStart'; logs = 'Op-Logs'; wait = 'Op-Wait'; stop = 'Op-Stop'; ls = 'Op-Ls'; fetch_prep = 'Op-FetchPrep'
+        rm_bundles = 'Op-RmBundles'; remove = 'Op-Remove'; locate = 'Op-Locate'; result = 'Op-Result'; clean_scan = 'Op-CleanScan'; sweep = 'Op-Sweep'; run = 'Op-Run'
+        exchange = 'Op-Exchange'; confirm = 'Op-Confirm' }
+    if (-not $map.ContainsKey($Op)) { Fail "unknown operation '$Op' (client and peer versions differ?)" }
+    & $map[$Op]
+    exit ([int]$LASTEXITCODE)
+}

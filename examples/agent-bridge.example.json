@@ -1,0 +1,14 @@
+{
+  "project": "my-app",
+  "sync_base": "origin/main",
+  "env": { "RUST_BACKTRACE": "1" },
+  "presets": {
+    "test": "cargo test --workspace --locked",
+    "check": ["cargo clippy --workspace --all-targets --locked -- -D warnings", "cargo test --workspace --locked"]
+  },
+  "peers": {
+    "pc": {
+      "presets": { "installer": "cargo build --release --locked" }
+    }
+  }
+}

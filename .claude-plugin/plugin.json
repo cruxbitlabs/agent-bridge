@@ -1,0 +1,11 @@
+{
+  "name": "agent-bridge",
+  "displayName": "Agent Bridge",
+  "version": "0.1.0",
+  "description": "Let Claude Code agents on two or more LAN machines (macOS, Linux, Windows) offload builds and tests, sync code as git bundles, run jobs and message each other over plain SSH.",
+  "author": { "name": "Cruxbit Labs" },
+  "repository": "https://github.com/cruxbitlabs/agent-bridge",
+  "homepage": "https://github.com/cruxbitlabs/agent-bridge#readme",
+  "license": "MIT",
+  "keywords": ["ssh", "remote", "offload", "builds", "tests", "windows", "macos", "linux", "multi-machine", "agents"]
+}

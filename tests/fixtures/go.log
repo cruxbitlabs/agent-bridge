@@ -1,0 +1,5 @@
+--- FAIL: TestDivide (0.00s)
+    div_test.go:9: want 2, got 3
+FAIL
+FAIL	example.com/demo/div	0.004s
+ok  	example.com/demo/sum	0.002s

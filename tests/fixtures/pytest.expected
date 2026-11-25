@@ -1,0 +1,1 @@
+ | pytest: 1 failed, 11 passed, 1 skipped, 1 error | failed: tests/test_a.py::test_three, tests/test_b.py::test_setup
