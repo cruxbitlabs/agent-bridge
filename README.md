@@ -10,6 +10,12 @@ work together over plain SSH:
   (cargo, pytest, jest and `go test` are understood), in the foreground or the background.
 - **Message** the agent on the other machine: a small file mailbox for requests, replies, progress and done notices,
   which `watch` turns into notifications.
+- **Pick the machine** for a job: `pick` weighs every peer's load, memory, disk, power and how fast the same preset
+  ran there before; `agent-bridge auto job ...` sends it there, and a peer's `max_jobs` queues the rest. `top` and
+  `status --json` show load, power, heat, GPU and the busiest processes.
+- **Find and pair** machines on the LAN: `agent-bridge pair` on two machines finds the other over mDNS, both show the
+  same 6-digit code, and once the owner confirms it on each, the keys, host-key pins, ssh config and peer entries are
+  written on both, in both directions. `ping` and `peers` show who's up.
 
 It needs no server, no extra port and no Claude Code Remote Control: SSH with a key that only works from your
 machine's address, and git on both sides.
@@ -44,6 +50,26 @@ SSH (git credential helpers and keychains can need the owner's desktop session),
 
 ## Security model
 
+- **Pairing is confirmed by the owner, on both machines.** `pair` announces each machine over mDNS (only while it
+  runs), and each side commits to its keys and a random nonce before either reveals the nonce, so nothing on the
+  network can make the two codes match by trying. The 6-digit code covers both sides' names, users, addresses, host
+  keys and client keys: when both screens show the same code, each has the other's real keys. That replaces reading
+  a fingerprint aloud; nothing is written before the owner's yes, and a wrong code (or a timeout) writes nothing. An
+  agent may start a pairing (`pair --bg`), but only the owner can finish it: `pair --confirm` takes the code the
+  owner reads off the *other* machine's screen.
+- **A fleet key is a standing yes.** `agent-bridge fleet init` makes a random 256-bit key; the owner types it into
+  `agent-bridge fleet join` on each machine (never a chat, a message or a command line; it is kept in
+  `~/.config/agent-bridge/fleet.key`, readable by the user only). Machines holding the same key prove it to each
+  other with an HMAC over the whole pairing exchange and pair without the code; only a hash of the key (its id) is
+  announced, so it can't be guessed from the network. With `fleet accept on` and `advertise` running, a machine
+  answers a member's `pair --fleet` by itself (zero-touch joins), letting it in from `--network` (which its sshd must
+  already allow: a background service can't run sudo). Every such pairing goes to `~/.cache/agent-bridge/fleet.log`.
+  Anyone with the key can join, so treat it like a password: `fleet init --force` replaces it everywhere.
+- **What goes on the LAN, and when.** While `pair` runs (5 minutes at most): the machine's agent-bridge name, OS,
+  user, mDNS host name, LAN addresses and public keys. With `advertise --install` (opt-in, the owner's decision): the
+  name, OS, host name, addresses and the SSH host key, so paired peers find it after an address change. Never a
+  project, path, token or private key. A peer found at a new address is used only when it announces the host key
+  that is already pinned, and ssh checks the pin regardless.
 - **The link is LAN-only and key-only.** The peer's sshd takes no passwords, only the one user, no forwarding of any
   kind; the key works only from your machine's addresses (`from="…"` in `authorized_keys`), and on Windows a firewall
   rule admits the SSH port from those addresses only. An address outside those lists is refused: it fails closed.
@@ -68,7 +94,9 @@ SSH (git credential helpers and keychains can need the owner's desktop session),
 - **Ask first:** installs on a peer, changes to its settings, sshd or firewall, and any widening of the link (more
   addresses or keys, a wider network, forwarding, beyond the LAN) need the owner's explicit OK. The setup scripts
   support networks, but the owner runs them; an agent never changes a firewall, `authorized_keys` or sshd on a peer
-  over the link (Claude Code's own safety checks refuse it too).
+  over the link (Claude Code's own safety checks refuse it too). `pair` writes `authorized_keys` and asks for sudo
+  (or a UAC prompt) to let the peer through sshd and the firewall only on the machine it runs on, after the owner
+  confirmed the code there.
 - Payloads travel over SSH's stdin, not the command line, and are written to temporary files only the user can read.
 
 ## Install
@@ -91,7 +119,49 @@ Then run `/agent-bridge:setup` and follow it, or do the steps below by hand.
 client: PowerShell 7 (`winget install Microsoft.PowerShell`), git, the OpenSSH client. Peers: git, OpenSSH server,
 bash (macOS/Linux) or PowerShell 7 (Windows), and a clone of the same project.
 
-## Setup (once per pair of machines)
+## Pair two machines (recommended)
+
+On each machine, at about the same time, in any folder:
+
+```
+agent-bridge pair            # Windows: pwsh -File <plugin>/bin/agent-bridge.ps1 pair
+```
+
+Each finds the other on the LAN (name it, `agent-bridge pair buildbox`, when more than two are pairing), and both
+print the same code, the other's address and host-key fingerprint. Answer `y` on each if the codes match. Then each
+side, on its own machine only:
+
+- makes a key for the other (`~/.ssh/agent_bridge_<peer>_ed25519`), pins the other's host key as `bridge-<peer>` in
+  `known_hosts`, adds a `Host bridge-<peer>` block (key only, strict host-key checking, no forwarding) to
+  `~/.ssh/config`, and adds the peer to `~/.config/agent-bridge/peers.json` (with `back_ssh`, both directions);
+- lets the other's key in from the other's addresses (`from="…",restrict` in `authorized_keys`), and has sshd allow
+  them: `setup/enable-ssh-<os>.sh --add` under sudo on macOS and Linux, `setup/enable-ssh-windows.ps1 -Add` through a
+  UAC prompt on Windows (which also turns the firewall rule on for those addresses only). `--network 192.0.2.0/24`
+  lets the peer in from a whole network instead (for a client that moves between Wi-Fi and a cable; the owner's
+  call). `--no-accept` pairs a machine that only connects out;
+- pings the other over the new link.
+
+The project's repo on the peer is found by itself the first time a project uses it (a clone holding the project's
+first commit, in the usual source folders), and kept in `peers.json`; `agent-bridge <peer> locate-repo` lists the
+candidates when there are several. Then, inside a project: `agent-bridge <peer> doctor`.
+
+From an agent session (no terminal for the prompt): `agent-bridge pair --bg`, then `agent-bridge pair --status`
+shows the code, and `agent-bridge pair --confirm <code>` with the code the owner reads off the other machine.
+`agent-bridge unpair <peer>` removes what pairing wrote on that machine (run it on both).
+
+**A fleet of machines.** Instead of a code per pair, give every machine the same fleet key once: `agent-bridge
+fleet init` on one (it prints the key), `agent-bridge fleet join` on the others (it asks for it). Pairing between
+two holders then needs no code. For zero-touch joins, on the machines that should accept newcomers:
+`agent-bridge fleet accept on --network 192.0.2.0/24` (sshd there must allow that network:
+`sudo setup/enable-ssh-<os>.sh --add 192.0.2.0/24 <user>`) and `agent-bridge advertise --install`; a new machine
+then runs `agent-bridge fleet join` and `agent-bridge pair --fleet`. `fleet status` shows the fleet, whether joins
+are accepted, and the last entries of `fleet.log`.
+
+To keep finding each other after an address change, `agent-bridge advertise --install` on a machine announces it
+on the LAN from then on (a launchd agent, a systemd user unit, or a logon entry on Windows; `--uninstall` stops it);
+`agent-bridge discover` lists what's there.
+
+## Setup by hand (once per pair of machines)
 
 The machine that starts work is the **client**; the machine that runs it is the **peer**. For both directions, do it
 twice with the roles swapped. Names and addresses below are examples: the client is `laptop`, the peer `buildbox`
@@ -110,11 +180,10 @@ twice with the roles swapped. Names and addresses below are examples: the client
      It writes an sshd drop-in (key only, that user from those addresses only, no forwarding), checks it with
      `sshd -t`, turns Remote Login on for that user only, adds the key as `from="…",restrict`, and prints the host-key
      fingerprint. Remote Login does not get Full Disk Access; leave that switch off.
-   - Linux: a drop-in `/etc/ssh/sshd_config.d/010-agent-bridge.conf` with `PasswordAuthentication no`,
-     `KbdInteractiveAuthentication no`, `PermitRootLogin no`, `AllowUsers <user>@192.0.2.10`, `DisableForwarding yes`,
-     `PermitTunnel no`, `MaxAuthTries 3`; `sudo sshd -t && sudo systemctl reload ssh`; the key in
-     `~/.ssh/authorized_keys` as `from="192.0.2.10",restrict ssh-ed25519 AAAA…`; and, if systemd stops background
-     processes at logout, `loginctl enable-linger <user>`.
+   - Linux: `sudo setup/enable-ssh-linux.sh 192.0.2.10,192.0.2.11 <user> 'ssh-ed25519 AAAA… agent-bridge laptop to buildbox'`
+     It writes the same kind of drop-in (`/etc/ssh/sshd_config.d/010-agent-bridge.conf`), checks it with `sshd -t`,
+     reloads sshd and adds the key as `from="…",restrict`. If systemd stops background processes at logout,
+     `loginctl enable-linger <user>`.
 3. **Pin the host key, on the client, after the owner confirms it:** `ssh-keyscan -t ed25519 buildbox.local | tee /tmp/k`
    then `ssh-keygen -lf /tmp/k`. Only if that fingerprint matches what the peer printed, add it under the alias:
    `sed 's/^[^ ]*/bridge-buildbox/' /tmp/k >> ~/.ssh/known_hosts`.
@@ -187,10 +256,14 @@ files it came from; `config --json` the merged JSON.
 | `repos` | peer | Per-project paths, `{"<project>": "<path>"}`, winning over `repo`. |
 | `build_dir` | peer | Where job build folders go (`<build_dir>/bridge-<self>-<job>`). Default: `<repo>/.claude/agent-bridge/build`. A shared folder is fine: only `bridge-<self>-*` in it is ever touched. |
 | `cargo_target_dir` | peer | `false`: don't set `CARGO_TARGET_DIR` for jobs. |
+| `max_jobs` | peer | How many jobs may run on the peer at once, from every project and machine: more wait as `queued` (`ls`), and `pick` skips a full peer. Not set: no cap. |
+| `weight` | peer | The owner's preference in `pick` (each point is worth 10 score points; negative to avoid a peer). |
 | `jobs` | peer | A cap on parallel build jobs: jobs get `AGENT_BRIDGE_JOBS` (use it in your own commands, e.g. `make -j$AGENT_BRIDGE_JOBS`) and `CARGO_BUILD_JOBS`. Not set by default. (`cargo_jobs` is read as an older name for it.) |
 | `shell` | peer | macOS/Linux: the shell for job steps and `run` (default: the user's login shell if it's bash/zsh/sh, else bash). |
 | `back_ssh` | peer | The peer's alias for this machine, so background jobs push their done message at once, and `doctor` checks the way back. Without it, done messages wait until your next exchange. |
 | `allowed_from` | peer | The addresses or networks (`192.0.2.0/24`) the peer accepts from (its `from=` and firewall rule), for `doctor`'s check. |
+| `fleet.accept` | top (user file) | `true`: while `advertise` runs, answer a fleet member's `pair --fleet` by itself. Set with `agent-bridge fleet accept on\|off`. |
+| `fleet.network` | top (user file) | Where fleet joiners are let in from (`from=`), e.g. `192.0.2.0/24`; sshd must allow it. Without it, the joiner's own addresses. |
 
 ## Commands
 
@@ -201,12 +274,24 @@ prints the full list.
 
 | Command | What it does |
 |---|---|
+| `discover [--seconds N] [--json]` | Machines running agent-bridge on the LAN: pairing now, or advertising; whether each is paired here, and whether its host key is still the pinned one. |
+| `pair [<peer>] [--network CIDR] [--no-accept] [--timeout S]` | Pair with a machine running `pair` at the same time (see [Pair two machines](#pair-two-machines-recommended)). `--bg`, `--status`, `--confirm <code>`, `--cancel` for agent sessions. |
+| `unpair <peer> [--yes]` | Remove what pairing wrote on this machine for `<peer>`. |
+| `advertise --install \| --uninstall \| --status` | Announce this machine on the LAN from now on (opt-in), so paired peers find it at a new address. |
+| `fleet init \| join \| show \| status \| leave \| accept on\|off [--network CIDR]` | The fleet key: machines that hold it pair without the code; `accept on` (with `advertise` running) answers joins by itself. |
+| `pair --fleet` | Pair with every fleet member that accepts joins and isn't paired here yet. |
+| `ping [--all]` | The peer answers: round trip, OS, load, cores, uptime, clock skew. Works outside a repo. |
+| `peers [--json]` | Every configured peer at once (up, or down and why), plus unpaired machines seen on the LAN. Exit 1 when one is down. |
+| `locate-repo [--save <path>]` | Find this project's clone on the peer (the same first commit). A peer without `repo` gets it found and saved the first time it's used. |
 | `doctor` | Checks everything, both directions, one `ok`/`warn`/`FAIL` line each with the fix. Exit 1 on a FAIL. |
 | `check` | The link works; the peer's hardware, tool versions (in its repo), repo, your jobs, inboxes. |
-| `status [--set "<doing>" \| --clear]` | The peer's load, your jobs, who works there; or publish what you're doing. |
+| `status [--set "<doing>" \| --clear] [--json]` | The peer's load (CPU, load averages, memory, disks, AC or battery, throttling, GPU, top processes, `max_jobs` slots in use), your jobs, who works there; or publish what you're doing. |
+| `top [--once] [--interval S]` | Every peer's load at a glance, refreshed (for Monitor). |
+| `pick [--preset P]… [--os O] [--need-ram GB] [--need-disk GB] [--allow-battery] [--agent] [--json]` | The best peer right now, with one reason line per peer: it must answer, run that OS, be on AC power, have the RAM and disk, not be heavy or at its `max_jobs`; then idle cores, free RAM, its jobs, how fast the preset ran there before (`~/.cache/agent-bridge/history.jsonl`) and its `weight` decide. Exit 1 when none fits. |
+| `auto <command> <job> …` | `auto` as the peer: `pick` chooses (with the job's presets), and the job's later `wait`, `logs`, `fetch`, `done`… find that peer again by the job's name. `auto task new` prefers a peer where an agent is at work. |
 | `sync <job> [<ref>] [--force]` | Send `<ref>` (default HEAD) to the job worktree, as a bundle of only what the peer lacks (none when it has `<ref>`). Refuses to drop commits there you haven't fetched. |
 | `update-checkout [--dry-run]` | Bring the peer owner's own checkout up to the remote's default branch: this machine fetches, sends what the peer lacks and moves the peer's `origin/<branch>` forward (never back), then fast-forwards its `<branch>` only when that branch is checked out with no uncommitted changes to tracked files. Otherwise it says what's in the way and changes nothing else. `--dry-run` only reports. |
-| `job <job> [--bg] [--fail-fast] [--preset P]… [-c '<cmd>']… \| -f <file> [--expect <path>]…` | Run in the job worktree. Steps: each `-c`, preset step, or `# step: <name>` line in the file. `--expect`: an output the job must produce (removed first; missing = exit 65; `@build/<path>` is in the build folder). |
+| `job <job> [--bg] [--fail-fast] [--preset P]… [-c '<cmd>']… \| -f <file> [--expect <path>]… [--task T]` | Run in the job worktree; `--task` makes it report to that task. Steps: each `-c`, preset step, or `# step: <name>` line in the file. `--expect`: an output the job must produce (removed first; missing = exit 65; `@build/<path>` is in the build folder). |
 | `logs <job> [-n N] [--follow] [--step NN]` | The job's log, or one step's. |
 | `wait <job> [--timeout S]` | Wait; prints the per-step results; returns the job's code. |
 | `stop <job>` | Stop it and everything it started (143). |
@@ -217,11 +302,14 @@ prints the full list.
 | `clean [--apply] [--force] [--stale-days N]` | Remove finished jobs with nothing to fetch (not ones active in the last 2 h, unless `--force`), and this machine's orphaned or stale build folders there. Dry run unless `--apply`. |
 | `run -c '<cmd>' \| -f <file>` | One-off read-only command in the peer's repo folder. |
 | `guard <key> (--value N \| --lcov F) [--job J] [--max-drop P] [--force]` | Before publishing a report: refuse if job J crashed or lost an expected output, or the value dropped more than P points (default 2) below the last accepted one. |
-| `msg <to> [--request] "<text>"` | A message to session `<to>` on the peer (or `any`); prints the id. |
+| `msg <to> [--request] "<text>"` | A message to session `<to>` on the peer (or `any`); prints the id. `--priority low\|normal\|high\|urgent`, `--due <ISO>`, `--data '<JSON>'`, `--attach <file>` (256 KB in all), `--thread <id>`; `--all` sends it to every peer. |
 | `reply <id> "<text>" [--kind status\|done]` | Answer a message. |
 | `wait-reply <id> [--timeout S] [--kind done\|any]` | Wait for the answer. |
-| `inbox [--unread] [--kind K] [--to S] [--json] [--pull]`, `read <id>`, `archive [<id>…] [--all]` | The local mailbox. |
-| `watch [--once] [--new] [--interval S] [--timeout S]` | One line per new message or link change (for Monitor). |
+| `inbox [--unread] [--kind K] [--to S] [--thread ID] [--json] [--pull]`, `read <id> [--out <dir>]`, `archive [<id>…] [--all]` | The local mailbox. Reading a request sends a read receipt; `--out` saves its attachments (each checked). |
+| `watch [--once] [--new] [--interval S] [--timeout S]` | One line per new message, task event or link change (for Monitor). |
+| `task new "<title>" [--to S] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B]` | A task for the peer's agent (prints its id). |
+| `task accept\|decline\|start\|block\|done\|fail\|cancel\|note <task> ["<text>"]`, `task progress <task> <pct>`, `task reassign <task> --to S` | Move it along: only the assignee's machine works it, only the creator's cancels it; both sides check. |
+| `task ls [--mine\|--theirs] [--state S] [--all] [--json]`, `task show <task>`, `task wait <task>` | The board, one task's timeline, or wait for it to finish (0 done, 1 failed/declined/cancelled, 124 timeout). |
 | `exchange` | Deliver queued messages both ways now. |
 | `config [--json]`, `is-job <path>`, `version`, `help` | |
 
@@ -245,6 +333,10 @@ After each step, the runner adds a summary to `step NN-name: exit N`, from `lib/
   **go test:** packages ok/FAIL and failing tests.
 - **Anything else:** print `AGENT_BRIDGE_SUMMARY: <text>` from your step, and `| <text>` is added.
 
+After each step, a `metrics NN-name: duration_s=… peak_cpu=… min_ram_free_gb=…` line follows (from the runner's
+samples of the machine every 5 s, in the job's `metrics.tsv`); `wait` and the done message show it, and this machine
+keeps each finished job's duration per peer and preset for `pick`.
+
 Each parser speaks only when its tool's output is there, and all matching is case-sensitive (`FAILED` never matches
 `0 failed`). To add one, extend both files the same way and add a `tests/fixtures/<name>.log` with its
 `<name>.expected`; `tests/smoke.sh` checks that both files agree.
@@ -253,14 +345,19 @@ Each parser speaks only when its tool's output is there, and all matching is cas
 
 `doctor` names most of these with the fix.
 
+- **`pair` doesn't see the other machine:** both must run it within the same 5 minutes, on the same LAN segment, with
+  mDNS allowed (UDP 5353; on Windows the network must be Private, or the firewall drops it). `agent-bridge discover`
+  shows what this machine sees. Linux needs `avahi-utils` (or PowerShell 7).
+- **"the code entered isn't this machine's" / the codes differ:** stop. Something else answered, or one side restarted;
+  run `pair` again on both. Nothing was written on a side that refused.
 - **"doesn't answer" / timed out:** the peer is asleep or off, off the LAN, or its firewall drops your address. A
   running job keeps the peer awake (Windows: `SetThreadExecutionState`; macOS: `caffeinate`); between jobs it may sleep.
   Wake it; Wake-on-LAN is not part of agent-bridge.
 - **Windows hibernates** after a while even on AC power (`doctor` shows the idle timeouts). Jobs prevent it while they
   run; between jobs, expect that machine to be gone. Change the power plan only if the owner wants to.
 - **The peer moved to a new address:** with a name (mDNS `buildbox.local`, or DNS) in `HostName` or `name`, the link
-  follows it. If the name doesn't resolve, the last address that worked and then `addresses` are tried (one line
-  says so). With the host key pinned under the alias (`HostKeyAlias`), the pin holds at any address; without it, a
+  follows it. If the name doesn't resolve, the last address that worked, then the address the peer announces on the
+  LAN (when it runs `advertise`, and only with the pinned host key), then `addresses` are tried (one line says so). With the host key pinned under the alias (`HostKeyAlias`), the pin holds at any address; without it, a
   new address fails the host-key check (fails closed; `doctor` warns).
 - **Your address is outside what the peer accepts: it fails closed.** `Permission denied (publickey)` (the key's
   `from=`) or a timeout (the Windows firewall). The owner reruns the peer's setup script with the new addresses, or
@@ -305,7 +402,9 @@ script on the other, with a `.claude/bridge/` mailbox and `<machine>-<job>` work
 ## Development
 
 `tests/smoke.sh` checks everything that doesn't need a second machine: syntax and shellcheck, the PowerShell parser,
-the manifests, both summary parsers on the fixtures, config layering and path rules, message encoding, and whole
+the manifests, both summary parsers on the fixtures, config layering and path rules, message encoding, discovery
+(the dns-sd, avahi and mDNS parsers on captured output), the pairing arithmetic in both implementations, whole
+pairings between two fake machines in every mix of clients (a folder stands in for the network), and whole
 flows (sync, steps, `--expect`, fetch, the refusals, done, clean, guard, messages, update-checkout, a peer that can't
 reach the remote, address lists with networks, a name that doesn't resolve) against a fake macOS/Linux peer on the
 same machine (`AGENT_BRIDGE_TEST_LOCAL=1`, or a fake ssh/scp on PATH), with the bash client and, when pwsh is

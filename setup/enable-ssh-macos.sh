@@ -3,8 +3,10 @@
 # Copyright (C) 2026 Cruxbit Labs
 # Lets the agent-bridge client on another machine reach this macOS machine over SSH. Run it here with sudo:
 #
-#   sudo setup/enable-ssh-macos.sh <source>[,<source>...] <user> ['<public key>']
+#   sudo setup/enable-ssh-macos.sh [--add] <source>[,<source>...] <user> ['<public key>']
 #
+# --add keeps the sources already allowed and adds these (agent-bridge pair uses it, one peer at a time); without it
+# the sources replace the old ones.
 # A source is an address (192.0.2.10) or a network (192.0.2.0/24): a network lets a client that moves between Wi-Fi,
 # a cable and new DHCP leases keep working. Which addresses to allow is the owner's decision, never an agent's.
 #
@@ -22,17 +24,29 @@
 # delete the drop-in. Safe to run again.
 set -euo pipefail
 
-ips="${1:?usage: sudo $0 <address or network>[,...] <user> ['<public key>']}"
-user="${2:?usage: sudo $0 <address or network>[,...] <user> ['<public key>']}"
+add=""; if [[ ${1:-} == --add ]]; then add=1; shift; fi
+ips="${1:?usage: sudo $0 [--add] <address or network>[,...] <user> ['<public key>']}"
+user="${2:?usage: sudo $0 [--add] <address or network>[,...] <user> ['<public key>']}"
 pubkey="${3:-}"
 [[ $EUID -eq 0 ]] || { echo "Run it with sudo." >&2; exit 1; }
 IFS=, read -ra list <<< "$ips"
-for ip in "${list[@]}"; do [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]] || { echo "Not an IPv4 address or network: $ip" >&2; exit 1; }; done
+for ip in "${list[@]}"; do
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]] || { echo "Not an IPv4 address or network: $ip" >&2; exit 1; }
+  IFS=./ read -ra o <<< "$ip"; for x in "${o[@]:0:4}"; do (( 10#$x <= 255 )) || { echo "Not an IPv4 address or network: $ip" >&2; exit 1; }; done
+done
 id "$user" >/dev/null 2>&1 || { echo "No such user: $user" >&2; exit 1; }
 if [[ -n $pubkey && ! $pubkey =~ ^(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa)\ [A-Za-z0-9+/=]+( .*)?$ ]]; then echo "That doesn't look like a public key line." >&2; exit 1; fi
 
-allow=""; for ip in "${list[@]}"; do allow+=" $user@$ip"; done
 dropin=/etc/ssh/sshd_config.d/010-agent-bridge.conf   # sorts before macOS's 100-macos.conf; sshd keeps the first value
+allow=""; seen=" "
+if [[ -n $add && -f $dropin ]]; then   # keep what's there: every user@source of the AllowUsers line
+  for e in $(awk '$1 == "AllowUsers" { for (i = 2; i <= NF; i++) print $i }' "$dropin"); do
+    [[ $seen == *" $e "* ]] || { allow+=" $e"; seen+="$e "; }
+  done
+fi
+for ip in "${list[@]}"; do [[ $seen == *" $user@$ip "* ]] || { allow+=" $user@$ip"; seen+="$user@$ip "; }; done
+# The new drop-in goes in place only once sshd accepts it; otherwise the one there before comes back
+prev=""; if [[ -f $dropin ]]; then prev="$dropin.agent-bridge-prev"; cp -p "$dropin" "$prev"; fi
 cat > "$dropin" <<EOF
 # agent-bridge: key only, this user only, from the listed addresses only. Written by setup/enable-ssh-macos.sh
 PasswordAuthentication no
@@ -48,7 +62,9 @@ LoginGraceTime 30
 EOF
 chmod 644 "$dropin"
 ssh-keygen -A >/dev/null   # the host keys, if Remote Login was never on (sshd -t needs them; makes only missing ones)
-/usr/sbin/sshd -t || { echo "sshd rejected the configuration; removing it." >&2; rm -f "$dropin"; exit 1; }
+/usr/sbin/sshd -t || { echo "sshd rejected the configuration; $( [[ -n $prev ]] && echo "the previous one is back" || echo "removing it" )." >&2
+                          if [[ -n $prev ]]; then mv -f "$prev" "$dropin"; else rm -f "$dropin"; fi; exit 1; }
+[[ -z $prev ]] || rm -f "$prev"
 
 if [[ -n $pubkey ]]; then
   home="$(dscl . -read "/Users/$user" NFSHomeDirectory | awk '{ print $2 }')"
@@ -75,6 +91,6 @@ done
 
 echo
 echo "Remote Login: $(nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1 && echo on || echo 'OFF: turn it on in System Settings > General > Sharing')"
-echo "Allowed: $user, from $ips only, key only"
+echo "Allowed (AllowUsers):$allow; key only"
 echo "ADDRESSES: $(ifconfig | awk '$1 == "inet" && $2 != "127.0.0.1" { print $2 }' | paste -sd, -)"
 echo "HOST KEY: $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo 'not created yet (Remote Login is off)')"

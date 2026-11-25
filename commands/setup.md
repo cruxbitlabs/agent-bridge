@@ -3,10 +3,15 @@ description: Guided setup of an agent-bridge link between this machine and a pee
 argument-hint: "[peer name]"
 ---
 
-Walk the user through linking this machine with a peer. Use the agent-bridge skill and the README's "Setup" section.
-Go one step at a time, show each command before it runs, and wait for the user where a step happens on the other
-machine or needs their eyes. Never print, copy or send a private key. Peer name: `$ARGUMENTS` (ask if empty: short,
-lowercase, e.g. `buildbox`, `linuxbox`).
+Link this machine with a peer. **First choice: pairing** (`/agent-bridge:pair $ARGUMENTS`, the skill's W0): both
+machines run `agent-bridge pair`, the user confirms the same code on each, and everything below is done by itself.
+Use it when both machines have the plugin (or PowerShell 7 / bash and the plugin files) and share a LAN where mDNS
+works. Run `agent-bridge discover` first: if the other machine shows up when it runs `pair`, pair.
+
+Otherwise (mDNS blocked, the peer has no plugin, or the user prefers it), walk the user through the manual steps
+below. Use the agent-bridge skill and the README's "Setup by hand" section. Go one step at a time, show each command
+before it runs, and wait for the user where a step happens on the other machine or needs their eyes. Never print,
+copy or send a private key. Peer name: `$ARGUMENTS` (ask if empty: short, lowercase, e.g. `buildbox`, `linuxbox`).
 
 1. **Facts.** Ask: the peer's OS (windows, macos, linux), its LAN name (mDNS, e.g. `buildbox.local`, or DNS) and
    address, the user name there, this project's repo path there (it must be a clone of the same repo), and this
@@ -20,7 +25,7 @@ lowercase, e.g. `buildbox`, `linuxbox`).
    - Windows: copy `${CLAUDE_PLUGIN_ROOT}/setup/enable-ssh-windows.ps1` to that machine and run in an elevated pwsh:
      `.\enable-ssh-windows.ps1 -SourceIPs <this machine's IPs or network> -PubKey '<the .pub line>'`.
    - macOS: `sudo setup/enable-ssh-macos.sh <this machine's IPs or network, comma-separated> <user> '<the .pub line>'`.
-   - Linux: follow the README's manual sshd drop-in, with `from="<IPs>",restrict <key>` in `~/.ssh/authorized_keys`.
+   - Linux: `sudo setup/enable-ssh-linux.sh <this machine's IPs or network, comma-separated> <user> '<the .pub line>'`.
    The script prints the user, addresses and a `HOST KEY` fingerprint. Ask the user to read the fingerprint to you
    from the peer's own screen.
 4. **Pin the host key, only after the owner confirms it.** Run `ssh-keyscan -t ed25519 <name or ip>` here and show

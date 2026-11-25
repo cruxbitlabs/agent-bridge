@@ -1,0 +1,6 @@
++;eth0;IPv4;beta;_agent-bridge-pair._tcp;local
++;eth0;IPv6;beta;_agent-bridge-pair._tcp;local
+=;eth0;IPv6;beta;_agent-bridge-pair._tcp;local;beta-host.local;fe80::1;22;"host=beta-host.local" "os=linux" "name=beta" "v=1"
+=;eth0;IPv4;beta;_agent-bridge-pair._tcp;local;beta-host.local;192.0.2.20;22;"host=beta-host.local" "os=linux" "name=beta" "v=1"
+=;eth0;IPv4;Bad Name;_agent-bridge-pair._tcp;local;x.local;192.0.2.30;22;"v=1"
+-;eth0;IPv4;gone;_agent-bridge-pair._tcp;local

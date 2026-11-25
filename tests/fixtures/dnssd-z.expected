@@ -1,0 +1,2 @@
+alpha	alpha-host.local	22	v=1 name=alpha os=macos host=alpha-host.local
+alpha_c	alpha-host.local	22	v=1 name=alpha to=beta ip=192.0.2.10,192.0.2.11

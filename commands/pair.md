@@ -1,0 +1,27 @@
+---
+description: Pair this machine with another one on the LAN running agent-bridge (both confirm the same 6-digit code)
+argument-hint: "[peer name]"
+---
+
+Use the agent-bridge skill, workflow W0. The CLI is `agent-bridge` on macOS/Linux, or
+`pwsh -NoProfile -File "${CLAUDE_PLUGIN_ROOT}/bin/agent-bridge.ps1"` on Windows. Peer: `$ARGUMENTS` (optional: the
+only other machine pairing is picked by itself).
+
+1. `agent-bridge discover` and show the user what's on the LAN. Ask them to run `agent-bridge pair` on the other
+   machine now (on Windows: `pwsh -File <plugin>/bin/agent-bridge.ps1 pair`).
+2. `agent-bridge pair --bg $ARGUMENTS`, then `agent-bridge pair --status` until `phase=code` (or `phase=failed`: report
+   the reason and stop).
+3. Show the user this machine's code, the other machine's name, address and host-key fingerprint. Ask the user, with
+   the question tool, **which code the other machine shows**. Do not offer this machine's code as an answer.
+4. `agent-bridge pair --confirm <the code the user typed>`. If it says the codes differ, stop and tell the user:
+   something else answered, or a side restarted; nothing was written here.
+5. `agent-bridge pair --status` until `phase=done`. Report the `link=` line. If a `sshd:` line says NOT updated,
+   show the user the command it names (they run it: sudo, or an elevated PowerShell). Never run sudo yourself
+   without the user, and never change the other machine's settings over the link.
+6. Inside a project: `agent-bridge <peer> doctor`.
+
+If both machines hold the same fleet key (`agent-bridge fleet status`), there is no code: `pair --status` goes
+straight to `phase=done`. Never handle the fleet key yourself (no `fleet show`, no reading `fleet.key`).
+
+Only the user can confirm a pairing. Never unpair, pass `--network`, run `pair --fleet` or `fleet accept on`, or
+install the advertiser without their OK.

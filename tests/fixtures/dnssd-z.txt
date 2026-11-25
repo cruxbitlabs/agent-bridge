@@ -1,0 +1,26 @@
+Browsing for _agent-bridge-pair._tcp.local
+DATE: ---Wed 25 Nov 2026---
+12:08:11.093  ...STARTING...
+
+; To direct clients to browse a different domain, substitute that domain in place of '@'
+lb._dns-sd._udp                                 PTR     @
+
+; In the list of services below, the SRV records will typically reference dot-local Multicast DNS names.
+; When transferring this zone file data to your unicast DNS server, you'll need to replace those dot-local
+; names with the correct fully-qualified (unicast) domain name of the target host offering the service.
+
+_agent-bridge-pair._tcp                         PTR     alpha._agent-bridge-pair._tcp
+alpha._agent-bridge-pair._tcp                   SRV     0 0 22 alpha-host.local. ; Replace with unicast FQDN of target host
+alpha._agent-bridge-pair._tcp                   TXT     "v=1" "name=alpha" "os=macos" "host=alpha-host.local"
+
+_agent-bridge-pair._tcp                         PTR     alpha_c._agent-bridge-pair._tcp
+alpha_c._agent-bridge-pair._tcp                 SRV     0 0 22 alpha-host.local. ; Replace with unicast FQDN of target host
+alpha_c._agent-bridge-pair._tcp                 TXT     "v=1" "name=alpha" "to=beta" "ip=192.0.2.10,192.0.2.11"
+
+_agent-bridge-pair._tcp                         PTR     bad._agent-bridge-pair._tcp
+bad._agent-bridge-pair._tcp                     SRV     0 0 22 bad-host.local. ; Replace with unicast FQDN of target host
+bad._agent-bridge-pair._tcp                     TXT     "v=1" "name=bad" "x=$(touch /tmp/pwned)"
+
+_agent-bridge-pair._tcp                         PTR     alpha._agent-bridge-pair._tcp
+alpha._agent-bridge-pair._tcp                   SRV     0 0 22 alpha-host.local. ; Replace with unicast FQDN of target host
+alpha._agent-bridge-pair._tcp                   TXT     "v=1" "name=alpha" "os=macos" "host=alpha-host.local"

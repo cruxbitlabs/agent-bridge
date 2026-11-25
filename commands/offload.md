@@ -5,7 +5,9 @@ argument-hint: "[peer] <preset or command> (e.g. \"buildbox test\" or \"cargo te
 
 Use the agent-bridge skill (workflows W2 and W3). Request: `$ARGUMENTS`.
 
-1. Work out the peer (the first word if it is a peer name in `agent-bridge config`, else the default) and what to
+1. Work out the peer (the first word if it is a peer name in `agent-bridge config`; with several peers and none
+   named, `agent-bridge pick --preset <name>` and use `auto` as the peer, after showing the user its reason lines;
+   else the default) and what to
    run: a preset name from the config, or the command itself, written for the **peer's** shell (PowerShell on Windows,
    the login shell on macOS/Linux). If it is unclear what to run, ask the user.
 2. Make sure what should be checked is committed (the peer only sees commits). If there are uncommitted changes,

@@ -35,9 +35,68 @@ function Copy-New([string]$From, [long]$Pos) {
 function Get-ExpectPath([string]$p) { if ($p.StartsWith('@build/')) { Join-Path $job.build $p.Substring(7) } else { Join-Path $job.wt $p } }
 $expect = @($job.expect | Where-Object { $_ })
 foreach ($p in $expect) { $f = Get-ExpectPath $p; if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force } }
+function New-MsgId { (Get-Date -Format 'yyyyMMddTHHmmss') + "-$($job.peer)-" + ('{0:x4}' -f (Get-Random -Maximum 65536)) }
+$outDir = "$($job.bridge)/outbox/$($job.origin)"
+foreach ($d in $outDir, "$($job.bridge)/sent") { if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Force $d) } }
+# A task event for the job's task (job --task), into the outbox for the machine that started the job
+function Write-TaskEvent([string]$Id, [string]$Subject, [string]$Body, $Data, [int]$Seq) {
+    $msg = [ordered]@{ protocol = 'agent-bridge/2'; id = $Id; from = "$($job.peer)/job-$($job.name)"; from_host = $env:COMPUTERNAME
+        to = "$($job.origin)/$($job.session)"; kind = 'task'; task = $job.task; thread = $job.task; reply_to = $job.task; seq = $Seq
+        created_at = (Get-Date -Format o); created_epoch = [DateTimeOffset]::Now.ToUnixTimeSeconds(); subject = $Subject; body = $Body; data = $Data
+        refs = [ordered]@{ job = $job.name; branch = "bridge/$($job.origin)/$($job.name)-wt"; log = $log; peer = $job.peer } }
+    $file = "$outDir/$Id.json"
+    [IO.File]::WriteAllText("$file.tmp-$PID", ($msg | ConvertTo-Json -Depth 5)); [IO.File]::Move("$file.tmp-$PID", $file, $true)
+}
+# Push one outbox message to the machine that started the job, when back_ssh works (else the next exchange takes it)
+function Send-Back([string]$Id) {
+    $file = "$outDir/$Id.json"
+    $ssh = (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not ($ssh -and $job.back_ssh -and $job.back_recv -and (Test-Path -LiteralPath $file))) { return }
+    $si = [Diagnostics.ProcessStartInfo]::new($ssh)
+    foreach ($a in '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', $job.back_ssh, $job.back_recv) { $si.ArgumentList.Add($a) }
+    $si.UseShellExecute = $false; $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.RedirectStandardError = $true; $si.CreateNoWindow = $true
+    try {
+        $sp = [Diagnostics.Process]::Start($si)
+        $sp.StandardInput.Write("$Id`t" + [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) + "`n"); $sp.StandardInput.Close()
+        if ($sp.WaitForExit(45000) -and $sp.ExitCode -eq 0) { [IO.File]::Move($file, "$($job.bridge)/sent/$Id.json", $true) } else { try { $sp.Kill($true) } catch { } }
+    } catch { }
+}
+
+# The machine while the job runs: "<epoch> <cpu %> <free RAM GB>" in metrics.tsv every 5 s (per-step peaks come from it)
+$metrics = "$jd/metrics.tsv"; [IO.File]::WriteAllText($metrics, '')
+function Add-Sample {
+    try {
+        $c = [int](Get-CimInstance Win32_Processor -ErrorAction Stop | Measure-Object -Property LoadPercentage -Average).Average
+        $r = ((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory * 1KB / 1GB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+        [IO.File]::AppendAllText($metrics, "$([DateTimeOffset]::Now.ToUnixTimeSeconds()) $c $r`n")
+    } catch { }
+}
+function Get-StepMetrics([string]$Step, [long]$From) {
+    Add-Sample; $now = [DateTimeOffset]::Now.ToUnixTimeSeconds(); $peak = 0; $min = $null
+    foreach ($l in [IO.File]::ReadAllLines($metrics)) { $f = $l -split ' '; if ($f.Count -lt 3 -or [long]$f[0] -lt $From -or [long]$f[0] -gt $now) { continue }; if ([int]$f[1] -gt $peak) { $peak = [int]$f[1] }; if ($null -eq $min -or [double]$f[2] -lt $min) { $min = [double]$f[2] } }
+    "metrics ${Step}: duration_s=$($now - $From) peak_cpu=$peak min_ram_free_gb=$(if ($null -eq $min) { '-' } else { $min.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) })"
+}
+# The peer's cap on parallel jobs (max_jobs), shared by every project and machine sending jobs here: hold a slot (a lock
+# file opened exclusively, released by Windows when this process ends) before the first step, or wait as "queued"
+$slot = $null
+if ("$($job.max_jobs)" -match '^[1-9]\d*$') {
+    $sdir = Join-Path $env:TEMP 'agent-bridge-slots'; [void](New-Item -ItemType Directory -Force $sdir)
+    while (-not $slot) {
+        for ($i = 1; $i -le [int]$job.max_jobs; $i++) {
+            try { $slot = [IO.File]::Open((Join-Path $sdir "$i.lock"), 'OpenOrCreate', 'ReadWrite', 'None'); break } catch { $slot = $null }
+        }
+        if ($slot) { break }
+        if (-not (Test-Path -LiteralPath "$jd/queued")) { [IO.File]::WriteAllText("$jd/queued", ''); Add-Log "$tag queued: $($job.max_jobs) job(s) already run on $($job.peer) (max_jobs)" }
+        if (Test-Path -LiteralPath "$jd/stopped") { exit 143 }
+        Start-Sleep -Seconds 5
+    }
+    if (Test-Path -LiteralPath "$jd/queued") { Remove-Item -LiteralPath "$jd/queued"; Add-Log "$tag got a slot" }
+}
 $started = Get-Date
 $pwsh = (Get-Process -Id $PID).Path
 $first = 0; $results = @()
+$nsteps = @($job.steps).Count; $si = 0
+if ($job.task) { $tid = New-MsgId; Write-TaskEvent $tid "$($job.peer) job $($job.name): started" "Job $($job.name) started on $($job.peer) ($nsteps step(s))." ([ordered]@{ event = 'started'; pct = 0 }) 0; Send-Back $tid }
 foreach ($s in @($job.steps)) {
     $slog = "$jd\steps\$s.log"
     if ($first -ne 0 -and $job.fail_fast) {
@@ -47,16 +106,21 @@ foreach ($s in @($job.steps)) {
     $psi = [Diagnostics.ProcessStartInfo]::new($env:ComSpec)
     $psi.Arguments = "/d /s /c `"`"$pwsh`" -NoProfile -NonInteractive -File `"$jd\step.ps1`" `"$jd\steps\$s.ps1`" > `"$slog`" 2>&1`""
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true
+    $sstart = [DateTimeOffset]::Now.ToUnixTimeSeconds(); Add-Sample; $lastSample = Get-Date
     $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
     $pos = 0L
-    while (-not $p.WaitForExit(500)) { $pos = Copy-New $slog $pos }
+    while (-not $p.WaitForExit(500)) { $pos = Copy-New $slog $pos; if (((Get-Date) - $lastSample).TotalSeconds -ge 5) { Add-Sample; $lastSample = Get-Date } }
     $p.WaitForExit(); $pos = Copy-New $slog $pos
     if (Test-Path -LiteralPath "$jd/stopped") { exit 143 }
     $code = $p.ExitCode
     [IO.File]::WriteAllText("$jd\steps\$s.exit", "$code")
     $line = "step ${s}: exit $code$(Get-StepSummary $slog)"
     $results += $line; Add-Log "$tag $line"
+    $results += Get-StepMetrics $s $sstart
     if ($code -ne 0 -and $first -eq 0) { $first = $code }
+    $si++
+    # Progress waits in the outbox (the starting machine's watch or next exchange takes it): no push between steps
+    if ($job.task -and $si -lt $nsteps) { Write-TaskEvent (New-MsgId) "$($job.peer) job $($job.name): step $si/$nsteps" $line ([ordered]@{ event = 'progress'; pct = [int](100 * $si / $nsteps); step = $s; exit = $code }) $si }
 }
 foreach ($p in $expect) {
     if (Test-Path -LiteralPath (Get-ExpectPath $p)) { $line = "expected output: $p" }
@@ -67,30 +131,24 @@ $min = ((Get-Date) - $started).TotalMinutes.ToString('0.0', [Globalization.Cultu
 [IO.File]::WriteAllText("$jd/result.txt", ($results -join "`n") + "`n")
 Add-Log "$tag exit $first after $min min"
 [IO.File]::WriteAllText("$jd/exit", "$first")
-if (-not $job.bg) { exit $first }
+if (-not $job.bg -and -not $job.task) { exit $first }
 
-# The done message for a background job
+# The done message for a background job (or, with a task, the task's last event)
 $tail = (Get-Content -LiteralPath $log -Tail 15 -ErrorAction SilentlyContinue) -join "`n"
-$id = (Get-Date -Format 'yyyyMMddTHHmmss') + "-$($job.peer)-" + ('{0:x4}' -f (Get-Random -Maximum 65536))
+$id = New-MsgId
+if ($job.task) {
+    $ev = if ($first -eq 0) { 'done' } else { 'failed' }
+    Write-TaskEvent $id "$($job.peer) job $($job.name): $ev, exit $first after $min min" "Job $($job.name) on $($job.peer) ended with exit $first after $min min.`n$($results -join "`n")`nLog: $log (agent-bridge $($job.peer) logs $($job.name) [--step NN])`n`nLast lines:`n$tail" ([ordered]@{ event = $ev; exit = $first; pct = 100; job = $job.name }) ($nsteps + 1)
+    Send-Back $id
+    exit $first
+}
 $msg = [ordered]@{ protocol = 'agent-bridge/1'; id = $id; from = "$($job.peer)/job-$($job.name)"; from_host = $env:COMPUTERNAME
     to = "$($job.origin)/$($job.session)"; kind = 'done'; reply_to = $(if ($job.reply_to) { $job.reply_to } else { $null })
     created_at = (Get-Date -Format o); created_epoch = [DateTimeOffset]::Now.ToUnixTimeSeconds()
     subject = "$($job.peer) job $($job.name): exit $first after $min min"
     body = "Job $($job.name) on $($job.peer) ended with exit $first after $min min.`n$($results -join "`n")`nLog: $log (agent-bridge $($job.peer) logs $($job.name) [--step NN])`n`nLast lines:`n$tail"
     refs = [ordered]@{ job = $job.name; branch = "bridge/$($job.origin)/$($job.name)-wt"; log = $log; exit = $first; peer = $job.peer } }
-$out = "$($job.bridge)/outbox/$($job.origin)"
-foreach ($d in $out, "$($job.bridge)/sent") { if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Force $d) } }
-$file = "$out/$id.json"
+$file = "$outDir/$id.json"
 [IO.File]::WriteAllText("$file.tmp-$PID", ($msg | ConvertTo-Json -Depth 4)); [IO.File]::Move("$file.tmp-$PID", $file, $true)
-$ssh = (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-if ($ssh -and $job.back_ssh -and $job.back_recv) {
-    $si = [Diagnostics.ProcessStartInfo]::new($ssh)
-    foreach ($a in '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', $job.back_ssh, $job.back_recv) { $si.ArgumentList.Add($a) }
-    $si.UseShellExecute = $false; $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.RedirectStandardError = $true; $si.CreateNoWindow = $true
-    try {
-        $sp = [Diagnostics.Process]::Start($si)
-        $sp.StandardInput.Write("$id`t" + [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) + "`n"); $sp.StandardInput.Close()
-        if ($sp.WaitForExit(45000) -and $sp.ExitCode -eq 0) { [IO.File]::Move($file, "$($job.bridge)/sent/$id.json", $true) } else { try { $sp.Kill($true) } catch { } }
-    } catch { }
-}
+Send-Back $id
 exit $first

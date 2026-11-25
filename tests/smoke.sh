@@ -14,7 +14,10 @@
 #    macOS/Linux peer on this machine (AGENT_BRIDGE_TEST_LOCAL=1 runs the peer side here instead of over ssh), with
 #    the bash client and, when pwsh is installed, the PowerShell client
 # 7. a peer that can't reach the remote (bundles cut against what it has), update-checkout and its refusals, address
-#    lists with networks, and a peer whose name doesn't resolve (a fake ssh/scp on PATH)
+#    lists with networks, and a peer whose name doesn't resolve (a fake ssh/scp on PATH), found again on the LAN
+# 8. discovery and pairing: the dns-sd, avahi and mDNS parsers on fixtures, the pairing arithmetic (the same in both
+#    implementations), whole pairings between two fake machines (a folder stands in for the network) in every mix of
+#    clients, a wrong code, unpair, discover; ping, peers and locate-repo against the fake peer
 # White-label guard: when an untracked tests/private-terms.txt exists (one term per line; never committed), no tracked
 # file may contain any of its terms (case-insensitive).
 set -uo pipefail
@@ -35,17 +38,18 @@ expect_rc() { # description, expected exit code, command...
   if [ "$rc" = "$want" ]; then ok "$d"; else bad "$d (exit $rc, wanted $want)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -15; fi
 }
 have_pwsh=""; command -v pwsh >/dev/null 2>&1 && have_pwsh=1
+export AGENT_BRIDGE_DISCOVERY=off   # never the real LAN; section 8 uses a folder instead
 command -v jq >/dev/null 2>&1 || { echo "jq is needed"; exit 2; }
 
 echo "== 1. syntax"
-for f in "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/job/*.sh "$root"/setup/*.sh "$root"/tests/*.sh; do
+for f in "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/setup/*.sh "$root"/tests/*.sh; do
   check "bash -n ${f#"$root"/}" bash -n "$f"
 done
 if command -v shellcheck >/dev/null 2>&1; then
-  check "shellcheck (warnings)" shellcheck -s bash -S warning -e SC2154,SC2088 "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/job/*.sh "$root"/setup/*.sh
+  check "shellcheck (warnings)" shellcheck -s bash -S warning -e SC2154,SC2088 "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/setup/*.sh
 else echo "skip  shellcheck (not installed)"; fi
 if [ -n "$have_pwsh" ]; then
-  for f in "$root"/bin/*.ps1 "$root"/lib/peer/*.ps1 "$root"/lib/job/*.ps1 "$root"/setup/*.ps1; do
+  for f in "$root"/bin/*.ps1 "$root"/lib/peer/*.ps1 "$root"/lib/job/*.ps1 "$root"/lib/pair/*.ps1 "$root"/lib/discovery/*.ps1 "$root"/setup/*.ps1; do
     check "PowerShell parser ${f#"$root"/}" pwsh -NoProfile -Command "\$e = \$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$f', [ref]\$null, [ref]\$e); if (\$e) { \$e | ForEach-Object { \$_.Message }; exit 1 }"
   done
 else echo "skip  PowerShell parser (no pwsh)"; fi
@@ -262,6 +266,8 @@ uc_flow bash "$AB"
 [ -z "$have_pwsh" ] || uc_flow pwsh pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"
 
 # A peer whose name doesn't resolve: a fake ssh and scp that reach it only by the address 192.0.2.10
+ssh-keygen -q -t ed25519 -N '' -f "$T/hk1" -C x >/dev/null; ssh-keygen -q -t ed25519 -N '' -f "$T/hk2" -C x >/dev/null
+fake_hk="$(awk '{ print $2 }' "$T/hk1.pub")"; other_hk="$(awk '{ print $2 }' "$T/hk2.pub")"
 mkdir -p "$T/fakebin"
 cat > "$T/fakebin/ssh" <<'FAKE'
 #!/usr/bin/env bash
@@ -300,6 +306,259 @@ for L in bash pwsh; do
   rm -rf "$T/cache"
   expect_rc "$L: with neither, it fails as a link failure (255)" 255 fb env AGENT_BRIDGE_CONFIG="$T/user5.json" "${C[@]}" eps ls
   expect_out "$L: and says the name doesn't resolve" "doesn't resolve" fb env AGENT_BRIDGE_CONFIG="$T/user5.json" "${C[@]}" eps ls
+  # Found again on the LAN: it announces 192.0.2.10 with the host key pinned under its alias (fake ssh -G says fake-alias)
+  rm -rf "$T/cache" "$T/net-$L"; mkdir -p "$T/net-$L/_agent-bridge._tcp" "$T/ssh-$L"
+  printf 'eps\teps.local\t22\tv=1 name=eps os=linux ip=192.0.2.10 hk=%s\n' "$fake_hk" > "$T/net-$L/_agent-bridge._tcp/eps"
+  printf 'fake-alias ssh-ed25519 %s\n' "$fake_hk" > "$T/ssh-$L/known_hosts"
+  lan() { fb env AGENT_BRIDGE_CONFIG="$T/user5.json" AGENT_BRIDGE_DISCOVERY="dir:$T/net-$L" AGENT_BRIDGE_SSH_DIR="$T/ssh-$L" AGENT_BRIDGE_LOOKUP_SECONDS=1 "$@"; }
+  expect_out "$L: a peer that announces the pinned host key is found again at its new address" "No jobs from alpha on eps" lan "${C[@]}" eps ls
+  rm -rf "$T/cache"
+  printf 'fake-alias ssh-ed25519 %s\n' "$other_hk" > "$T/ssh-$L/known_hosts"
+  expect_rc "$L: one that announces another host key is ignored (255)" 255 lan "${C[@]}" eps ls
+done
+export AGENT_BRIDGE_CONFIG="$T/user.json"
+
+echo "== 8. discovery and pairing"
+(
+  . "$root/lib/discovery/dnssd.sh"
+  got="$(AGENT_BRIDGE_DISCOVERY=dns-sd ds_list "$root/tests/fixtures/dnssd-z.txt")"
+  if [ "$got" = "$(cat "$root/tests/fixtures/dnssd-z.expected")" ]; then echo "ok    dns-sd -Z output parsed (latest record per instance, bad TXT dropped)"; else echo "FAIL  dns-sd parse: [$got]"; fi
+  got="$(AGENT_BRIDGE_DISCOVERY=avahi ds_list "$root/tests/fixtures/avahi-browse.txt")"
+  if [ "$got" = "$(cat "$root/tests/fixtures/avahi-browse.expected")" ]; then echo "ok    avahi-browse output parsed (IPv4 only, bad names dropped)"; else echo "FAIL  avahi parse: [$got]"; fi
+) > "$T/parse.out"
+while IFS= read -r l; do case $l in ok*) ok "${l#ok    }" ;; *) bad "${l#FAIL  }" ;; esac; done < "$T/parse.out"
+if [ -n "$have_pwsh" ] && [ "${AGENT_BRIDGE_TEST_LIVE_MDNS:-1}" = 1 ]; then   # real multicast on this machine (AGENT_BRIDGE_TEST_LIVE_MDNS=0 skips it)
+  pwsh -NoProfile -File "$root/lib/discovery/mdns.ps1" -Announce -Instance smoke-mdns -Type _abtestsmoke._tcp -Port 22 -Txt 'v=1|name=smoke-mdns|ip=192.0.2.10,192.0.2.11' -Seconds 8 > /dev/null 2>&1 &
+  mp=$!; sleep 1
+  expect_out "mdns.ps1 announces a TXT value with commas whole (two addresses)" "ip=192.0.2.10,192.0.2.11" pwsh -NoProfile -File "$root/lib/discovery/mdns.ps1" -Browse -Type _abtestsmoke._tcp -Seconds 4
+  kill "$mp" 2>/dev/null; wait "$mp" 2>/dev/null
+fi
+if [ -n "$have_pwsh" ]; then
+  expect_out "mdns.ps1 decodes a real (compressed) mDNSResponder answer" "$(cat "$root/tests/fixtures/mdns-response.expected")" \
+    pwsh -NoProfile -File "$root/lib/discovery/mdns.ps1" -Parse "$root/tests/fixtures/mdns-response.hex" -Type _abfixture._tcp
+fi
+# The arithmetic: fixed vectors, so a change to either implementation (or to the protocol) shows here
+sa='name=alpha;os=macos;user=u1;host=alpha.local;ip=192.0.2.10;hk=-;ck=AAAAC3NzaC1lZDI1NTE5AAAAIKEY;n=00112233445566778899aabbccddeeff'
+sb='name=build-2;os=windows;user=Me.Name;host=BUILD.local;ip=192.0.2.20,10.0.0.5;hk=AAAAC3NzaC1lZDI1NTE5AAAAIHK;ck=AAAAC3NzaC1lZDI1NTE5AAAAICK;n=ffeeddccbbaa99887766554433221100'
+PS_PAIR=(pwsh -NoProfile -File "$root/lib/pair/pair.ps1")
+expect_out "pairing commitment (bash)" ef069ad171ac9f6ad597c14b20ae63ea997113dc99333d3988f0494a9569e239 env AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto commit "$sa"
+expect_out "pairing code (bash), either order" 521948 env AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto code "$sb" "$sa"
+if [ -n "$have_pwsh" ]; then
+  expect_out "pairing commitment (PowerShell) is the same" ef069ad171ac9f6ad597c14b20ae63ea997113dc99333d3988f0494a9569e239 env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto commit "$sa"
+  expect_out "pairing code (PowerShell) is the same" 521948 env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto code "$sa" "$sb"
+fi
+
+# Two fake machines; a folder is the network. side <dir> <name> <ip>: an env file for that machine
+side() {
+  local d=$1; mkdir -p "$d/ssh"; ssh-keygen -q -t ed25519 -N '' -f "$d/hostkey" -C host >/dev/null
+  printf 'ForwardAgent no\n\nHost other\n  HostName other.example\n' > "$d/ssh/config"
+  printf '{ "self": "%s", "peers": { "keep": { "ssh": "k", "os": "linux", "repo": "/k" } } }\n' "$2" > "$d/peers.json"
+  cat > "$d/env" <<ENV
+export HOME=$d AGENT_BRIDGE_CONFIG=$d/peers.json AGENT_BRIDGE_SELF=$2 AGENT_BRIDGE_SSH_DIR=$d/ssh AGENT_BRIDGE_HOST_KEY=$d/hostkey.pub
+export AGENT_BRIDGE_PAIR_SSHD=skip AGENT_BRIDGE_PAIR_PING=skip AGENT_BRIDGE_DISCOVERY=dir:${d%/*}/net AGENT_BRIDGE_MY_IPS=$3
+export DS_HOST=$2.local XDG_CACHE_HOME=$d/cache LOCALAPPDATA=$d/cache AGENT_BRIDGE_USER=u$2 AGENT_BRIDGE_LOOKUP_SECONDS=2 AGENT_BRIDGE_PAIR_NOTIFY=off
+ENV
+}
+as() { local d=$1 c=$2; shift 2; ( . "$d/env"; if [ "$c" = sh ]; then bash "$root/lib/pair/pair.sh" "$@"; else pwsh -NoProfile -File "$root/lib/pair/pair.ps1" "$@"; fi ) 2>&1; }
+# The owner's part: the code both screens show, computed here from what the two machines put on the "network" (the
+# commit and reveal records). The machines themselves never print it where an agent reads it.
+net_code() { # <net dir>
+  local d="$1/_agent-bridge-pair._tcp" i
+  for i in $(seq 1 30); do [ -f "$d/alpha_r" ] && [ -f "$d/beta_r" ] && break; sleep 1; done
+  g() { tr '\t ' '\n\n' < "$2" | sed -n "s/^$1=//p" | head -1; }
+  sd() { printf 'name=%s;os=%s;user=%s;host=%s;ip=%s;hk=%s;ck=%s;n=%s' "$(g name "$d/$1_c")" "$(g os "$d/$1_c")" "$(g user "$d/$1_c")" "$(g host "$d/$1_c")" \
+    "$(g ip "$d/$1_c")" "$(g hk "$d/$1_c")" "$(g ck "$d/$1_c")" "$(g n "$d/$1_r")"; }
+  AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto code "$(sd alpha)" "$(sd beta)"
+}
+pair_flow() { # <label> <client a> <client b> [wrong]
+  local L=$1 A="$T/pair-$1/alpha" B="$T/pair-$1/beta" ca cb
+  side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20
+  as "$A" "$2" pair --bg > "$T/pair-$L.a" & as "$B" "$3" pair --bg > "$T/pair-$L.b" &
+  wait
+  ca="$(net_code "$T/pair-$L/net")"; cb="$ca"
+  if [[ $ca =~ ^[0-9]{6}$ ]] && grep -q '^phase=code' "$A/cache/agent-bridge/pair/state" "$B/cache/agent-bridge/pair/state"; then ok "$L: both machines wait for the code ($ca)"
+  else bad "$L: no code [$ca]"; sed 's/^/      /' "$T/pair-$L.a" "$T/pair-$L.b" | tail -12; return; fi
+  check "$L: the code isn't in either machine's state, log or output" test -z "$(grep -rl "${ca:0:3} ${ca:3:3}" "$A/cache" "$B/cache" "$T/pair-$L.a" "$T/pair-$L.b" 2>/dev/null)"
+  if [ -n "${4:-}" ]; then
+    as "$A" "$2" pair --confirm 000000 > /dev/null & as "$B" "$3" pair --cancel > /dev/null &
+    wait; sleep 2
+    expect_out "$L: a wrong code stops the pairing" "isn't this machine's" as "$A" "$2" pair --status
+    check "$L: and nothing was written: no pin" test ! -e "$A/ssh/known_hosts"
+    check "$L: no key" test ! -e "$A/ssh/agent_bridge_beta_ed25519"
+    check "$L: no peer" test "$(jq -c '.peers | keys' "$A/peers.json")" = '["keep"]'
+    return
+  fi
+  as "$A" "$2" pair --confirm "$cb" > /dev/null & as "$B" "$3" pair --confirm "$ca" > /dev/null &
+  wait
+  local i; for i in $(seq 1 20); do grep -q '^phase=done' "$A/cache/agent-bridge/pair/state" && grep -q '^phase=done' "$B/cache/agent-bridge/pair/state" && break; sleep 1; done
+  expect_out "$L: alpha finished" "phase=done" as "$A" "$2" pair --status
+  expect_out "$L: beta finished" "phase=done" as "$B" "$3" pair --status
+  check "$L: alpha pinned beta's real host key under bridge-beta" grep -qx "bridge-beta ssh-ed25519 $(awk '{ print $2 }' "$B/hostkey.pub")" "$A/ssh/known_hosts"
+  check "$L: beta lets alpha's key in from alpha's address" grep -q "^from=\"192.0.2.10\",.* $(awk '{ print $2 }' "$A/ssh/agent_bridge_beta_ed25519.pub") agent-bridge alpha to beta\$" "$B/ssh/authorized_keys"
+  check "$L: the Host block is above the existing Host, global options stay first" test "$(grep -n '^Host ' "$A/ssh/config" | head -1 | cut -d: -f2-)" = "Host bridge-beta" -a "$(head -1 "$A/ssh/config")" = "ForwardAgent no"
+  check "$L: it pins under the alias, strictly" grep -q 'StrictHostKeyChecking yes' "$A/ssh/config"
+  check "$L: peers.json has beta, both ways, and kept the other peer" test "$(jq -c '[.peers.beta.ssh, .peers.beta.back_ssh, .peers.beta.allowed_from[0], .peers.beta.addresses[0], (.peers.keep | type)]' "$A/peers.json")" = '["bridge-beta","bridge-alpha","192.0.2.10","192.0.2.20","object"]'
+  check "$L: beta's view of alpha matches" test "$(jq -c '[.peers.alpha.ssh, .peers.alpha.name, .peers.alpha.os]' "$B/peers.json")" = "[\"bridge-alpha\",\"alpha.local\",\"$os\"]"
+  expect_out "$L: discover from beta sees alpha's advertisement as paired" "paired=yes" \
+    sh -c "mkdir -p '$T/pair-$L/net/_agent-bridge._tcp'; printf 'alpha\talpha.local\t22\tv=1 name=alpha os=macos ip=192.0.2.10 hk=%s\n' '$(awk '{ print $2 }' "$A/hostkey.pub")' > '$T/pair-$L/net/_agent-bridge._tcp/alpha'; . '$B/env'; $( [ "$3" = sh ] && echo "bash '$root/lib/pair/pair.sh'" || echo "pwsh -NoProfile -File '$root/lib/pair/pair.ps1'") discover --seconds 2"
+  expect_out "$L: unpair removes it" "Unpaired beta" as "$A" "$2" unpair beta --yes
+  check "$L: no pin, block, key or peer left" test -z "$(grep -l bridge-beta "$A/ssh/known_hosts" "$A/ssh/config" 2>/dev/null)" -a ! -e "$A/ssh/agent_bridge_beta_ed25519" -a "$(jq -c '.peers | keys' "$A/peers.json")" = '["keep"]'
+  check "$L: the rest of the ssh config is intact" grep -q '^Host other$' "$A/ssh/config"
+}
+pair_flow bash-bash sh sh
+pair_flow wrong-code sh sh wrong
+if [ -n "$have_pwsh" ]; then pair_flow bash-pwsh sh ps; pair_flow pwsh-pwsh ps ps; fi
+
+# The fleet key: the same key on both sides replaces the code; zero-touch joins through a machine that accepts them
+fk=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+expect_out "fleet proof (bash) is HMAC-SHA256" d201080506c604d2f9db7cc585cf4dd1da0afdb2857560408d5b0afc73a91573 env AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto mac "$fk" alpha 'name=b;x' 'name=a;y'
+[ -z "$have_pwsh" ] || expect_out "fleet proof (PowerShell) is the same" d201080506c604d2f9db7cc585cf4dd1da0afdb2857560408d5b0afc73a91573 env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto mac "$fk" alpha 'name=b;x' 'name=a;y'
+fleet_flow() { # <label> <client a> <client b> <same|diff|join>
+  local L=$1 A="$T/fleet-$1/alpha" B="$T/fleet-$1/beta" key
+  side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20
+  key="$(openssl rand -hex 32 2>/dev/null || od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+  echo "$key" | as "$A" "$2" fleet join > /dev/null
+  if [ "$4" = diff ]; then echo "${key:32}${key:0:32}" | as "$B" "$3" fleet join > /dev/null; else echo "$key" | as "$B" "$3" fleet join > /dev/null; fi
+  check "$L: the fleet key file is the user's only" test "$(ls -l "$A/fleet.key" | cut -c1-10)" = "-rw-------"
+  case $4 in
+    same)
+      as "$A" "$2" pair --bg > /dev/null & as "$B" "$3" pair --bg > /dev/null &
+      wait
+      local i; for i in $(seq 1 20); do grep -q '^phase=done' "$A/cache/agent-bridge/pair/state" && grep -q '^phase=done' "$B/cache/agent-bridge/pair/state" && break; sleep 1; done
+      expect_out "$L: the same fleet key pairs without a code" "phase=done" as "$A" "$2" pair --status
+      check "$L: and both sides wrote their files" grep -q "agent-bridge alpha to beta" "$B/ssh/authorized_keys"
+      expect_out "$L: the fleet log says so" "fleet key verified" cat "$A/cache/agent-bridge/fleet.log" ;;
+    diff)
+      as "$A" "$2" pair --bg --fleet-only beta > /dev/null & as "$B" "$3" pair --bg --fleet-only alpha > /dev/null &
+      wait; sleep 1
+      local i; for i in $(seq 1 40); do grep -q '^phase=failed' "$A/cache/agent-bridge/pair/state" && break; sleep 1; done
+      expect_out "$L: another fleet's key doesn't pair --fleet-only" "didn't prove it holds this fleet's key" as "$A" "$2" pair --status
+      check "$L: and nothing was written" test ! -e "$A/ssh/known_hosts" ;;
+    join)
+      as "$A" "$2" fleet accept on --network 192.0.2.0/24 > /dev/null
+      as "$A" "$2" advertise --run > /dev/null & local ap=$!
+      sleep 3
+      expect_out "$L: pair --fleet joins a member that accepts, with no code" "no code needed" as "$B" "$3" pair --fleet
+      sleep 3; kill "$ap" 2>/dev/null; pkill -f "$A/" 2>/dev/null; wait "$ap" 2>/dev/null
+      check "$L: the member let the new machine in from the fleet's network" grep -q '^from="192.0.2.0/24",.* agent-bridge beta to alpha$' "$A/ssh/authorized_keys"
+      expect_out "$L: and logged it" "advertise: paired with beta" cat "$A/cache/agent-bridge/fleet.log"
+      expect_out "$L: a second pair --fleet finds nothing new" "already paired here" as "$B" "$3" pair --fleet ;;
+  esac
+}
+fleet_flow fleet-same sh sh same
+fleet_flow fleet-diff sh sh diff
+fleet_flow fleet-join sh sh join
+if [ -n "$have_pwsh" ]; then fleet_flow fleet-same-mixed sh ps same; fleet_flow fleet-join-pwsh ps sh join; fi
+expect_rc "fleet join refuses something that isn't a key" 2 sh -c "echo nope | AGENT_BRIDGE_CONFIG='$T/fk/peers.json' AGENT_BRIDGE_SELF=x bash '$root/lib/pair/pair.sh' fleet join"
+
+echo "== 9. messages v2 and tasks"
+sed -n "/^TASK_FOLD='/,/^  | . as \$t/p" "$AB" | sed "1s/^TASK_FOLD='//; \$s/'\$//" > "$T/fold.jq"   # the client's own fold
+task_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
+  local L=$1 D="$T/tk-$1" tid tid2 mid
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+  ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main ); git clone -q "$D/o.git" "$D/peer" 2>/dev/null
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/peer"}}}' "$os" "$D" > "$D/a.json"
+  printf '{"self":"beta","peers":{"alpha":{"ssh":"a","os":"%s","repo":"%s/here"}}}' "$os" "$D" > "$D/b.json"
+  cl() { if [ "$1" = ps ]; then pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" "${@:2}"; else "$AB" "${@:2}"; fi; }
+  tid="$( ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead cl "$2" task new "lint the auth module" -d "Run the linter." --priority high < /dev/null ) 2>/dev/null | tail -1)"
+  check "$L: task new prints the task's id" test -n "$tid"
+  A() { ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead cl "$CA" "$@" < /dev/null ) 2>&1; }
+  B() { ( cd "$D/peer" && AGENT_BRIDGE_CONFIG="$D/b.json" AGENT_BRIDGE_SESSION=worker cl "$CB" "$@" < /dev/null ) 2>&1; }
+  CA=$2; CB=$3
+  expect_out "$L: the assignee sees it, proposed" "proposed" B task ls
+  expect_rc "$L: the creator can't accept it" 2 A task accept "$tid"
+  expect_out "$L: the assignee accepts" "accepted (sent to alpha/lead)" B task accept "$tid" "on it"
+  expect_rc "$L: the assignee can't cancel it" 2 B task cancel "$tid"
+  B task progress "$tid" 50 "half way" > /dev/null
+  expect_out "$L: it finishes" "done (sent" B task done "$tid" "all clean" --exit 0
+  expect_rc "$L: a finished task can't be started again" 2 B task start "$tid"
+  expect_out "$L: the creator's fold agrees" '"done"' A task show "$tid" --json
+  expect_out "$L: with the timeline" "progress 50%" A task show "$tid"
+  expect_rc "$L: task wait returns at once for a done task" 0 A task wait "$tid" --timeout 20
+  expect_out "$L: ls hides finished tasks unless --all" "No tasks match" A task ls
+  echo "file for $L" > "$D/f.txt"
+  mid="$(A msg any --request "please look" --attach "$D/f.txt" --data '{"k":1}' --priority urgent | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  expect_out "$L: an urgent message with an attachment is marked" "request !!" B inbox
+  expect_out "$L: read --out saves the attachment, checked" "saved $D/out/f.txt" B read "$mid" --out "$D/out"
+  check "$L: with its content" grep -qx "file for $L" "$D/out/f.txt"
+  B exchange > /dev/null; A inbox > /dev/null
+  check "$L: the read receipt came back" test -e "$D/here/.claude/agent-bridge/acked/$mid"
+  tid2="$(A task new "run tests" | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"
+  A sync tj > /dev/null
+  expect_rc "$L: job --task returns the job's code" 3 A job tj --task "$tid2" -c 'echo one' -c 'echo two' -c 'exit 3'
+  A exchange > /dev/null
+  expect_out "$L: the job reported to the task, step by step" "progress 66%" A task show "$tid2"
+  expect_out "$L: and its end" '"failed"' A task show "$tid2" --json
+  # A task event filed away before anything folded it still reaches its task (archive folds first)
+  tid3="$(A task new "archived early" | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"
+  ( cd "$D/peer" && AGENT_BRIDGE_CONFIG="$D/b.json" AGENT_BRIDGE_SESSION=worker cl "$CB" exchange < /dev/null ) > /dev/null 2>&1
+  B archive --all > /dev/null
+  expect_out "$L: archive --all doesn't lose a task event" "archived early" B task ls
+  # A stopped job fails its task (exit 143), so the creator's task wait ends
+  tid4="$(A task new "stopped one" | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"
+  A job tj --bg --task "$tid4" -c 'sleep 30' > /dev/null; sleep 2
+  A stop tj > /dev/null
+  expect_out "$L: a stopped job fails its task" '"exit": 143' A task show "$tid4" --json
+  # The fold is the same whatever order the events come in, and the same in both clients
+  ev="$D/here/.claude/agent-bridge/tasks/$tid.events"
+  want="$(jq -s -c -f "$T/fold.jq" "$ev" | jq -c '[.state, .pct, .exit, (.rejected | length)]')"
+  for i in 1 2 3; do
+    awk 'BEGIN { srand('"$i"') } { print rand() "\t" $0 }' "$ev" | sort | cut -f2- > "$D/shuf.events"
+    got="$(jq -s -c -f "$T/fold.jq" "$D/shuf.events" | jq -c '[.state, .pct, .exit, (.rejected | length)]')"
+    if [ "$got" = "$want" ]; then ok "$L: the fold gives the same state in shuffled order $i"; else bad "$L: shuffled fold $i: $got, wanted $want"; fi
+  done
+}
+task_flow tasks-bash sh sh
+task_flow "tasks in a path with spaces" sh sh
+if [ -n "$have_pwsh" ]; then task_flow tasks-mixed sh ps; task_flow tasks-pwsh ps ps; fi
+
+echo "== 10. monitoring and delegation"
+deleg_flow() { # <label> <client: sh|ps>
+  local L=$1 D="$T/dl-$1" C
+  if [ "$2" = ps ]; then C=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else C=("$AB"); fi
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+  ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main )
+  git clone -q "$D/o.git" "$D/p1" 2>/dev/null; git clone -q "$D/o.git" "$D/p2" 2>/dev/null; mkdir -p "$D/tmp" "$D/cache"
+  printf '{"self":"alpha","presets":{"slow":"sleep 4","quick":["echo a","echo b"]},"peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/p1","max_jobs":1},"gamma":{"ssh":"g","os":"%s","repo":"%s/p2","weight":5}}}' "$os" "$D" "$os" "$D" > "$D/a.json"
+  X() { ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$D/a.json" XDG_CACHE_HOME="$D/cache" LOCALAPPDATA="$D/cache" TMPDIR="$D/tmp" "${C[@]}" "$@" < /dev/null ) 2>&1; }
+  expect_out "$L: status --json has the machine" '"load1"' X beta status --json
+  expect_out "$L: and the new fields" '"slots_used"' X beta status --json
+  expect_out "$L: top shows every peer" "gamma  " X top --once
+  X beta sync h > /dev/null
+  X beta job h --preset quick > /dev/null
+  expect_out "$L: a foreground job goes into the history" '"key":"quick"' sh -c "cat '$D'/cache/agent-bridge/history.jsonl"
+  expect_out "$L: its steps have metrics" "metrics 01-quick-1: duration_s=" X beta wait h
+  expect_out "$L: pick explains itself and picks the weighted peer" "gamma" X pick --preset quick
+  printf '{"id":"x1","project":"here","peer":"beta","key":"slow","duration_s":10,"exit":0}\n{"id":"x2","project":"here","peer":"gamma","key":"slow","duration_s":900,"exit":0}\n' >> "$D/cache/agent-bridge/history.jsonl"
+  expect_out "$L: the history makes the faster peer win" "beta" sh -c "cd '$D/here' && AGENT_BRIDGE_CONFIG='$D/a.json' XDG_CACHE_HOME='$D/cache' LOCALAPPDATA='$D/cache' TMPDIR='$D/tmp' $(printf '%q ' "${C[@]}") pick --preset slow 2>/dev/null"
+  expect_rc "$L: --os filters every peer out" 1 X pick --os windows
+  X beta sync q1 > /dev/null; X beta sync q2 > /dev/null
+  X beta job q1 --bg --preset slow > /dev/null; X beta job q2 --bg --preset slow > /dev/null
+  sleep 2
+  expect_out "$L: with max_jobs 1, the second job waits" "job=q2 state=queued" X beta ls
+  expect_out "$L: and pick skips the full peer" "beta  skipped: full" X pick
+  expect_rc "$L: the queued job runs once a slot frees" 0 X beta wait q2 --timeout 60
+  expect_out "$L: auto picks a peer for a job" "auto: " X auto sync aj
+  X auto job aj -c 'echo from-auto' > /dev/null
+  expect_out "$L: and the job's later commands find it again" "from-auto" X logs aj
+  X done aj > /dev/null; X beta done q1 > /dev/null; X beta done q2 > /dev/null; X beta done h > /dev/null
+}
+deleg_flow deleg-bash sh
+[ -z "$have_pwsh" ] || deleg_flow deleg-pwsh ps
+
+# ping, peers and locate-repo against the fake peer (a peer without "repo" gets it found and kept)
+jq 'del(.peers.gamma) | .peers.beta.repos = {} | del(.peers.beta.repo)' "$T/user.json" > "$T/user6.json"
+git clone -q "$T/origin.git" "$T/ph/src/here" 2>/dev/null   # the only clone in the fake peer's home
+for L in bash pwsh; do
+  if [ $L = bash ]; then C=("$AB"); else [ -n "$have_pwsh" ] || continue; C=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); fi
+  cp "$T/user6.json" "$T/user7-$L.json"
+  pe() { env AGENT_BRIDGE_CONFIG="$T/user7-$L.json" HOME="$T/ph" "$@"; }
+  expect_out "$L: ping answers" "beta up rtt_ms=" pe "${C[@]}" beta ping
+  expect_out "$L: peers lists every peer" "beta up" pe "${C[@]}" peers
+  expect_out "$L: peers --json" '"up": true' pe sh -c "$(printf '%q ' "${C[@]}") peers --json | jq ."
+  expect_out "$L: ping works outside a repository" "beta up" pe sh -c "cd '$T' && $(printf '%q ' "${C[@]}") beta ping"
+  expect_out "$L: a peer without a repo gets its clone found by the first commit" "found here on beta" pe "${C[@]}" beta ls
+  check "$L: and kept in the config" test "$(jq -r '.peers.beta.repos.here' "$T/user7-$L.json")" = "$T/ph/src/here"
 done
 export AGENT_BRIDGE_CONFIG="$T/user.json"
 

@@ -98,7 +98,8 @@ function Get-JobNames {
 }
 function Get-JobLine([string]$n, [switch]$Full) {
     $wt = Get-Wt $n
-    $s = "job=$n state=$(Get-JobState $n)"
+    $st = Get-JobState $n; if ($st -eq 'running' -and (Test-Path -LiteralPath "$(Get-JobDir $n)/queued")) { $st = 'queued' }   # waiting for a slot (max_jobs)
+    $s = "job=$n state=$st"
     if (Test-WtReal $n) {
         $ahead = git -C $wt rev-list --count "$(Get-Br $n)..HEAD" 2>$null; if (-not $ahead) { $ahead = '?' }
         $s += " branch=$(git -C $wt branch --show-current) head=$(git -C $wt rev-parse --short HEAD) ahead=$ahead dirty=$(@(git -C $wt status --porcelain 2>$null).Count)"
@@ -120,6 +121,11 @@ function Get-DriveFree([string]$p) {
     try { $q = (Resolve-Path -LiteralPath $p -ErrorAction Stop).Path } catch { $q = $p }
     (Get-PSDrive -Name ($q.Substring(0, 1)) -ErrorAction SilentlyContinue).Free
 }
+function Get-SlotsUsed {   # max_jobs slots held right now (a lock file that can't be opened is held)
+    $sd = Join-Path $env:TEMP 'agent-bridge-slots'; $n = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $sd -Filter '*.lock' -File -ErrorAction SilentlyContinue)) { try { $h = [IO.File]::Open($f.FullName, 'Open', 'ReadWrite', 'None'); $h.Dispose() } catch { $n++ } }
+    $n
+}
 function Get-MachineLine {
     $os = Get-CimInstance Win32_OperatingSystem
     $cpu = [int]((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average)
@@ -130,7 +136,22 @@ function Get-MachineLine {
     $running = @(Get-JobNames | Where-Object { (Get-JobState $_) -eq 'running' }).Count
     $load = if ($cpu -ge 70 -or $commitUsed / $commitLimit -ge 0.85) { 'heavy' } elseif ($cpu -ge 20 -or $rustc -gt 0) { 'busy' } else { 'idle' }
     $root = Get-BuildRoot; if (-not (Test-Path -LiteralPath $root)) { $root = $Repo }
-    "host=$AB_PEER os=windows name=$env:COMPUTERNAME cpu_pct=$cpu threads=$([Environment]::ProcessorCount) ram_total_gb=$(Gb ($os.TotalVisibleMemorySize * 1KB)) ram_free_gb=$(Gb ($os.FreePhysicalMemory * 1KB)) commit_used_gb=$(Gb $commitUsed) commit_limit_gb=$(Gb $commitLimit) disk_free_gb=$(Gb (Get-DriveFree $root)) cargo=$(& $count 'cargo') rustc=$rustc link=$(& $count 'link') node=$(& $count 'node') jobs_running=$running load=$load unread=$(Get-Unread) outbox=$(Get-OutboxCount)"
+    # More of the machine, for status and pick (the same keys as on macOS/Linux): load, power, heat, GPU, uptime, top
+    $th = [Environment]::ProcessorCount
+    $q = try { [int](Get-CimInstance Win32_PerfFormattedData_PerfOS_System -ErrorAction Stop).ProcessorQueueLength } catch { 0 }
+    $l1 = ([double]$cpu / 100 * $th + $q).ToString('0.00', $Inv)
+    $batt = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
+    $ac = if (-not $batt.Count) { 1 } elseif (@($batt | Where-Object { $_.BatteryStatus -in 2, 6, 7, 8, 9, 11 }).Count) { 1 } else { 0 }
+    $bat = if ($batt.Count) { [int]($batt | Measure-Object EstimatedChargeRemaining -Average).Average } else { '-' }
+    $thr = try { $pi = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1; if ($pi.CurrentClockSpeed -and $pi.MaxClockSpeed -and $pi.CurrentClockSpeed -lt 0.6 * $pi.MaxClockSpeed -and $cpu -ge 50) { 1 } else { 0 } } catch { '-' }
+    $gu = '-'; $gmu = '-'; $gmt = '-'
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        $g = "$(& nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)" -split ',\s*'
+        if ($g.Count -ge 3) { $gu = [int]$g[0]; $gmu = ([double]$g[1] / 1024).ToString('0.0', $Inv); $gmt = ([double]$g[2] / 1024).ToString('0.0', $Inv) }
+    }
+    $top = (@(Get-Process -ErrorAction SilentlyContinue | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { "$($_.ProcessName -replace '[^A-Za-z0-9._-]', ''):$([int]$_.CPU)s" }) -join ',')
+    $extra = "load1=$l1 load5=- load15=- ac=$ac battery_pct=$bat throttled=$thr gpu_util=$gu gpu_mem_used_gb=$gmu gpu_mem_total_gb=$gmt build_free_gb=$(Gb (Get-DriveFree $root)) uptime_h=$([long]([Environment]::TickCount64 / 3600000)) max_jobs=$(if ($AB_MAX_JOBS) { $AB_MAX_JOBS } else { '-' }) slots_used=$(Get-SlotsUsed) top=$(if ($top) { $top } else { '-' })"
+    "host=$AB_PEER os=windows name=$env:COMPUTERNAME cpu_pct=$cpu threads=$([Environment]::ProcessorCount) ram_total_gb=$(Gb ($os.TotalVisibleMemorySize * 1KB)) ram_free_gb=$(Gb ($os.FreePhysicalMemory * 1KB)) commit_used_gb=$(Gb $commitUsed) commit_limit_gb=$(Gb $commitLimit) disk_free_gb=$(Gb (Get-DriveFree $root)) cargo=$(& $count 'cargo') rustc=$rustc link=$(& $count 'link') node=$(& $count 'node') jobs_running=$running load=$load unread=$(Get-Unread) outbox=$(Get-OutboxCount) cores=$th $extra"
 }
 function Get-WhoLines {
     $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
@@ -219,7 +240,7 @@ function Op-JobStart {
     $envMap = [ordered]@{}
     foreach ($kv in ((Get-Unb64 $AB_ENV_B64) -split "`n")) { if ($kv -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { $envMap[$Matches[1]] = $Matches[2] } }
     $job = [ordered]@{ name = $Name; origin = $Pfx; peer = $AB_PEER; wt = $wt; build = (Get-BuildDir $Name); bridge = $Bridge
-        bg = ($AB_BG -eq '1'); session = $AB_SESSION; reply_to = $AB_REPLY_TO; fail_fast = ($AB_FAIL_FAST -eq '1')
+        bg = ($AB_BG -eq '1'); session = $AB_SESSION; reply_to = $AB_REPLY_TO; fail_fast = ($AB_FAIL_FAST -eq '1'); task = $AB_TASK; max_jobs = $AB_MAX_JOBS
         back_ssh = $AB_BACK_SSH; back_recv = $AB_BACK_RECV; steps = @($steps | ForEach-Object Id); env = $envMap
         cargo_target = ($AB_CARGO_TARGET -ne '0'); jobs = $AB_JOBS; started = (Get-Date -Format o)
         expect = @((Get-Unb64 $AB_EXPECT_B64) -split "`n" | Where-Object { $_ }) }
@@ -472,6 +493,18 @@ function Op-Stop {
     taskkill /PID (Read-Text "$jd/pid") /T /F 2>&1 | Out-Null
     [IO.File]::WriteAllText("$jd/exit", '143')
     [IO.File]::AppendAllText("$jd/log.txt", "[$AB_PEER job $Name] stopped by agent-bridge stop at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`n")
+    # A stopped job that works for a task: its task fails (exit 143), so the creator's task wait ends
+    try {
+        $job = [IO.File]::ReadAllText("$jd/job.json") | ConvertFrom-Json
+        if ($job.task -match '^[A-Za-z0-9-]+$') {
+            $id = (Get-Date -Format 'yyyyMMddTHHmmss') + "-$AB_PEER-" + ('{0:x4}' -f (Get-Random -Maximum 65536))
+            $out = "$Bridge/outbox/$($job.origin)"; [void](New-Item -ItemType Directory -Force $out)
+            $m = [ordered]@{ protocol = 'agent-bridge/2'; id = $id; from = "$AB_PEER/job-$Name"; from_host = $env:COMPUTERNAME; to = "$($job.origin)/$($job.session)"; kind = 'task'
+                task = $job.task; thread = $job.task; reply_to = $job.task; seq = 99999; created_at = (Get-Date -Format o); created_epoch = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+                subject = "$AB_PEER job ${Name}: stopped"; body = "Job $Name on $AB_PEER was stopped (agent-bridge stop): exit 143."; data = [ordered]@{ event = 'failed'; exit = 143; pct = 100; job = $Name } }
+            [IO.File]::WriteAllText("$out/.tmp-$id", ($m | ConvertTo-Json -Depth 4)); [IO.File]::Move("$out/.tmp-$id", "$out/$id.json", $true)
+        }
+    } catch { }
     $global:LASTEXITCODE = 0
     "Stopped job '$Name' and its processes."
 }
@@ -584,12 +617,56 @@ function Op-Confirm {
     }
 }
 
+# The link answers: who and what this machine is, and how busy, cheaply (no repo needed)
+function Op-Ping {
+    $load = try { (Get-CimInstance Win32_Processor -ErrorAction Stop | Measure-Object -Property LoadPercentage -Average).Average } catch { $null }
+    $cores = [Environment]::ProcessorCount
+    # LOAD1 in the posix sense (runnable processes): the CPU busy share times the cores
+    $l1 = if ($null -ne $load) { ([double]$load / 100 * $cores).ToString('0.00', $Inv) } else { '?' }
+    "PONG=1"; "EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"; "OS=windows"; "HOST=$env:COMPUTERNAME"; "USER=$env:USERNAME"
+    "UPTIME_S=$([long]([Environment]::TickCount64 / 1000))"; "LOAD1=$l1"; "CORES=$cores"
+    "REPO_OK=$(if ($AB_REPO -and (Test-Path -LiteralPath "$Repo/.git")) { 1 } else { 0 })"
+    $global:LASTEXITCODE = 0
+}
+
+# Where this project's clone is on this machine: repos holding its first commit, the configured one first, then the
+# usual source folders (three levels down; worktrees, dependency and system folders skipped). $AB_CHECK: just that.
+function Op-LocateRepo {
+    if ($AB_ROOT_COMMIT -notmatch '^[0-9a-f]{40,64}$') { Fail 'locate_repo needs the project''s first commit' }
+    $script:found = [Collections.Generic.List[string]]::new(); $seen = @{}
+    $has = { param($d) (Test-Path -LiteralPath (Join-Path $d '.git')) -and $(git -C $d cat-file -e "$AB_ROOT_COMMIT^{commit}" 2>$null; $LASTEXITCODE -eq 0) }
+    $add = { param($d) $k = try { [IO.Path]::GetFullPath($d).TrimEnd('\', '/').ToLowerInvariant() } catch { $d }; if (-not $seen[$k]) { $seen[$k] = 1; $script:found.Add(($d -replace '\\', '/')) } }
+    if ($AB_CHECK) { if (& $has $AB_CHECK) { & $add $AB_CHECK }; foreach ($f in $script:found) { "REPO $f" }; $global:LASTEXITCODE = 0; return }
+    if ($AB_REPO -and (& $has $Repo)) { & $add $Repo }
+    $h = $env:USERPROFILE
+    $bases = @("$h/source/repos", "$h/src", "$h/code", "$h/GitHub", "$h/Projects", "$h/dev", "$h/repos", "$h/git", "$h/workspace", $h,
+        'C:/src', 'C:/dev', 'C:/code', 'C:/work', 'C:/repos', 'C:/git', 'D:/src', 'D:/dev', 'D:/code', 'D:/work', 'D:/repos', 'D:/git', 'D:/')
+    $skip = @('node_modules', 'target', '.cache', 'AppData', 'worktrees', '.git', 'Windows', 'Program Files', 'Program Files (x86)', 'ProgramData', '$Recycle.Bin')
+    $n = 0
+    foreach ($b in $bases) {
+        if (-not (Test-Path -LiteralPath $b -PathType Container)) { continue }
+        $queue = [Collections.Generic.Queue[object]]::new(); $queue.Enqueue(@($b, 0))
+        while ($queue.Count -and $n -lt 400) {
+            $d, $depth = $queue.Dequeue()
+            if (Test-Path -LiteralPath (Join-Path $d '.git')) { $n++; if (& $has $d) { & $add $d }; continue }
+            if ($depth -ge 3) { continue }
+            foreach ($c in @(Get-ChildItem -LiteralPath $d -Directory -Force -ErrorAction SilentlyContinue)) {
+                if ($c.Name -in $skip -or ($c.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                $queue.Enqueue(@($c.FullName, ($depth + 1)))
+            }
+        }
+    }
+    $mine = @($script:found | Where-Object { (Split-Path -Leaf $_) -eq $AB_PROJECT }); $rest = @($script:found | Where-Object { (Split-Path -Leaf $_) -ne $AB_PROJECT })
+    foreach ($f in $mine + $rest) { "REPO $f" }
+    $global:LASTEXITCODE = 0
+}
+
 function Invoke-AbOp([string]$Op) {
     $map = @{ check = 'Op-Check'; doctor = 'Op-Doctor'; status = 'Op-Status'; sync_prep = 'Op-SyncPrep'; sync = 'Op-Sync'
         checkout_prep = 'Op-CheckoutPrep'; checkout_update = 'Op-CheckoutUpdate'
         job_start = 'Op-JobStart'; logs = 'Op-Logs'; wait = 'Op-Wait'; stop = 'Op-Stop'; ls = 'Op-Ls'; fetch_prep = 'Op-FetchPrep'
         rm_bundles = 'Op-RmBundles'; remove = 'Op-Remove'; locate = 'Op-Locate'; result = 'Op-Result'; clean_scan = 'Op-CleanScan'; sweep = 'Op-Sweep'; run = 'Op-Run'
-        exchange = 'Op-Exchange'; confirm = 'Op-Confirm' }
+        exchange = 'Op-Exchange'; confirm = 'Op-Confirm'; ping = 'Op-Ping'; locate_repo = 'Op-LocateRepo' }
     if (-not $map.ContainsKey($Op)) { Fail "unknown operation '$Op' (client and peer versions differ?)" }
     & $map[$Op]
     exit ([int]$LASTEXITCODE)

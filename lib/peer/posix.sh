@@ -107,6 +107,7 @@ ab_job_line() {
   local n=$1 wt jd line ahead f steps=""
   wt="$(wt_of "$n")"; jd="$(jd_of "$n")"
   line="job=$n state=$(ab_state "$n")"
+  [ "$line" != "job=$n state=running" ] || [ ! -e "$jd/queued" ] || line="job=$n state=queued"   # running, waiting for a slot (max_jobs)
   if wt_real "$n"; then
     ahead="$(git -C "$wt" rev-list --count "$(br_of "$n")..HEAD" 2>/dev/null)" || ahead='?'
     line="$line branch=$(git -C "$wt" branch --show-current) head=$(git -C "$wt" rev-parse --short HEAD) ahead=$ahead dirty=$(git -C "$wt" status --porcelain | wc -l | tr -d ' ')"
@@ -149,10 +150,37 @@ ab_machine_line() {
   for n in $(ab_job_names); do [ "$(ab_state "$n")" = running ] && running=$((running + 1)); done
   for f in "$bridge"/outbox/*/*.json; do out=$((out + 1)); done
   local rustc; rustc="$(ab_count rustc)"
+  # More of the machine, for status and pick: load averages, power, heat, GPU, the build disk, uptime, top processes
+  local l1=- l5=- l15=- ac=- bat=- thr=- gu=- gmu=- gmt=- bfree up=0 top bt
+  if [ "$os" = Darwin ]; then
+    read -r l1 l5 l15 <<< "$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}')"
+    bt="$(pmset -g batt 2>/dev/null)"
+    case $bt in *"'AC Power'"*) ac=1 ;; *"'Battery Power'"*) ac=0 ;; esac
+    bat="$(printf '%s' "$bt" | grep -oE '[0-9]+%' | head -1 | tr -d %)"; [ -n "$bat" ] || bat=-
+    thr="$(pmset -g therm 2>/dev/null | awk -F'= *' '/CPU_Speed_Limit/ { print ($2 + 0 < 100) ? 1 : 0; f = 1 } END { if (!f) print 0 }')"
+    up=$(( $(date +%s) - $(sysctl -n kern.boottime 2>/dev/null | sed -E 's/^[^0-9]*([0-9]+).*/\1/') ))
+    top="$(ps -Ao pcpu=,comm= -r 2>/dev/null | head -3 | awk '{ n = $2; sub(".*/", "", n); gsub(/[^A-Za-z0-9._-]/, "", n); printf "%s%s:%d", (NR > 1 ? "," : ""), n, $1 + 0.5 }')"
+  else
+    read -r l1 l5 l15 _ < /proc/loadavg 2>/dev/null
+    for bt in /sys/class/power_supply/*; do
+      case "$(cat "$bt/type" 2>/dev/null)" in Mains) [ "$(cat "$bt/online" 2>/dev/null)" = 1 ] && ac=1 || { [ "$ac" = 1 ] || ac=0; } ;; Battery) bat="$(cat "$bt/capacity" 2>/dev/null || echo -)" ;; esac
+    done
+    [ -e /sys/class/power_supply ] && [ "$ac" = - ] && [ "$bat" = - ] && ac=1   # a desktop: no battery, no supply listed
+    up="$(awk '{ printf "%d", $1 }' /proc/uptime 2>/dev/null)"
+    top="$(ps -eo pcpu=,comm= --sort=-pcpu 2>/dev/null | head -3 | awk '{ n = $2; gsub(/[^A-Za-z0-9._-]/, "", n); printf "%s%s:%d", (NR > 1 ? "," : ""), n, $1 + 0.5 }')"
+  fi
+  if command -v nvidia-smi > /dev/null 2>&1; then
+    read -r gu gmu gmt <<< "$(nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | awk -F', *' '{ printf "%d %.1f %.1f", $1, $2 / 1024, $3 / 1024 }')"
+    [ -n "$gu" ] || { gu=-; gmu=-; gmt=-; }
+  fi
+  bfree="$(mkdir -p "$(bd_root)" 2>/dev/null; df -Pk "$(bd_root)" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
   if [ "${cpu:-0}" -ge 70 ] || [ "${fp:-100}" -lt 15 ]; then load=heavy; elif [ "${cpu:-0}" -ge 20 ] || [ "$rustc" -gt 0 ]; then load=busy; else load=idle; fi
-  printf 'host=%s os=%s name=%s cpu_pct=%s cores=%s ram_total_gb=%s ram_free_gb=%s mem_free_pct=%s swap_used_gb=%s disk_free_gb=%s cargo=%s rustc=%s node=%s jobs_running=%s load=%s unread=%s outbox=%s\n' \
+  local sd slots=0 sp; sd="${TMPDIR:-/tmp}/agent-bridge-slots-$(id -u)"
+  for sp in "$sd"/*/pid; do kill -0 "$(cat "$sp" 2>/dev/null)" 2>/dev/null && slots=$((slots + 1)); done
+  printf 'host=%s os=%s name=%s cpu_pct=%s cores=%s ram_total_gb=%s ram_free_gb=%s mem_free_pct=%s swap_used_gb=%s disk_free_gb=%s cargo=%s rustc=%s node=%s jobs_running=%s load=%s unread=%s outbox=%s load1=%s load5=%s load15=%s ac=%s battery_pct=%s throttled=%s gpu_util=%s gpu_mem_used_gb=%s gpu_mem_total_gb=%s build_free_gb=%s uptime_h=%s max_jobs=%s slots_used=%s top=%s\n' \
     "$AB_PEER" "$( [ "$os" = Darwin ] && echo macos || echo linux )" "$hn" "$cpu" "$cores" "$ram_total" "$ram_free" "${fp:-?}" "$swap" \
-    "$disk" "$(ab_count cargo)" "$rustc" "$(ab_count node)" "$running" "$load" "$(ab_unread)" "$out"
+    "$disk" "$(ab_count cargo)" "$rustc" "$(ab_count node)" "$running" "$load" "$(ab_unread)" "$out" \
+    "${l1:--}" "${l5:--}" "${l15:--}" "$ac" "$bat" "${thr:--}" "$gu" "$gmu" "$gmt" "${bfree:--}" "$(( ${up:-0} / 3600 ))" "${AB_MAX_JOBS:--}" "$slots" "${top:--}"
 }
 ab_who_lines() {
   local f now jq; now="$(date +%s)"
@@ -220,7 +248,7 @@ op_job_start() {
     ab_q job_name "$name"; ab_q job_origin "$pfx"; ab_q job_peer "$AB_PEER"; ab_q job_wt "$wt"; ab_q job_build "$(bd_of "$name")"
     ab_q job_bridge "$bridge"; ab_q job_bg "$AB_BG"; ab_q job_session "$AB_SESSION"; ab_q job_reply_to "${AB_REPLY_TO:-}"
     ab_q job_fail_fast "$AB_FAIL_FAST"; ab_q job_shell "$(ab_login_shell)"; ab_q job_back_ssh "${AB_BACK_SSH:-}"
-    ab_q job_back_recv "${AB_BACK_RECV:-}"
+    ab_q job_back_recv "${AB_BACK_RECV:-}"; ab_q job_task "${AB_TASK:-}"; ab_q job_max "${AB_MAX_JOBS:-}"
   } > "$jd/job.env"
   {
     printf 'export AGENT_BRIDGE_JOB=%q AGENT_BRIDGE_BUILD_DIR=%q\n' "bridge-$pfx-$name" "$(bd_of "$name")"
@@ -484,7 +512,21 @@ op_stop() {
   kill -TERM $pids 2>/dev/null; sleep 2; kill -KILL $pids 2>/dev/null
   echo 143 > "$jd/exit"
   echo "[$AB_PEER job $name] stopped by agent-bridge stop at $(date '+%Y-%m-%d %H:%M:%S')" >> "$jd/log.txt"
+  ab_stop_event "$jd"
   echo "Stopped job '$name' and its processes."
+}
+# A stopped job that works for a task: its task fails (exit 143), so the creator's task wait ends; into the outbox
+ab_stop_event() {
+  local task origin session id out
+  task="$(sed -n "s/^job_task=//p" "$1/job.env" | tr -d "'")"; [[ $task =~ ^[A-Za-z0-9-]+$ ]] || return 0
+  origin="$(sed -n "s/^job_origin=//p" "$1/job.env" | tr -d "'")"; session="$(sed -n "s/^job_session=//p" "$1/job.env" | tr -d "'")"
+  js() { printf '%s' "$1" | awk 'BEGIN { ORS = ""; printf "\"" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); if (NR > 1) printf "\\n"; printf "%s", $0 } END { printf "\"" }'; }
+  id="$(date +%Y%m%dT%H%M%S)-$AB_PEER-$(printf '%04x' $(( RANDOM * 2 + RANDOM % 2 )))"
+  out="$bridge/outbox/$origin"; mkdir -p "$out"
+  printf '{"protocol": "agent-bridge/2", "id": %s, "from": %s, "from_host": %s, "to": %s, "kind": "task", "task": %s, "thread": %s, "reply_to": %s, "seq": 99999, "created_at": %s, "created_epoch": %s, "subject": %s, "body": %s, "data": {"event": "failed", "exit": 143, "pct": 100, "job": %s}}\n' \
+    "$(js "$id")" "$(js "$AB_PEER/job-$name")" "$(js "$(hostname -s 2>/dev/null || hostname)")" "$(js "$origin/$session")" "$(js "$task")" "$(js "$task")" "$(js "$task")" \
+    "$(js "$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/')")" "$(date +%s)" "$(js "$AB_PEER job $name: stopped")" "$(js "Job $name on $AB_PEER was stopped (agent-bridge stop): exit 143.")" "$(js "$name")" \
+    > "$out/.tmp-$id" && mv -f "$out/.tmp-$id" "$out/$id.json"
 }
 
 op_ls() {
@@ -606,9 +648,49 @@ op_confirm() {
   return 0
 }
 
+# The link answers: who and what this machine is, and how busy, cheaply (no repo needed)
+op_ping() {
+  local up=0 load cores
+  if [ "$os" = Darwin ]; then
+    up=$(( $(date +%s) - $(sysctl -n kern.boottime 2>/dev/null | sed -E 's/^[^0-9]*([0-9]+).*/\1/') ))
+    load="$(sysctl -n vm.loadavg 2>/dev/null | awk '{ print $2 }')"; cores="$(sysctl -n hw.ncpu)"
+  else
+    up="$(awk '{ printf "%d", $1 }' /proc/uptime 2>/dev/null)"; load="$(awk '{ print $1 }' /proc/loadavg 2>/dev/null)"
+    cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
+  fi
+  printf 'PONG=1\nEPOCH=%s\nOS=%s\nHOST=%s\nUSER=%s\nUPTIME_S=%s\nLOAD1=%s\nCORES=%s\nREPO_OK=%s\n' "$(date +%s)" \
+    "$( [ "$os" = Darwin ] && echo macos || echo linux )" "$(hostname -s 2>/dev/null || hostname)" "$USER" "${up:-0}" "${load:-?}" "${cores:-?}" \
+    "$( [ -n "${AB_REPO:-}" ] && { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; } && echo 1 || echo 0)"
+}
+
+# Where this project's clone is on this machine: repos that hold its first commit, the configured one first, then
+# the usual source folders (three levels down; worktrees, dependency and system folders skipped). AB_CHECK=<path>
+# checks just that one.
+op_locate_repo() {
+  local root="${AB_ROOT_COMMIT:-}" d g seen=" " n=0 base
+  [[ $root =~ ^[0-9a-f]{40,64}$ ]] || ab_fail "locate_repo needs the project's first commit"
+  ab_has_root() { { [ -d "$1/.git" ] || [ -f "$1/.git" ]; } && git -C "$1" cat-file -e "$root^{commit}" 2>/dev/null; }
+  ab_found() { local r; r="$(cd "$1" 2>/dev/null && pwd -P)" || return 0; case $seen in *" $r "*) return 0 ;; esac; seen+="$r "; echo "REPO $1"; }
+  if [ -n "${AB_CHECK:-}" ]; then d="$(ab_expand "$AB_CHECK")"; ab_has_root "$d" && ab_found "$d"; return 0; fi
+  { [ -n "${AB_REPO:-}" ] && ab_has_root "$repo" && ab_found "$repo"
+  for base in "$HOME/src" "$HOME/code" "$HOME/GitHub" "$HOME/github" "$HOME/Projects" "$HOME/projects" "$HOME/dev" "$HOME/Developer" \
+      "$HOME/work" "$HOME/repos" "$HOME/git" "$HOME/source" "$HOME/workspace" "$HOME"; do
+    [ -d "$base" ] || continue
+    while IFS= read -r g; do
+      d="${g%/.git}"
+      case $d in */.claude/worktrees/*) continue ;; esac
+      n=$((n + 1)); (( n > 400 )) && break
+      ab_has_root "$d" && ab_found "$d"
+    done < <(find "$base" -maxdepth 3 \( -name node_modules -o -name target -o -name .cache -o -name Library -o -name .Trash \
+               -o -name Documents -o -name Desktop -o -name Downloads -o -name Pictures -o -name Movies -o -name Music -o -name worktrees \) -prune \
+               -o -name .git -print 2>/dev/null)
+  done; } | awk -v p="$AB_PROJECT" '{ n = split($2, x, "/"); if (x[n] == p) print; else rest[++m] = $0 } END { for (i = 1; i <= m; i++) print rest[i] }'
+  return 0
+}
+
 ab_op() {
   case $1 in
-    check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm)
+    check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm|ping|locate_repo)
       "op_$1" ;;
     *) ab_fail "unknown operation '$1' (client and peer versions differ?)" ;;
   esac

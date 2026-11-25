@@ -1,0 +1,766 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
+# agent-bridge: find other machines on the LAN and pair with them (macOS/Linux; lib/pair/pair.ps1 is the Windows
+# twin, and the two interoperate). bin/agent-bridge hands these commands over; they work outside any repository:
+#
+#   discover [--seconds N] [--json]           machines running agent-bridge on the LAN: those pairing now and those
+#                                             advertising (advertise --install), with whether they're paired here
+#   pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S]
+#                                             pair with a machine that runs `pair` at the same time: both screens
+#                                             show the same 6-digit code; the owner confirms it on each, and only
+#                                             then is anything written (see below)
+#   pair --bg [<peer>] [options]              the same in the background, for an agent session; then
+#   pair --status | --confirm <code> | --cancel
+#                                             --confirm takes the code the owner reads off the OTHER machine's screen
+#   unpair <peer> [--yes]                     remove what pairing wrote here for <peer>
+#   advertise --install | --uninstall | --status | --run
+#                                             keep announcing this machine (name, OS, addresses, host key) so paired
+#                                             peers find it after an address change; opt-in, the owner's decision
+#   fleet init | join | show | status | leave | accept on|off [--network CIDR]
+#                                             a fleet key: machines that hold the same key pair without the code (the
+#                                             key proves it), and with "accept on" and advertise running, a machine
+#                                             answers a fleet member's `pair --fleet` by itself (zero-touch joins)
+#   pair --fleet [--timeout S]                pair with every fleet member that accepts joins (fleet key needed)
+#
+# Pairing, step by step (commit, then reveal, so nothing on the network can make the codes match by trying):
+#   1. each side announces "<self>" in _agent-bridge-pair._tcp and picks the other (named, or the only one there);
+#   2. it makes its key for that peer (~/.ssh/agent_bridge_<peer>_ed25519) and announces "<self>_c": its name, OS,
+#      user, mDNS host, addresses, host key (hk, or "-" with --no-accept), client key (ck) and c = SHA-256 of all of
+#      that and a random nonce;
+#   3. once it has seen the other's commitment, it reveals the nonce in "<self>_r", and checks the other's reveal
+#      against the commitment it saw first;
+#   4. code = SHA-256 over both sides' fields and nonces, as 6 digits. The owner compares the two screens;
+#   5. after the owner's yes, each side writes only its own files: the peer's host key pinned under bridge-<peer>
+#      in known_hosts, a "Host bridge-<peer>" block in ~/.ssh/config, the peer in peers.json, and (unless
+#      --no-accept) the peer's client key in authorized_keys as from="<its addresses or --network>",restrict; the
+#      sshd allow list gets the peer's addresses through setup/enable-ssh-<os>.sh --add (sudo, the owner's password).
+# With a fleet key on both sides (the same one), each also announces "<self>_m": an HMAC-SHA256 of both sides' fields
+# and nonces under the fleet key. When both check out, no code is needed: the key is the owner's earlier yes. The
+# key itself never travels, and only its id (a hash) is announced.
+# Nothing in the announcements is secret; a project, path or token is never in them.
+set -uo pipefail
+export LC_ALL=C   # byte order for comparisons and sorting: the code must be computed the same on every machine
+shopt -s nullglob
+
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
+plugin="$(cd "$(dirname "$src")/../.." && pwd)"
+. "$plugin/lib/discovery/dnssd.sh"
+
+die() { echo "agent-bridge: $*" >&2; exit 2; }
+say() { echo "agent-bridge: $*" >&2; }
+jq="$(command -v jq || true)"; [ -n "$jq" ] || { [ -x /usr/bin/jq ] && jq=/usr/bin/jq; } || true
+[ -n "$jq" ] || die "jq is needed (macOS 15+ ships /usr/bin/jq; on Linux install it with your package manager)"
+
+PT=_agent-bridge-pair._tcp   # pairing announcements (only while pairing)
+AT=_agent-bridge._tcp        # presence (advertise)
+PROTO=agent-bridge-pair/1
+user_cfg="${AGENT_BRIDGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/peers.json}"
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/agent-bridge"
+ssh_dir="${AGENT_BRIDGE_SSH_DIR:-$HOME/.ssh}"
+CFG='{}'
+if [ -f "$user_cfg" ]; then CFG="$("$jq" -e 'if type == "object" then . else error("not an object") end' "$user_cfg" 2>/dev/null)" || die "$user_cfg isn't a JSON object (check it with: jq . '$user_cfg')"; fi
+cfg() { "$jq" -r "$1 // empty" <<< "$CFG"; }
+self="${AGENT_BRIDGE_SELF:-$(cfg .self)}"
+[ -n "$self" ] || self="$(hostname -s 2>/dev/null | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-\n' '-' | sed 's/^-*//' | cut -c1-24)"
+[[ $self =~ ^[a-z0-9][a-z0-9-]{0,23}$ ]] || die "this machine's name '$self' must be lowercase letters, digits and dashes (set \"self\" in $user_cfg)"
+
+case "$(uname -s)" in Darwin) my_os=macos ;; Linux) my_os=linux ;; *) die "pair.sh runs on macOS and Linux (Windows: bin/agent-bridge.ps1)" ;; esac
+my_user="${AGENT_BRIDGE_USER:-${USER:-$(id -un)}}"
+my_host="${DS_HOST:-$(ds_host)}"
+my_ips() {
+  if [ -n "${AGENT_BRIDGE_MY_IPS:-}" ]; then printf '%s' "$AGENT_BRIDGE_MY_IPS"; return; fi
+  # LAN addresses, private ranges first, as many as fit in one TXT entry (container bridges and the like come last)
+  { if command -v ifconfig >/dev/null 2>&1; then ifconfig 2>/dev/null | awk '$1 == "inet" { sub("addr:", "", $2); print $2 }'
+    else ip -4 -o addr show 2>/dev/null | awk '{ sub("/.*", "", $4); print $4 }'; fi; } | grep -vE '^(127|169\.254)\.' \
+    | awk '{ k = ($0 ~ /^(192\.168|10)\./) ? 0 : ($0 ~ /^172\.(1[7-9]|2[0-9]|3[01])\./ ? 2 : 1); print k, $0 }' | sort -s -k1,1n | cut -d' ' -f2 \
+    | awk '{ if (length(s) + length($0) + 1 > 200) exit; s = (s == "" ? $0 : s "," $0) } END { print s }'
+}
+host_key_file="${AGENT_BRIDGE_HOST_KEY:-/etc/ssh/ssh_host_ed25519_key.pub}"
+is_tty() { [ -t 0 ] && [ -r /dev/tty ]; }
+
+# --- Small helpers ---
+sha256() { # SHA-256 hex of stdin
+  if command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 -r | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 | cut -d' ' -f1
+  else sha256sum | cut -d' ' -f1; fi
+}
+rand_hex() { # <bytes>
+  if command -v openssl >/dev/null 2>&1; then openssl rand -hex "$1"; else od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; fi
+}
+valid_ipv4() { [[ ${1:-} =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1; local IFS=. o; for o in $1; do (( 10#$o <= 255 )) || return 1; done; }
+valid_cidr() { [[ ${1:-} =~ ^([0-9.]+)(/([0-9]|[12][0-9]|3[0-2]))?$ ]] && valid_ipv4 "${BASH_REMATCH[1]}"; }
+valid_list() { local x ok=1; IFS=, read -ra xs <<< "$2"; (( ${#xs[@]} )) || return 1; for x in "${xs[@]}"; do "$1" "$x" || ok=0; done; (( ok )); }
+valid_key() { [[ ${1:-} =~ ^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}=*$ ]]; }   # an ssh-ed25519 public key's base64
+valid_name() { [[ ${1:-} =~ ^[a-z0-9][a-z0-9-]{0,23}$ ]]; }
+fp_of() { printf 'ssh-ed25519 %s\n' "$1" | ssh-keygen -lf - 2>/dev/null | awk '{ print $2 }'; }
+write_atomic() { local t="$1.tmp-$$"; cat > "$t" && chmod "${2:-600}" "$t" && mv -f "$t" "$1"; }
+
+# The fields one side announces, in a fixed order: the commitment covers them, and the code covers both sides'
+side_str() { printf 'name=%s;os=%s;user=%s;host=%s;ip=%s;hk=%s;ck=%s;n=%s' "$@"; }
+commit_of() { printf '%s commit %s' "$PROTO" "$1" | sha256; }
+code_of() { # <side a> <side b>: the 6-digit code (sides in name order, so both machines compute the same)
+  local a=$1 b=$2 h
+  if [[ "$b" < "$a" ]]; then a=$2; b=$1; fi
+  h="$(printf '%s code %s %s' "$PROTO" "$a" "$b" | sha256)"
+  printf '%06d' $(( 16#${h:0:5} % 1000000 ))
+}
+show_code() { printf '%s %s' "${1:0:3}" "${1:3:3}"; }
+
+# --- The fleet key: 32 random bytes, kept as hex in a file only the user can read ---
+fleet_file="${AGENT_BRIDGE_FLEET_KEY:-$(dirname "$user_cfg")/fleet.key}"
+fleet_log="$cache_dir/fleet.log"
+fleet_hex() { [ -r "$fleet_file" ] || return 1; local k; k="$(tr -dc '0-9a-f' < "$fleet_file")"; [ ${#k} = 64 ] || return 1; printf '%s' "$k"; }
+fleet_id() { printf 'agent-bridge-fleet/1 id %s' "$1" | sha256 | cut -c1-12; }
+fleet_fmt() { printf '%s' "$1" | sed -E 's/(.{8})/\1-/g; s/-$//'; }
+flog() { mkdir -p "$cache_dir"; printf '%s %s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$*" >> "$fleet_log"; }
+# HMAC-SHA256 (hex) of stdin under the hex key $1. Built from sha256 here, so the key is never on a command line
+hmac_hex() {
+  local k=$1 i b ip="" op="" inner
+  for (( i = 0; i < 64; i++ )); do
+    if (( i < ${#k} / 2 )); then b=$(( 16#${k:i*2:2} )); else b=0; fi
+    ip+="$(printf '\\x%02x' $(( b ^ 0x36 )))"; op+="$(printf '\\x%02x' $(( b ^ 0x5c )))"
+  done
+  inner="$( { printf "$ip"; cat; } | sha256)"
+  { printf "$op"; printf "$(printf '%s' "$inner" | sed -E 's/(..)/\\x\1/g')"; } | sha256
+}
+mac_of() { # <key> <signer name> <side a> <side b>
+  local a=$3 b=$4
+  if [[ "$b" < "$a" ]]; then a=$4; b=$3; fi
+  printf '%s mac %s %s %s' "$PROTO" "$2" "$a" "$b" | hmac_hex "$1"
+}
+cfg_fleet() { "$jq" -r ".fleet.$1 // empty" <<< "$CFG"; }
+
+do_fleet() {
+  local sub="${1:-status}"; shift || true
+  case $sub in
+    init)
+      [ "${1:-}" = --force ] || [ ! -e "$fleet_file" ] || die "this machine already has a fleet key ($fleet_file): fleet show prints it; fleet init --force makes a new one (every machine must then join again)"
+      mkdir -p "$(dirname "$fleet_file")"
+      ( umask 077; rand_hex 32 > "$fleet_file" ); chmod 600 "$fleet_file"
+      local k; k="$(fleet_hex)" || die "couldn't write $fleet_file"
+      echo "New fleet key (id $(fleet_id "$k")), kept in $fleet_file:"
+      echo; echo "  $(fleet_fmt "$k")"; echo
+      echo "On each machine that should join: agent-bridge fleet join (it asks for this key; paste it there, never in a"
+      echo "chat, message or command line). Anyone with the key can pair with machines that accept fleet joins."
+      flog "fleet init: id $(fleet_id "$k")" ;;
+    join)
+      local k=""
+      if is_tty; then printf 'Fleet key (from agent-bridge fleet show on a machine in the fleet): ' > /dev/tty; IFS= read -rs k < /dev/tty; echo > /dev/tty
+      else IFS= read -r k || true; fi
+      k="$(printf '%s' "$k" | tr 'A-F' 'a-f' | tr -dc '0-9a-f')"
+      [ ${#k} = 64 ] || die "that isn't a fleet key (64 hex digits, dashes optional)"
+      mkdir -p "$(dirname "$fleet_file")"
+      ( umask 077; printf '%s\n' "$k" > "$fleet_file" ); chmod 600 "$fleet_file"
+      echo "Joined fleet $(fleet_id "$k"). Pair with the others: agent-bridge pair --fleet (machines that accept joins), or pair as usual."
+      flog "fleet join: id $(fleet_id "$k")" ;;
+    show)
+      local k; k="$(fleet_hex)" || die "no fleet key here (agent-bridge fleet init, or fleet join)"
+      echo "Fleet key (id $(fleet_id "$k")). It is a secret: type or paste it only into 'agent-bridge fleet join'."
+      echo "  $(fleet_fmt "$k")" ;;
+    status)
+      local k
+      if k="$(fleet_hex)"; then echo "fleet: $(fleet_id "$k") ($fleet_file)"; else echo "fleet: none (agent-bridge fleet init, or fleet join)"; fi
+      echo "accept joins: $( [ "$(cfg_fleet accept)" = true ] && echo "on (while advertise runs), from ${AGENT_BRIDGE_FLEET_NET:-$(cfg_fleet network)}" || echo off)"
+      [ -f "$fleet_log" ] && { echo "--- recent (fleet.log)"; tail -5 "$fleet_log"; }
+      true ;;
+    leave) rm -f "$fleet_file"; echo "Left the fleet (the key is removed here). Pairings made stay; unpair them one by one if needed."; flog "fleet leave" ;;
+    accept)
+      local on="${1:-}" net=""; shift || true
+      while (( $# )); do case $1 in --network) net="${2:?}"; valid_list valid_cidr "$net" || die "--network takes IPv4 networks or addresses, comma-separated"; shift 2 ;; *) die "fleet accept on|off [--network CIDR[,...]]" ;; esac; done
+      case $on in on|off) ;; *) die "fleet accept on|off [--network CIDR[,...]]" ;; esac
+      mkdir -p "$(dirname "$user_cfg")"; [ -f "$user_cfg" ] && backup_once "$user_cfg"
+      "$jq" --arg on "$on" --arg net "$net" '.fleet.accept = ($on == "on") | if $net != "" then .fleet.network = $net else . end' <<< "$CFG" | write_atomic "$user_cfg" 600
+      CFG="$(cat "$user_cfg")"
+      if [ "$on" = on ]; then
+        [ -n "$(cfg_fleet network)" ] || echo "Note: without --network, a joining machine is let in from its own addresses, which sshd here must already allow; with --network the fleet's network (which sshd must allow: setup/enable-ssh-$my_os.sh --add <network> $my_user)."
+        echo "Fleet joins: on, while 'agent-bridge advertise' runs (advertise --install keeps it running)."
+      else echo "Fleet joins: off."; fi
+      flog "fleet accept $on${net:+ network $net}" ;;
+    *) die "fleet init | join | show | status | leave | accept on|off [--network CIDR]" ;;
+  esac
+}
+
+# --- What pairing writes, and unpair removes (this machine only) ---
+kh_file() { printf '%s/known_hosts' "$ssh_dir"; }
+ak_file() { printf '%s/authorized_keys' "$ssh_dir"; }
+sc_file() { printf '%s/config' "$ssh_dir"; }
+key_file() { printf '%s/agent_bridge_%s_ed25519' "$ssh_dir" "$1"; }
+backup_once() { [ -s "$1" ] && [ ! -f "$1.agent-bridge.bak" ] && cp -p "$1" "$1.agent-bridge.bak"; true; }
+
+kh_set() { # <peer> <hk>: pin the host key under the alias bridge-<peer> (replacing an earlier pin for that alias)
+  local f; f="$(kh_file)"; touch "$f"
+  { awk -v a="bridge-$1" '$1 != a' "$f"; printf 'bridge-%s ssh-ed25519 %s\n' "$1" "$2"; } | write_atomic "$f" 644
+}
+kh_rm() { local f; f="$(kh_file)"; [ -f "$f" ] || return 0; awk -v a="bridge-$1" '$1 != a' "$f" | write_atomic "$f" 644; }
+
+sc_block() { # <peer> <user> <host>
+  cat <<EOF
+# agent-bridge:$1 begin (written by agent-bridge pair; agent-bridge unpair $1 removes it)
+Host bridge-$1
+  HostName $3
+  HostKeyAlias bridge-$1
+  User $2
+  IdentityFile "$(key_file "$1")"
+  IdentitiesOnly yes
+  StrictHostKeyChecking yes
+  ForwardAgent no
+  ForwardX11 no
+  ClearAllForwardings yes
+# agent-bridge:$1 end
+EOF
+}
+sc_strip() { awk -v b="# agent-bridge:$1 begin" -v e="# agent-bridge:$1 end" 'index($0, b) == 1 { skip = 1; next } skip && index($0, e) == 1 { skip = 0; next } !skip' "$2"; }
+sc_set() { # <peer> <user> <host>: the block goes before the first Host/Match line, so the global options above stay global
+  local f; f="$(sc_file)"; touch "$f"; backup_once "$f"
+  sc_strip "$1" "$f" > "$f.strip-$$"
+  sc_block "$@" > "$f.block-$$"
+  awk -v bf="$f.block-$$" 'BEGIN { while ((getline l < bf) > 0) blk = blk l "\n" }
+    !done && $1 ~ /^([Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])$/ { printf "%s\n", blk; done = 1 }
+    { print } END { if (!done) { if (NR) print ""; printf "%s", blk } }' "$f.strip-$$" | write_atomic "$f" 600
+  rm -f "$f.strip-$$" "$f.block-$$"
+}
+sc_rm() { local f; f="$(sc_file)"; [ -f "$f" ] || return 0; sc_strip "$1" "$f" | write_atomic "$f" 600; }
+
+ak_tag() { printf 'agent-bridge %s to %s' "$1" "$self"; }
+ak_set() { # <peer> <ck> <from>
+  local f tag; f="$(ak_file)"; tag="$(ak_tag "$1")"; touch "$f"; backup_once "$f"
+  { awk -v k="$2" -v t=" $tag" 'index($0, k) == 0 && substr($0, length($0) - length(t) + 1) != t' "$f"
+    printf 'from="%s",restrict ssh-ed25519 %s %s\n' "$3" "$2" "$tag"; } | write_atomic "$f" 600
+}
+ak_rm() { local f t; f="$(ak_file)"; [ -f "$f" ] || return 0; t=" $(ak_tag "$1")"; awk -v t="$t" 'substr($0, length($0) - length(t) + 1) != t' "$f" | write_atomic "$f" 600; }
+
+cfg_set_peer() { # <peer> <os> <host> <ips> <back_ssh or ""> <allowed_from or "">
+  mkdir -p "$(dirname "$user_cfg")"
+  [ ! -f "$user_cfg" ] || CFG="$(cat "$user_cfg")"   # what's there now (another command may have changed it meanwhile)
+  [ -f "$user_cfg" ] && backup_once "$user_cfg"
+  "$jq" --arg self "$self" --arg p "$1" --arg os "$2" --arg host "$3" --arg ips "$4" --arg back "$5" --arg af "$6" '
+    .self //= $self
+    | .peers[$p] = ((.peers[$p] // {}) * ({ssh: ("bridge-" + $p), os: $os, name: $host, addresses: ($ips | split(","))}
+        + (if $back != "" then {back_ssh: $back} else {} end)
+        + (if $af != "" then {allowed_from: ($af | split(","))} else {} end)))' <<< "$CFG" | write_atomic "$user_cfg" 600
+  CFG="$(cat "$user_cfg")"
+}
+cfg_rm_peer() {
+  [ -f "$user_cfg" ] || return 0
+  CFG="$(cat "$user_cfg")"
+  "$jq" --arg p "$1" 'del(.peers[$p]) | if .default_peer == $p then del(.default_peer) else . end' <<< "$CFG" | write_atomic "$user_cfg" 600
+  CFG="$(cat "$user_cfg")"
+}
+
+# sshd must let the peer in from its addresses: setup/enable-ssh-<os>.sh --add (needs sudo, so the owner's password)
+sshd_allows() { # <from list>: the drop-in's AllowUsers already has <user>@<each>
+  local d=/etc/ssh/sshd_config.d/010-agent-bridge.conf x
+  [ -r "$d" ] || return 1
+  IFS=, read -ra xs <<< "$1"
+  for x in "${xs[@]}"; do awk -v e="$my_user@$x" '$1 == "AllowUsers" { for (i = 2; i <= NF; i++) if ($i == e) f = 1 } END { exit !f }' "$d" || return 1; done
+}
+sshd_allow() { # <from list>; prints one line: what happened
+  local s="$plugin/setup/enable-ssh-$my_os.sh"
+  if [ "${AGENT_BRIDGE_PAIR_SSHD:-}" = skip ]; then echo "sshd: left as it is (AGENT_BRIDGE_PAIR_SSHD=skip)"; return 0; fi
+  if sshd_allows "$1"; then echo "sshd: already allows $my_user from $1"; return 0; fi
+  if is_tty && [ -z "${PAIR_BG:-}" ]; then
+    echo "sshd must allow $my_user from $1: running sudo $s --add $1 $my_user (your password)"
+    if sudo "$s" --add "$1" "$my_user" >&2; then echo "sshd: allows $my_user from $1"; return 0; fi
+  elif sudo -n "$s" --add "$1" "$my_user" >/dev/null 2>&1; then echo "sshd: allows $my_user from $1"; return 0; fi
+  echo "sshd: NOT updated. The owner runs, on this machine: sudo '$s' --add $1 $my_user"
+  return 1
+}
+
+# --- discover ---
+do_discover() {
+  local secs=4 json="" raw_p raw_a wp wa line inst name os host ip hk paired pin
+  while (( $# )); do case $1 in --seconds) secs="${2:?}"; shift 2 ;; --json) json=1; shift ;; --porcelain) json=porcelain; shift ;; *) die "discover [--seconds N] [--json]" ;; esac; done
+  [[ $secs =~ ^[0-9]+$ ]] || die "--seconds takes a number"
+  ds_backend >/dev/null || exit 2
+  raw_p="$(mktemp "${TMPDIR:-/tmp}/ab-disc.XXXXXX")"; raw_a="$(mktemp "${TMPDIR:-/tmp}/ab-disc.XXXXXX")"
+  wp="$(ds_watch "$PT" "$raw_p")"; wa="$(ds_watch "$AT" "$raw_a")"
+  sleep "$secs"; ds_unpublish "$wp"; ds_unpublish "$wa"
+  { ds_list "$raw_a" | sed 's/^/advertising\t/'; ds_list "$raw_p" | awk -F'\t' '$1 !~ /_/' | sed 's/^/pairing\t/'; } > "$raw_a.all"
+  rm -f "$raw_p" "$raw_a"
+  [ -z "$json" ] || [ "$json" = porcelain ] || printf '['
+  local first=1 seen=" "
+  while IFS= read -r line; do
+    local mode="${line%%$'\t'*}" rec="${line#*$'\t'}"
+    inst="${rec%%$'\t'*}"; name="$(ds_get "$rec" name)"
+    [ "$name" = "$inst" ] && valid_name "$name" && [ "$name" != "$self" ] || continue
+    case $seen in *" $name "*) continue ;; esac; seen+="$name "
+    os="$(ds_get "$rec" os)"; host="$(ds_get "$rec" host)"; ip="$(ds_get "$rec" ip)"; hk="$(ds_get "$rec" hk)"
+    paired=no; pin=""
+    if "$jq" -e --arg p "$name" '.peers[$p]' <<< "$CFG" >/dev/null 2>&1; then
+      paired=yes
+      pin="$(ssh-keygen -F "bridge-$name" -f "$(kh_file)" 2>/dev/null | awk '$2 == "ssh-ed25519" { print $3; exit }')"
+      if [ -n "$hk" ] && valid_key "$hk" && [ -n "$pin" ] && [ "$pin" != "$hk" ]; then paired="yes, HOST KEY DIFFERS from the pinned one"; fi
+    fi
+    if [ "$json" = porcelain ]; then printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$mode" "$os" "$host" "$ip" "${paired%%,*}"
+    elif [ -n "$json" ]; then
+      (( first )) || printf ','; first=0
+      "$jq" -cn --arg n "$name" --arg m "$mode" --arg os "$os" --arg h "$host" --arg ip "$ip" --arg p "$paired" --arg fp "$( [ -n "$hk" ] && valid_key "$hk" && fp_of "$hk")" \
+        '{name: $n, mode: $m, os: $os, host: $h, addresses: ($ip | split(",") | map(select(. != ""))), paired: $p, host_key: $fp}'
+    else
+      printf '%-16s %-11s os=%-7s host=%s ip=%s paired=%s%s\n' "$name" "$mode" "${os:-?}" "${host:-?}" "${ip:-?}" "$paired" "$( [ -n "$hk" ] && valid_key "$hk" && printf ' host_key=%s' "$(fp_of "$hk")")"
+    fi
+  done < "$raw_a.all"
+  rm -f "$raw_a.all"
+  [ -z "$json" ] || [ "$json" = porcelain ] || echo ']'
+  [ -n "$json" ] || [ "$seen" != " " ] || echo "No other agent-bridge machine is pairing or advertising on this LAN (looked for ${secs}s)."
+  return 0
+}
+
+# lookup <peer> <alias>: the addresses <peer> announces, but only when its host key is the one pinned under <alias>
+do_lookup() {
+  local p=$1 alias=${2:-bridge-$1} pin raw w line hk
+  valid_name "$p" || exit 2
+  pin="$(ssh-keygen -F "$alias" -f "$(kh_file)" 2>/dev/null | awk '$2 == "ssh-ed25519" { print $3; exit }')"
+  [ -n "$pin" ] || exit 1
+  ds_backend >/dev/null 2>&1 || exit 1
+  raw="$(mktemp "${TMPDIR:-/tmp}/ab-look.XXXXXX")"
+  w="$(ds_watch "$AT" "$raw")"; sleep "${AGENT_BRIDGE_LOOKUP_SECONDS:-3}"; ds_unpublish "$w"
+  line="$(ds_list "$raw" | awk -F'\t' -v p="$p" '$1 == p' | tail -1)"; rm -f "$raw"
+  [ -n "$line" ] || exit 1
+  hk="$(ds_get "$line" hk)"
+  [ "$hk" = "$pin" ] || { say "$p announces a host key that isn't the pinned one: ignored"; exit 1; }
+  ds_get "$line" ip | tr ',' '\n' | while read -r a; do valid_ipv4 "$a" && echo "$a"; done
+}
+
+# --- pair ---
+state_dir="$cache_dir/pair"
+st_file="$state_dir/state"
+pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --status | --confirm <code> | --cancel"; }
+worker_alive() { [ -f "$state_dir/pid" ] && kill -0 "$(cat "$state_dir/pid")" 2>/dev/null; }
+
+do_pair() {
+  local peer="" network="" accept=1 timeout=300 bg="" worker="" fleet="" fleet_only="" a=("$@")
+  while (( $# )); do
+    case $1 in
+      --status) [ -f "$st_file" ] || { echo "No pairing has run on this machine."; exit 0; }
+        cat "$st_file"; worker_alive || echo "(not running)"; [ -f "$state_dir/log" ] && { echo "--- log"; tail -15 "$state_dir/log"; }; exit 0 ;;
+      --confirm) local c="${2:-}"; c="${c// /}"
+        [[ $c =~ ^[0-9]{6}$ ]] || die "--confirm takes the 6-digit code shown on the OTHER machine"
+        worker_alive || die "no pairing is waiting here (agent-bridge pair --status)"
+        printf '%s\n' "$c" > "$state_dir/confirm"
+        local _i; for _i in $(seq 1 30); do sleep 1; grep -qE '^phase=(applying|applied|done|failed)' "$st_file" 2>/dev/null && break; done
+        cat "$st_file"; exit 0 ;;
+      --cancel) worker_alive || { echo "No pairing is running."; exit 0; }; touch "$state_dir/cancel"; echo "Cancelling."; exit 0 ;;
+      --network) network="${2:?--network takes CIDR[,...]}"; valid_list valid_cidr "$network" || die "--network takes IPv4 networks or addresses, comma-separated: '$network'"; shift 2 ;;
+      --no-accept) accept=""; shift ;;
+      --timeout) timeout="${2:?}"; [[ $timeout =~ ^[0-9]+$ ]] || die "--timeout takes seconds"; shift 2 ;;
+      --bg) bg=1; shift ;;
+      --worker) worker=1; shift ;;
+      --fleet) fleet=1; shift ;;
+      --fleet-only) fleet_only=1; shift ;;
+      -*) pair_usage ;;
+      *) [ -z "$peer" ] || pair_usage; peer="$1"; shift ;;
+    esac
+  done
+  [ -z "$peer" ] || valid_name "$peer" || die "a peer name is lowercase letters, digits and dashes (up to 24): '$peer'"
+  [ "$peer" != "$self" ] || die "that's this machine's own name ($self)"
+  mkdir -p "$state_dir"; chmod 700 "$state_dir" 2>/dev/null
+  if [ -n "$fleet" ]; then pair_fleet "$timeout"; return; fi
+  if [ -n "$bg" ]; then
+    worker_alive && die "a pairing is already running here (agent-bridge pair --status, or --cancel)"
+    rm -f "$state_dir/confirm" "$state_dir/cancel" "$st_file"
+    local w=() x; for x in "${a[@]}"; do [ "$x" = --bg ] || w+=("$x"); done
+    PAIR_BG=1 nohup bash "$src" pair --worker ${w[@]+"${w[@]}"} </dev/null > "$state_dir/log" 2>&1 &
+    echo $! > "$state_dir/pid"
+    local _i; for _i in $(seq 1 60); do sleep 1; grep -qE '^phase=(code|failed)' "$st_file" 2>/dev/null && break; done
+    cat "$st_file" 2>/dev/null
+    grep -q '^phase=code' "$st_file" 2>/dev/null && echo "Ask the owner for the code the OTHER machine shows (this one's isn't printed here: an agent must not be able to read it), then: agent-bridge pair --confirm <code>"
+    worker_alive && ! grep -q '^phase=code' "$st_file" 2>/dev/null && echo "Still looking (agent-bridge pair --status)."
+    exit 0
+  fi
+  [ -n "$worker" ] || { worker_alive && die "a pairing is already running here (agent-bridge pair --status, or --cancel)"; echo $$ > "$state_dir/pid"; rm -f "$state_dir/confirm" "$state_dir/cancel"; }
+  pair_run "$peer" "$network" "$accept" "$timeout" "$fleet_only"
+}
+
+# pair --fleet: every fleet member that accepts joins (it advertises fl=<our fleet> acc=1) and isn't paired here yet
+pair_fleet() {
+  local timeout=${1:-300} k fl raw w line n done_any="" failed=0
+  k="$(fleet_hex)" || die "no fleet key here: agent-bridge fleet join first"
+  fl="$(fleet_id "$k")"
+  ds_backend >/dev/null || exit 2
+  raw="$(mktemp "${TMPDIR:-/tmp}/ab-fleet.XXXXXX")"
+  w="$(ds_watch "$AT" "$raw")"; sleep "${AGENT_BRIDGE_LOOKUP_SECONDS:-4}"; ds_unpublish "$w"
+  while IFS= read -r line; do
+    n="${line%%$'\t'*}"
+    valid_name "$n" && [ "$n" != "$self" ] && [ "$(ds_get "$line" fl)" = "$fl" ] && [ "$(ds_get "$line" acc)" = 1 ] || continue
+    if "$jq" -e --arg p "$n" '.peers[$p]' <<< "$CFG" >/dev/null 2>&1; then echo "$n: already paired here"; continue; fi
+    echo "== pairing with $n (fleet $fl)"
+    if bash "$src" pair "$n" --fleet-only --timeout "$timeout"; then done_any=1; else failed=$((failed + 1)); fi
+    CFG="$(cat "$user_cfg" 2>/dev/null || echo '{}')"
+  done < <(ds_list "$raw")
+  rm -f "$raw"
+  [ -n "$done_any" ] || (( failed )) || echo "No fleet member that accepts joins is advertising on this LAN (fleet $fl). On those machines: agent-bridge fleet accept on, and agent-bridge advertise --install."
+  (( failed == 0 ))
+}
+
+PUBS=(); WATCH=""; NEW_KEY=""; APPLIED=""; RAW=""; OK_AT=0
+pair_cleanup() {
+  local p left=$(( OK_AT + 6 - $(date +%s) ))
+  # Keep "<self>_ok" up a few seconds after it went out, so the other side sees it even when this side ends first
+  (( OK_AT == 0 || left <= 0 )) || sleep "$left"
+  for p in ${PUBS[@]+"${PUBS[@]}"}; do ds_unpublish "$p"; done
+  [ -z "$WATCH" ] || ds_unpublish "$WATCH"
+  [ -z "$RAW" ] || rm -f "$RAW" "$RAW.new"
+  if [ -n "$NEW_KEY" ] && [ -z "$APPLIED" ]; then rm -f "$NEW_KEY" "$NEW_KEY.pub"; fi
+  rm -f "$state_dir/pid"
+}
+# A desktop notification with the code (macOS, or Linux with notify-send); nothing when there's no desktop
+notify_code() {
+  [ "${AGENT_BRIDGE_PAIR_NOTIFY:-}" != off ] || return 0
+  if command -v osascript >/dev/null 2>&1; then
+    osascript -e "display notification \"Code $2. Pairing with $1: compare it with the other machine.\" with title \"agent-bridge pair\"" >/dev/null 2>&1 || true
+  elif command -v notify-send >/dev/null 2>&1; then notify-send -u critical "agent-bridge pair" "Code $2. Pairing with $1: compare it with the other machine." >/dev/null 2>&1 || true; fi
+}
+st() { { echo "phase=$1"; shift; (( $# == 0 )) || printf '%s\n' "$@"; } > "$st_file.tmp" && mv -f "$st_file.tmp" "$st_file"; }   # phase, then key=value lines
+fail() { st failed "reason=$*"; say "pairing stopped: $*"; exit 1; }
+check_cancel() { [ ! -e "$state_dir/cancel" ] || fail "cancelled"; }
+latest() { ds_list "$RAW" | awk -F'\t' -v i="$1" '$1 == i' | tail -1; }   # the latest record of one instance
+
+pair_run() {
+  local peer=$1 network=$2 accept=$3 timeout=$4 fleet_only=${5:-} deadline line c n fk="" fl=""
+  if fk="$(fleet_hex)"; then fl="$(fleet_id "$fk")"; else fk=""; [ -z "$fleet_only" ] || die "no fleet key here (agent-bridge fleet join)"; fi
+  trap pair_cleanup EXIT
+  trap 'exit 1' INT TERM
+  deadline=$(( $(date +%s) + timeout ))
+  ds_backend >/dev/null || exit 2
+  command -v ssh-keygen >/dev/null || die "ssh-keygen is needed"
+  local ips; ips="$(my_ips)"; [ -n "$ips" ] && valid_list valid_ipv4 "$ips" || die "this machine has no LAN IPv4 address"
+  [[ $my_user =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "this user name ($my_user) can't be used for pairing (letters, digits, . _ - only)"
+  local hk=-
+  if [ -n "$accept" ]; then
+    if [ ! -r "$host_key_file" ]; then
+      if is_tty && [ -z "${PAIR_BG:-}" ] && [ "${AGENT_BRIDGE_PAIR_SSHD:-}" != skip ]; then
+        say "this machine has no SSH host key yet: making them (sudo ssh-keygen -A)"
+        sudo ssh-keygen -A >/dev/null || die "couldn't make the host keys"
+      fi
+      [ -r "$host_key_file" ] || die "no SSH host key here ($host_key_file): run 'sudo ssh-keygen -A' first, or pair with --no-accept (this machine then only connects out)"
+    fi
+    hk="$(awk '{ print $2; exit }' "$host_key_file")"; valid_key "$hk" || die "$host_key_file isn't an ssh-ed25519 public key"
+  fi
+
+  RAW="$(mktemp "${TMPDIR:-/tmp}/ab-pair.XXXXXX")"
+  WATCH="$(ds_watch "$PT" "$RAW")" || exit 2
+  PUBS+=("$(ds_publish "$self" "$PT" 22 v=1 "name=$self" "os=$my_os" "host=$my_host" ${fl:+"fl=$fl"} ${peer:+"want=$peer"})") || exit 2
+  st looking "self=$self"
+  echo "Pairing as $self ($my_os, $my_user@$my_host, $ips). Run 'agent-bridge pair' on the other machine now."
+
+  # 1. The other machine: the one named, or the only one pairing (waiting a moment in case a second one shows up)
+  local cands since=0
+  while :; do
+    check_cancel; (( $(date +%s) < deadline )) || fail "no other machine started pairing within ${timeout}s"
+    cands="$(ds_list "$RAW" | awk -F'\t' -v s="$self" '$1 !~ /_/ && $1 != s { print $1 }')"
+    if [ -n "$peer" ]; then grep -qx "$peer" <<< "$cands" && break
+    else
+      local nc; nc="$(grep -c . <<< "$cands")"
+      if [ "$nc" = 1 ]; then (( since )) || since=$(date +%s); (( $(date +%s) - since >= 3 )) && { peer="$cands"; break; }
+      elif (( nc > 1 )); then
+        if is_tty && [ -z "${PAIR_BG:-}" ]; then
+          echo "Machines pairing now: $(paste -sd' ' - <<< "$cands")"; printf 'Pair with which one? ' > /dev/tty; read -r peer < /dev/tty
+          grep -qx "$peer" <<< "$cands" || fail "'$peer' isn't one of them"; break
+        fi
+        fail "more than one machine is pairing ($(paste -sd, - <<< "$cands")): run agent-bridge pair <name>"
+      else since=0; fi
+    fi
+    sleep 1
+  done
+  valid_name "$peer" || fail "the other machine's name isn't usable: '$peer'"
+  case "$peer-" in "$self-"*) fail "'$peer' starts with this machine's name and a dash: job folders could collide; rename one (\"self\")" ;; esac
+  case "$self-" in "$peer-"*) fail "this machine's name starts with '$peer' and a dash: job folders could collide; rename one (\"self\")" ;; esac
+  for n in $("$jq" -r '(.peers // {}) | keys[]' <<< "$CFG"); do
+    [ "$n" = "$peer" ] && continue
+    case "$peer-" in "$n-"*) fail "'$peer' starts with '$n-', a peer already here: job folders could collide" ;; esac
+    case "$n-" in "$peer-"*) fail "'$n', a peer already here, starts with '$peer-': job folders could collide" ;; esac
+  done
+  echo "Found $peer."
+  st found "peer=$peer"
+
+  # 2. This side's key for that peer, and the commitment
+  local kf; kf="$(key_file "$peer")"
+  mkdir -p "$ssh_dir"; chmod 700 "$ssh_dir"
+  if [ ! -f "$kf" ]; then ssh-keygen -q -t ed25519 -N '' -C "agent-bridge $self to $peer" -f "$kf" || fail "ssh-keygen failed"; NEW_KEY="$kf"; fi
+  local ck; ck="$(awk '{ print $2 }' "$kf.pub")"; valid_key "$ck" || fail "$kf.pub isn't an ssh-ed25519 key"
+  local nonce; nonce="$(rand_hex 16)"
+  local mine; mine="$(side_str "$self" "$my_os" "$my_user" "$my_host" "$ips" "$hk" "$ck" "$nonce")"
+  local my_c; my_c="$(commit_of "$mine")"
+  PUBS+=("$(ds_publish "${self}_c" "$PT" 22 v=1 "name=$self" "to=$peer" "os=$my_os" "user=$my_user" "host=$my_host" "ip=$ips" "hk=$hk" "ck=$ck" "c=$my_c" ${fl:+"fl=$fl"})")
+  [ -n "${PUBS[${#PUBS[@]}-1]}" ] || fail "couldn't announce this machine on the LAN (the line above says why)"
+
+  local pc_line p_os p_user p_host p_ip p_hk p_ck p_c
+  while :; do
+    check_cancel; (( $(date +%s) < deadline )) || fail "$peer didn't get as far as committing"
+    pc_line="$(latest "${peer}_c")"
+    [ -n "$pc_line" ] && [ "$(ds_get "$pc_line" to)" = "$self" ] && [ "$(ds_get "$pc_line" name)" = "$peer" ] && break
+    sleep 1
+  done
+  p_os="$(ds_get "$pc_line" os)"; p_user="$(ds_get "$pc_line" user)"; p_host="$(ds_get "$pc_line" host)"; p_ip="$(ds_get "$pc_line" ip)"
+  p_hk="$(ds_get "$pc_line" hk)"; p_ck="$(ds_get "$pc_line" ck)"; p_c="$(ds_get "$pc_line" c)"
+  case $p_os in macos|linux|windows) ;; *) fail "$peer's announcement has no usable os" ;; esac
+  [[ $p_user =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail "$peer's announcement has no usable user"
+  [[ $p_host =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] || fail "$peer's announcement has no usable host name"
+  valid_list valid_ipv4 "$p_ip" || fail "$peer's announcement has no usable addresses"
+  { [ "$p_hk" = - ] || valid_key "$p_hk"; } || fail "$peer's announcement has no usable host key"
+  valid_key "$p_ck" || fail "$peer's announcement has no usable client key"
+  [[ $p_c =~ ^[0-9a-f]{64}$ ]] || fail "$peer's announcement has no usable commitment"
+  [ "$p_hk" != - ] || [ "$hk" != - ] || fail "neither side accepts connections (both --no-accept): nothing to pair"
+
+  # 3. Reveal, then check the other's reveal against the commitment seen first
+  PUBS+=("$(ds_publish "${self}_r" "$PT" 22 v=1 "name=$self" "to=$peer" "c=$my_c" "n=$nonce")")
+  [ -n "${PUBS[${#PUBS[@]}-1]}" ] || fail "couldn't announce this machine on the LAN (the line above says why)"
+  local pr_line p_n
+  while :; do
+    check_cancel; (( $(date +%s) < deadline )) || fail "$peer didn't reveal"
+    [ "$(ds_get "$(latest "${peer}_c")" c)" = "$p_c" ] || fail "$peer's commitment changed (it restarted pairing): run pair again on both machines"
+    pr_line="$(latest "${peer}_r")"
+    if [ -n "$pr_line" ] && [ "$(ds_get "$pr_line" to)" = "$self" ]; then
+      [ "$(ds_get "$pr_line" c)" = "$p_c" ] || fail "$peer's reveal belongs to another commitment: run pair again on both machines"
+      break
+    fi
+    sleep 1
+  done
+  p_n="$(ds_get "$pr_line" n)"
+  [[ $p_n =~ ^[0-9a-f]{32}$ ]] || fail "$peer's reveal has no usable nonce"
+  local theirs; theirs="$(side_str "$peer" "$p_os" "$p_user" "$p_host" "$p_ip" "$p_hk" "$p_ck" "$p_n")"
+  [ "$(commit_of "$theirs")" = "$p_c" ] || fail "$peer's reveal doesn't match its commitment: something on the network is interfering. Nothing was written"
+
+  # 4. The fleet key, when both hold the same one: each proves it with an HMAC over both sides; then no code is needed
+  local fleet_ok="" p_fl; p_fl="$(ds_get "$pc_line" fl)"
+  if [ -n "$fk" ] && [ "$p_fl" = "$fl" ]; then
+    PUBS+=("$(ds_publish "${self}_m" "$PT" 22 v=1 "name=$self" "to=$peer" "mac=$(mac_of "$fk" "$self" "$mine" "$theirs")")")
+    local pm_line mac_until=$(( $(date +%s) + 30 ))
+    while :; do
+      check_cancel
+      pm_line="$(latest "${peer}_m")"
+      [ -n "$pm_line" ] && [ "$(ds_get "$pm_line" to)" = "$self" ] && break
+      (( $(date +%s) < mac_until )) || break
+      sleep 1
+    done
+    if [ -n "$pm_line" ]; then
+      [ "$(ds_get "$pm_line" mac)" = "$(mac_of "$fk" "$peer" "$mine" "$theirs")" ] \
+        || { flog "pair $peer: REFUSED, its fleet proof is wrong"; fail "$peer announces this fleet ($fl) but its proof is wrong: it doesn't hold the key, or something is interfering. Nothing was written"; }
+      fleet_ok=1
+    fi
+  fi
+  [ -z "$fleet_only" ] || [ -n "$fleet_ok" ] || fail "$peer didn't prove it holds this fleet's key: pair with the code instead (agent-bridge pair $peer, on both)"
+
+  # 5. The code
+  local code; code="$(code_of "$mine" "$theirs")"
+  local from="${network:-${AGENT_BRIDGE_FLEET_NET:-}}"
+  [ -n "$from" ] || { [ -n "$fleet_ok" ] && from="$(cfg_fleet network)"; }
+  from="${from:-$p_ip}"
+  st code "peer=$peer" "peer_os=$p_os" "peer_user=$p_user" "peer_host=$p_host" "peer_addresses=$p_ip" \
+    "peer_host_key=$( [ "$p_hk" = - ] && echo 'none (it only connects out)' || fp_of "$p_hk")" "accept_from=$( [ "$hk" = - ] && echo '-' || echo "$from")"
+  echo
+  echo "  Pairing $self with $peer ($p_os, $p_user@$p_host, $p_ip)"
+  [ "$p_hk" = - ] || echo "  $peer's host key: $(fp_of "$p_hk")"
+  [ "$hk" = - ] || echo "  $peer will be let in here from: $from"
+  # The code goes only where the owner, not an agent, reads it: this terminal, or a desktop notification
+  if [ -z "$fleet_ok" ]; then
+    if is_tty && [ -z "${PAIR_BG:-}" ]; then printf '\n  CODE:  %s\n\n' "$(show_code "$code")" > /dev/tty
+    else
+      notify_code "$peer" "$(show_code "$code")"
+      echo "This machine's code isn't printed here (an agent could read it). Compare the code the OTHER machine shows"
+      echo "with this machine's notification (if any), then pass the other machine's code: agent-bridge pair --confirm <code>"
+    fi
+  fi
+  local ok=""
+  if [ -n "$fleet_ok" ]; then
+    echo "Both machines hold fleet $fl's key: no code needed."
+    flog "pair $peer ($p_os, $p_user@$p_host, $p_ip): fleet key verified, letting it in from $from"
+  elif is_tty && [ -z "${PAIR_BG:-}" ]; then
+    printf 'Does %s show the same code? [y/N] ' "$peer" > /dev/tty
+    local ans; read -r ans < /dev/tty
+    case $ans in y|Y|yes|YES) ok=1 ;; esac
+    [ -n "$ok" ] || fail "not confirmed. Nothing was written"
+  else
+    echo "Waiting for the owner: agent-bridge pair --confirm <the code $peer shows>"
+    while :; do
+      check_cancel; (( $(date +%s) < deadline )) || fail "not confirmed within ${timeout}s. Nothing was written"
+      if [ -s "$state_dir/confirm" ]; then
+        local got; got="$(tr -dc 0-9 < "$state_dir/confirm")"; rm -f "$state_dir/confirm"
+        [ "$got" = "$code" ] || fail "the code entered ($got) isn't this machine's: the two sides don't see the same thing. Nothing was written"
+        break
+      fi
+      sleep 1
+    done
+  fi
+
+  # 6. Write this side's files
+  st applying "peer=$peer"
+  APPLIED=1
+  local sshd_line=""
+  if [ "$p_hk" != - ]; then
+    kh_set "$peer" "$p_hk"; sc_set "$peer" "$p_user" "$p_host"
+    cfg_set_peer "$peer" "$p_os" "$p_host" "$p_ip" "$( [ "$hk" != - ] && echo "bridge-$self")" "$ips"
+    echo "Pinned $peer's host key as bridge-$peer, added 'Host bridge-$peer' to $(sc_file), and $peer to $user_cfg."
+  fi
+  if [ "$hk" != - ]; then
+    ak_set "$peer" "$p_ck" "$from"
+    echo "Let $peer's key in from $from ($(ak_file))."
+    sshd_line="$(sshd_allow "$from")"; echo "$sshd_line"
+  fi
+  PUBS+=("$(ds_publish "${self}_ok" "$PT" 22 v=1 "name=$self" "to=$peer" "af=$( [ "$hk" = - ] && echo - || echo "$from")")"); OK_AT=$(date +%s)
+  st applied "peer=$peer" "sshd=$sshd_line"
+
+  # 7. The other side's confirmation, then a ping over the new link
+  local ok_line af wait_until=$(( $(date +%s) + 120 ))
+  if [ -n "$fleet_ok" ]; then echo "Waiting for $peer to finish..."; else echo "Waiting for $peer's owner to confirm there too..."; fi
+  while :; do
+    check_cancel
+    ok_line="$(latest "${peer}_ok")"
+    [ -n "$ok_line" ] && [ "$(ds_get "$ok_line" to)" = "$self" ] && break
+    (( $(date +%s) < wait_until )) || { st "done" "peer=$peer" "link=unknown: $peer didn't confirm within 2 minutes (run pair again on both if it was refused there)"; echo "$peer didn't confirm within 2 minutes."; return 0; }
+    sleep 1
+  done
+  af="$(ds_get "$ok_line" af)"
+  if [ "$p_hk" != - ] && [ -n "$af" ] && [ "$af" != - ] && valid_list valid_cidr "$af"; then cfg_set_peer "$peer" "$p_os" "$p_host" "$p_ip" "$( [ "$hk" != - ] && echo "bridge-$self")" "$af"; fi
+  if [ "$p_hk" = - ]; then st "done" "peer=$peer" "link=$peer connects to this machine; this machine doesn't connect to it (it paired with --no-accept)"; echo "Paired: $peer can now reach $self."; return 0; fi
+  if [ "${AGENT_BRIDGE_PAIR_PING:-}" = skip ]; then st "done" "peer=$peer" "link=not checked"; echo "Paired with $peer."; return 0; fi
+  local rc=1 out=""
+  for _ in $(seq 1 12); do
+    out="$(AGENT_BRIDGE_DISCOVERY=off "$plugin/bin/agent-bridge" "$peer" ping 2>&1)" && { rc=0; break; }
+    sleep 5
+  done
+  if (( rc == 0 )); then
+    st "done" "peer=$peer" "link=up" "ping=$(tail -1 <<< "$out")"
+    echo "Paired, and the link works: $(tail -1 <<< "$out")"
+    echo "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)."
+  else
+    st "done" "peer=$peer" "link=down: $(tail -1 <<< "$out")"
+    echo "Paired, but $peer doesn't answer over SSH yet: $(tail -1 <<< "$out")"
+    echo "Check on $peer that its SSH server lets this machine in (its pair output says), then: agent-bridge $peer doctor"
+  fi
+}
+
+# --- unpair ---
+do_unpair() {
+  local p="" yes=""
+  while (( $# )); do case $1 in --yes|-y) yes=1; shift ;; -*) die "unpair <peer> [--yes]" ;; *) p="$1"; shift ;; esac; done
+  valid_name "$p" || die "unpair <peer> [--yes]"
+  echo "This removes, on this machine only: the bridge-$p host-key pin, the 'Host bridge-$p' block, $p in $user_cfg, the"
+  echo "authorized_keys line tagged '$(ak_tag "$p")', and the key $(key_file "$p"). sshd's allow list is left as it is."
+  if [ -z "$yes" ]; then
+    is_tty || die "add --yes to remove them (the owner's decision)"
+    printf 'Remove them? [y/N] ' > /dev/tty; local ans; read -r ans < /dev/tty
+    case $ans in y|Y|yes) ;; *) echo "Nothing removed."; exit 0 ;; esac
+  fi
+  kh_rm "$p"; sc_rm "$p"; ak_rm "$p"; cfg_rm_peer "$p"
+  rm -f "$(key_file "$p")" "$(key_file "$p").pub" "$cache_dir/$p.addr"
+  echo "Unpaired $p here. Run 'agent-bridge unpair $self' on $p too."
+}
+
+# --- advertise ---
+adv_dir="${XDG_DATA_HOME:-$HOME/.local/share}/agent-bridge/advertise"
+adv_label=com.cruxbitlabs.agent-bridge.advertise
+adv_plist="$HOME/Library/LaunchAgents/$adv_label.plist"
+adv_unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/agent-bridge-advertise.service"
+do_advertise() {
+  case "${1:-}" in
+    --run)
+      local hk=- ips pid="" last="" fk="" fl="" acc="" raw="" wp="" tick=0 line n tried=""
+      [ -r "$host_key_file" ] && hk="$(awk '{ print $2; exit }' "$host_key_file")"
+      valid_key "$hk" || hk=-
+      # Fleet joins: with a fleet key and "fleet": {"accept": true}, answer a member's `pair --fleet` aimed at this machine
+      if fk="$(fleet_hex)" && [ "$(cfg_fleet accept)" = true ] && [ "$hk" != - ]; then fl="$(fleet_id "$fk")"; acc=1
+        raw="$(mktemp "${TMPDIR:-/tmp}/ab-adv.XXXXXX")"; wp="$(ds_watch "$PT" "$raw")"; flog "advertise: accepting fleet joins ($fl)"; fi
+      trap '[ -z "$pid" ] || ds_unpublish "$pid"; [ -z "$wp" ] || ds_unpublish "$wp"; [ -z "$raw" ] || rm -f "$raw"; exit 0' INT TERM
+      while :; do   # re-announce when this machine's addresses change
+        if (( tick % 30 == 0 )); then
+          ips="$(my_ips)"
+          if [ "$ips" != "$last" ]; then
+            [ -z "$pid" ] || ds_unpublish "$pid"
+            pid=""; last="$ips"
+            [ -n "$ips" ] && pid="$(ds_publish "$self" "$AT" 22 v=1 "name=$self" "os=$my_os" "host=$my_host" "ip=$ips" "hk=$hk" ${fl:+"fl=$fl"} ${acc:+"acc=1"})"
+          fi
+        fi
+        if [ -n "$acc" ]; then
+          while IFS= read -r line; do
+            n="${line%%$'\t'*}"
+            valid_name "$n" && [ "$n" != "$self" ] && [ "$(ds_get "$line" fl)" = "$fl" ] && [ "$(ds_get "$line" want)" = "$self" ] || continue
+            CFG="$(cat "$user_cfg" 2>/dev/null || echo '{}')"
+            "$jq" -e --arg p "$n" '.peers[$p]' <<< "$CFG" >/dev/null 2>&1 && continue   # paired already: the owner re-pairs by hand
+            worker_alive && continue
+            # One try per machine every 10 minutes: a stale or forged join request can't keep this loop busy
+            case " $tried " in *" $n:"*) [ $(( $(date +%s) - $(printf '%s' "$tried" | tr ' ' '\n' | sed -n "s/^$n://p" | tail -1) )) -ge 600 ] || continue ;; esac
+            tried="$(printf '%s' "$tried" | tr ' ' '\n' | grep -v "^$n:" | tr '\n' ' ') $n:$(date +%s)"
+            flog "advertise: $n asks to join (fleet $fl)"
+            if bash "$src" pair "$n" --fleet-only --timeout 120 >> "$fleet_log" 2>&1; then flog "advertise: paired with $n"; else flog "advertise: pairing with $n failed"; fi
+          done < <(ds_list "$raw" | awk -F'\t' '$1 !~ /_/')
+        fi
+        # The browser's record of what it saw only grows: start it afresh every 10 minutes (it drops what's gone)
+        if [ -n "$acc" ] && (( tick % 300 == 299 )); then ds_unpublish "$wp"; wp="$(ds_watch "$PT" "$raw")"; fi
+        # A publisher that died (mDNSResponder restarted, say) is started again at the next address check
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then last=""; pid=""; tick=$(( (tick / 30 + 1) * 30 - 1 )); fi
+        sleep 2; tick=$(( tick + 1 ))
+      done ;;
+    --install)
+      ds_backend >/dev/null || exit 2
+      # A copy of the plugin's scripts, so a plugin update (which moves its folder) doesn't break the running agent
+      rm -rf "$adv_dir"; mkdir -p "$adv_dir"; cp -R "$plugin/bin" "$plugin/lib" "$plugin/setup" "$adv_dir/"
+      if [ "$my_os" = macos ]; then
+        mkdir -p "$(dirname "$adv_plist")"
+        cat > "$adv_plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$adv_label</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$adv_dir/lib/pair/pair.sh</string><string>advertise</string><string>--run</string></array>
+  <key>EnvironmentVariables</key><dict><key>AGENT_BRIDGE_CONFIG</key><string>$user_cfg</string><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin</string></dict>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+EOF
+        launchctl bootout "gui/$(id -u)/$adv_label" >/dev/null 2>&1 || true
+        launchctl bootstrap "gui/$(id -u)" "$adv_plist" || die "launchctl couldn't load $adv_plist"
+        echo "Advertising $self on the LAN from now on (launchd agent $adv_label). Stop: agent-bridge advertise --uninstall"
+      else
+        command -v systemctl >/dev/null 2>&1 || die "no systemd here: run 'agent-bridge advertise --run' from your own startup instead"
+        mkdir -p "$(dirname "$adv_unit")"
+        cat > "$adv_unit" <<EOF
+[Unit]
+Description=agent-bridge: announce this machine on the LAN (mDNS)
+After=network-online.target
+
+[Service]
+Environment=AGENT_BRIDGE_CONFIG=$user_cfg
+ExecStart=/bin/bash $adv_dir/lib/pair/pair.sh advertise --run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+        systemctl --user daemon-reload && systemctl --user enable --now agent-bridge-advertise.service || die "systemctl --user couldn't start it"
+        echo "Advertising $self on the LAN from now on (systemd user unit agent-bridge-advertise). Stop: agent-bridge advertise --uninstall"
+      fi
+      echo "What it announces: name=$self os=$my_os host=$my_host, this machine's addresses and SSH host key (public). No project, path or user name." ;;
+    --uninstall)
+      if [ "$my_os" = macos ]; then launchctl bootout "gui/$(id -u)/$adv_label" >/dev/null 2>&1 || true; rm -f "$adv_plist"
+      else systemctl --user disable --now agent-bridge-advertise.service >/dev/null 2>&1 || true; rm -f "$adv_unit"; fi
+      rm -rf "$adv_dir"; echo "No longer advertising." ;;
+    --status|"")
+      if [ "$my_os" = macos ]; then
+        if launchctl print "gui/$(id -u)/$adv_label" >/dev/null 2>&1; then echo "advertising: on (launchd $adv_label)"; else echo "advertising: off (agent-bridge advertise --install)"; fi
+      else
+        if systemctl --user is-active --quiet agent-bridge-advertise.service 2>/dev/null; then echo "advertising: on (systemd user unit)"; else echo "advertising: off (agent-bridge advertise --install)"; fi
+      fi ;;
+    *) die "advertise --install | --uninstall | --status | --run" ;;
+  esac
+}
+
+# --- For the tests: the pairing arithmetic, so other implementations can be checked against it ---
+do_selftest() { # commit <side> | code <side a> <side b> | mac <key hex> <signer> <side a> <side b>
+  case "${1:-}" in commit) commit_of "$2"; echo ;; code) code_of "$2" "$3"; echo ;; mac) mac_of "$2" "$3" "$4" "$5"; echo ;; *) die "_crypto commit <side> | code <a> <b> | mac <key> <signer> <a> <b>" ;; esac
+}
+
+cmd="${1:-}"; shift || true
+case $cmd in
+  discover) do_discover "$@" ;;
+  pair) do_pair "$@" ;;
+  unpair) do_unpair "$@" ;;
+  advertise) do_advertise "$@" ;;
+  fleet) do_fleet "$@" ;;
+  lookup) do_lookup "$@" ;;
+  _crypto) do_selftest "$@" ;;
+  *) die "pair.sh: discover | pair | unpair | advertise" ;;
+esac
