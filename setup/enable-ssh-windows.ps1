@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
+
 <#
 .SYNOPSIS
   Lets the agent-bridge client on another machine reach this Windows PC over SSH. Run it in PowerShell as

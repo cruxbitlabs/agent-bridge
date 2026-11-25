@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
+
 <#
 .SYNOPSIS
   agent-bridge: offload builds and tests to another machine on your LAN, sync code with it as git bundles, and message

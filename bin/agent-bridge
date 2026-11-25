@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
 # agent-bridge: offload builds and tests to another machine on your LAN, sync code with it as git bundles, and message
 # the Claude Code agent there, over plain SSH. This is the macOS/Linux client (bash 3.2+, jq); bin/agent-bridge.ps1 is
 # the Windows one, with the same commands. Run it inside the project's git repo.

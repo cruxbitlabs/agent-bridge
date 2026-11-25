@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
 # agent-bridge: one-line summary of a job step's output (POSIX awk; the PowerShell twin is summary.ps1).
 #
 # Prints nothing, or " | ..." parts the runner appends to "step NN-name: exit N". Each parser only speaks when its

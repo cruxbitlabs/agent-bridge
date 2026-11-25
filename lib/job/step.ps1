@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
 # agent-bridge: runs one step of a job on a Windows peer (pwsh -File step.ps1 <step file>).
 # Stops at the first failing command, native ones too, and exits with that command's own code.
 param([string]$Step)

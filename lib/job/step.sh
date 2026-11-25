@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
 # agent-bridge: runs one step of a job on a macOS/Linux peer, as `<shell> -l step.sh <job dir> <step file>`.
 # Works under bash and zsh. Stops at the first failing command (pipes too) and exits with that command's code.
 jd=$1

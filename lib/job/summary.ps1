@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
 # agent-bridge: one-line summary of a job step's output (PowerShell; the POSIX twin is summary.awk, same output).
 # Dot-source it, then: Get-StepSummary <log file>. Matching is case-sensitive (-cmatch): 'FAILED' never matches
 # '0 failed'. See summary.awk for the parsers and how to add one.

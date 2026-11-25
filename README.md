@@ -279,4 +279,14 @@ the same machine (`AGENT_BRIDGE_TEST_LOCAL=1`), with the bash client and, when p
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+Copyright (C) 2026 Cruxbit Labs. agent-bridge is free software under the **GNU Affero General Public License,
+version 3 or (at your option) any later version** (`AGPL-3.0-or-later`); the full text is in [LICENSE](LICENSE), and
+every script carries an `SPDX-License-Identifier: AGPL-3.0-or-later` header.
+
+In plain words:
+
+- **Using it is free:** install the plugin and use it in any project, open or closed. Using agent-bridge to build and
+  test your code doesn't change your project's license; your code stays yours.
+- **Changes you share stay open:** if you distribute a modified version of agent-bridge, or let others use a modified
+  version over a network, you must make its full source available to them under AGPL-3.0-or-later too.
+- It comes with no warranty (see sections 15 and 16 of the license).

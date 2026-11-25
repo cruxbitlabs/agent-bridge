@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
 # agent-bridge, peer side for Windows (PowerShell 7).
 #
 # Never run by hand. A client (bin/agent-bridge or bin/agent-bridge.ps1) sends this file over SSH, after a preamble of

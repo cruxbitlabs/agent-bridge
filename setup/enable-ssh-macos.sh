@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
 # Lets the agent-bridge client on another machine reach this Mac over SSH. Run it on the Mac with sudo:
 #
 #   sudo setup/enable-ssh-macos.sh <source-ip>[,<source-ip>...] <mac-user> ['<public key>']

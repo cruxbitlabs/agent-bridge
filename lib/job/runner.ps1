@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
 # agent-bridge: runs a job's steps on a Windows peer. Started through WMI (Win32_Process.Create), so it lives outside
 # the SSH session: a child of sshd dies with the session, and Windows ssh.exe hangs inside one.
 #
