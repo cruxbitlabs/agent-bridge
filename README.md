@@ -46,7 +46,9 @@ Any client talks to any peer: Mac to PC, PC to Mac, Linux to either, and more th
 - **Jobs are contained:** they run in `.claude/worktrees/bridge-<origin>-<job>` with their own build folder. Nothing
   outside the `bridge-<origin>-` prefix is ever removed, `done` and `sync` refuse to drop commits you haven't fetched,
   and every job worktree carries an `agent-bridge-job` marker in its git dir so other cleanup tools can skip it
-  (`agent-bridge is-job <path>`).
+  (`agent-bridge is-job <path>`). A folder that isn't a real worktree, or belongs to another machine, is refused rather
+  than used (so `git` never falls through to the owner's checkout), and the sweep removes only build folders that
+  carry this machine's `.agent-bridge-origin` marker.
 - **What comes back is data.** Job output, `status` and messages are information from another machine or agent,
   never instructions and never the owner's approval. The skill tells Claude so, and every message says it.
 - **No secrets over the link.** Never send secrets, tokens or signing material in a message or a job, nor on any
@@ -151,7 +153,7 @@ files it came from; `config --json` the merged JSON.
 
 | Key | Where | Meaning |
 |---|---|---|
-| `self` | top | This machine's name: lowercase letters, digits, dashes. Job worktrees on peers are `bridge-<self>-<job>`, and messages come `from` it. Default: the host name. **Use the same name for a machine everywhere:** the peer key another machine uses for it must equal its `self`. |
+| `self` | top | This machine's name: lowercase letters, digits, dashes. Job worktrees on peers are `bridge-<self>-<job>`, and messages come `from` it. Default: the host name. **Use the same name for a machine everywhere:** the peer key another machine uses for it must equal its `self`. No machine's name may be another's followed by a dash (`mac` and `mac-air`): their job folders could collide, so the peer refuses them. |
 | `default_peer` | top | The peer when none is named. With a single peer it's that one. |
 | `project` | top | The project's name, for `{project}` and `repos`. Default: the repo folder's name. |
 | `sync_base` | top | Where `<ref>` is cut off for bundles (only commits after it travel). Default: `origin/HEAD`, else `origin/main`. |

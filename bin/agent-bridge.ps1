@@ -172,7 +172,8 @@ function Get-LinkReason([string]$Text) {
     elseif ($Text -match 'timed out|No route to host|Host is down|unreachable') { "$Peer doesn't answer: asleep or off, off the LAN, or its firewall drops this machine's address ($(Get-MyIPs); allowed: $allowed)" }
     elseif ($Text) { ($Text.Trim() -split "`n")[-1].Trim() } else { 'ssh exited 255 without saying why' }
 }
-function Test-Transient([string]$Text) { ($Text -match 'timed out|Connection reset|kex_exchange_identification|Connection closed by|No route to host|unreachable|Host is down') -and ($Text -notmatch 'Timeout, server not responding') }
+# Only failures before the login (the command never ran) are retried; "Connection reset" can come mid-command
+function Test-Transient([string]$Text) { ($Text -match 'timed out|kex_exchange_identification|Connection closed by|No route to host|unreachable|Host is down') -and ($Text -notmatch 'Timeout, server not responding') }
 function Invoke-Ssh([string]$RemoteCmd, [string]$InputText, [int]$TimeoutSec = 90, [switch]$Capture, [switch]$Quiet) {
     $log = Join-Path $Tmp 'ssh.log'
     for ($attempt = 0; ; $attempt++) {
@@ -378,7 +379,7 @@ try {
         if (-not $parts.Count) { return $null }
         $parts -join "`n"
     }
-    function Assert-Expect { foreach ($e in $Opt.expect) { if ($e -notmatch '^(@build/)?[A-Za-z0-9._][A-Za-z0-9._/-]*$' -or $e -match '(^|/)\.\.?(/|$)' -or $e.EndsWith('/')) { Stop-Usage "--expect takes a plain relative path (in the worktree, or @build/<path>), without '..': '$e'" } } }
+    function Assert-Expect { foreach ($e in $Opt.expect) { if ($e -notmatch '^(@build/)?[A-Za-z0-9._][A-Za-z0-9._/-]*$' -or $e -match '(^|/)(\.\.?|\.git)(/|$)' -or $e.EndsWith('/')) { Stop-Usage "--expect takes a plain relative path (in the worktree, or @build/<path>), without '..' or '.git': '$e'" } } }
     function Test-HaveCommit([string]$c) { if (-not $c -or $c -eq 'none') { return $false }; git -C $Here cat-file -e "$c^{commit}" 2>$null; $ok = -not $LASTEXITCODE; $global:LASTEXITCODE = 0; $ok }
     # Windows ssh.exe hangs when it runs inside an sshd session (seen in practice): fail fast instead
     $localOnly = $Command -in 'read', 'archive', 'config' -or ($Command -eq 'inbox' -and -not $Opt.pull) -or
@@ -402,15 +403,15 @@ try {
             $hn = $P.Ssh; $port = 22
             if (Test-LocalMode) { 'ok    test mode: the peer is this machine' }
             else {
-                $cfg = @(& $SshExe -G $P.Ssh 2>$null)
-                $hn = ($cfg | Where-Object { $_ -like 'hostname *' } | Select-Object -First 1) -replace '^hostname ', ''
-                $user = ($cfg | Where-Object { $_ -like 'user *' } | Select-Object -First 1) -replace '^user ', ''
-                $pl = ($cfg | Where-Object { $_ -like 'port *' } | Select-Object -First 1) -replace '^port ', ''; if ($pl) { $port = [int]$pl }
-                $idf = (($cfg | Where-Object { $_ -like 'identityfile *' } | Select-Object -First 1) -replace '^identityfile ', '') -replace '^~', $HOME
+                $sshCfg = @(& $SshExe -G $P.Ssh 2>$null)
+                $hn = ($sshCfg | Where-Object { $_ -like 'hostname *' } | Select-Object -First 1) -replace '^hostname ', ''
+                $user = ($sshCfg | Where-Object { $_ -like 'user *' } | Select-Object -First 1) -replace '^user ', ''
+                $pl = ($sshCfg | Where-Object { $_ -like 'port *' } | Select-Object -First 1) -replace '^port ', ''; if ($pl) { $port = [int]$pl }
+                $idf = (($sshCfg | Where-Object { $_ -like 'identityfile *' } | Select-Object -First 1) -replace '^identityfile ', '') -replace '^~', $HOME
                 if ($hn -and $hn -ne $P.Ssh) { "ok    ssh config: $($P.Ssh) is $user@${hn}:$port" } else { "FAIL  ssh config: no 'Host $($P.Ssh)' block with a HostName in ~/.ssh/config (/agent-bridge:setup)"; $fails++ }
                 if ($idf -and (Test-Path -LiteralPath $idf)) { "ok    key file: $idf" } else { "FAIL  key file missing: $idf"; $fails++ }
-                if ($cfg -contains 'stricthostkeychecking true' -or $cfg -contains 'stricthostkeychecking yes') { 'ok    host key pinned (StrictHostKeyChecking yes)' } else { "warn  StrictHostKeyChecking isn't yes for $($P.Ssh): pin the host key once the owner confirmed its fingerprint" }
-                if ($cfg -contains 'forwardagent yes') { "FAIL  ForwardAgent is on for $($P.Ssh): turn it off"; $fails++ }
+                if ($sshCfg -contains 'stricthostkeychecking true' -or $sshCfg -contains 'stricthostkeychecking yes') { 'ok    host key pinned (StrictHostKeyChecking yes)' } else { "warn  StrictHostKeyChecking isn't yes for $($P.Ssh): pin the host key once the owner confirmed its fingerprint" }
+                if ($sshCfg -contains 'forwardagent yes') { "FAIL  ForwardAgent is on for $($P.Ssh): turn it off"; $fails++ }
                 $ips = Get-MyIPs
                 if ($P.Allowed) {
                     $hit = @($P.Allowed -split ',' | Where-Object { ",$ips," -like "*,$_,*" })
@@ -558,9 +559,9 @@ try {
             if ($r.Code) { $rc = $r.Code; break }
             $eligible = @()
             foreach ($line in ($r.Out -split "`n")) {
-                $p = $line.Trim() -split '\s+'
-                if ($p[0] -ne 'JOB' -or $p.Count -lt 7) { continue }
-                $n, $head, $dirty, $state, $idle, $ahead = $p[1], $p[2], [int]$p[3], $p[4], [int]$p[5], $p[6]
+                $cols = $line.Trim() -split '\s+'   # not $p: PowerShell names ignore case, and $P is the peer
+                if ($cols[0] -ne 'JOB' -or $cols.Count -lt 7) { continue }
+                $n, $head, $dirty, $state, $idle, $ahead = $cols[1], $cols[2], [int]$cols[3], $cols[4], [int]$cols[5], $cols[6]
                 if ($state -eq 'running') { "keep  ${n}: running" }
                 elseif (-not $Opt.force -and $idle -lt 120) { "keep  ${n}: active $idle min ago (an agent may still be using it; --force to include)" }
                 elseif ($dirty -gt 0) { "keep  ${n}: $dirty uncommitted change(s) on $Peer" }
@@ -571,9 +572,9 @@ try {
             $s = Invoke-PeerOp sweep ([ordered]@{ AB_APPLY = $(if ($Opt.apply) { '1' } else { '0' }); AB_STALE_DAYS = $Opt.staledays }) 600 -Capture
             if ($s.Code) { $rc = $s.Code; break }
             foreach ($line in ($s.Out -split "`n")) {
-                $p = $line.Trim() -split '\s+'
+                $cols = $line.TrimEnd("`r") -split "`t"   # tab-separated: paths may hold spaces
                 $verb = if ($Opt.apply) { 'sweep' } else { 'would sweep' }
-                if ($p[0] -eq 'ORPHAN') { "$verb $($p[1]) (its job is gone)" } elseif ($p[0] -eq 'STALE') { "$verb $($p[1]) (no build for $($p[2]) days; it's rebuilt on the next run)" }
+                if ($cols[0] -eq 'ORPHAN') { "$verb $($cols[1]) (its job is gone)" } elseif ($cols[0] -eq 'STALE') { "$verb $($cols[1]) (no build for $($cols[2]) days; it's rebuilt on the next run)" }
             }
             if (-not $Opt.apply) { '(Dry run: nothing removed. Add --apply to do it.)' }
         }

@@ -38,6 +38,27 @@ function Get-Br([string]$n) { "bridge/$Pfx/$n" }   # the base branch: what the c
 function Get-JobDir([string]$n) { "$Bridge/jobs/$Pfx-$n" }
 function Get-BuildRoot { if ($AB_BUILD_ROOT) { ($AB_BUILD_ROOT -replace '\\', '/').TrimEnd('/') } else { "$Bridge/build" } }
 function Get-BuildDir([string]$n) { "$(Get-BuildRoot)/bridge-$Pfx-$n" }
+# A job worktree counts only when git agrees it is a worktree of its own: a leftover folder (after `git worktree prune`,
+# say) would make `git -C` fall through to the owner's checkout. And it must be this origin's: on its branch.
+function Get-FullSlash([string]$p) { ([IO.Path]::GetFullPath($p) -replace '\\', '/').TrimEnd('/') }
+function Test-WtReal([string]$n) {
+    $wt = Get-Wt $n
+    if (-not (Test-Path -LiteralPath $wt -PathType Container)) { return $false }
+    $top = "$(git -C $wt rev-parse --show-toplevel 2>$null)"; $global:LASTEXITCODE = 0
+    [bool]$top -and ((Get-FullSlash $top) -ieq (Get-FullSlash $wt))
+}
+function Test-Wt([string]$n) { # $true = this origin's worktree is there, $false = no folder; anything else fails
+    $wt = Get-Wt $n
+    if (-not (Test-Path -LiteralPath $wt)) { return $false }
+    if (-not (Test-WtReal $n)) { Fail "$wt is a leftover folder, not a git worktree. Look at it, remove it by hand, and sync again" }
+    $b = "$(git -C $wt symbolic-ref -q --short HEAD 2>$null)"; $global:LASTEXITCODE = 0
+    if ($b -ne "$(Get-Br $n)-wt") { Fail "$wt isn't on $(Get-Br $n)-wt: another machine's job (machine names must not be a dash-prefix of each other), or changed by hand" }
+    $true
+}
+function Assert-JobDir([string]$n) {
+    $jd = Get-JobDir $n
+    if ((Test-Path -LiteralPath $jd) -and (Read-Text "$jd/origin") -ne $Pfx) { Fail "$jd belongs to another machine (machine names must not be a dash-prefix of each other)" }
+}
 function Read-Text([string]$p) { if (Test-Path -LiteralPath $p) { ([IO.File]::ReadAllText($p)).Trim() } else { '' } }
 function Get-JobState([string]$n) {
     $jd = Get-JobDir $n
@@ -76,7 +97,7 @@ function Get-JobNames {
 function Get-JobLine([string]$n, [switch]$Full) {
     $wt = Get-Wt $n
     $s = "job=$n state=$(Get-JobState $n)"
-    if (Test-Path -LiteralPath $wt) {
+    if (Test-WtReal $n) {
         $ahead = git -C $wt rev-list --count "$(Get-Br $n)..HEAD" 2>$null; if (-not $ahead) { $ahead = '?' }
         $s += " branch=$(git -C $wt branch --show-current) head=$(git -C $wt rev-parse --short HEAD) ahead=$ahead dirty=$(@(git -C $wt status --porcelain 2>$null).Count)"
     } else { $s += ' worktree=none' }
@@ -86,7 +107,7 @@ function Get-JobLine([string]$n, [switch]$Full) {
     if ($Full) {
         $s += " wt_gb=$(Gb (Get-Bytes $wt))"
         $started = Read-Text "$(Get-JobDir $n)/started"; if ($started) { $s += " started=$started" }
-        if (Test-Path -LiteralPath $wt) { $s += ' subject="' + ([string](git -C $wt log -1 --format=%s) -replace '["\\]', '') + '"' }
+        if (Test-WtReal $n) { $s += ' subject="' + ([string](git -C $wt log -1 --format=%s) -replace '["\\]', '') + '"' }
     }
     $global:LASTEXITCODE = 0
     $s
@@ -121,7 +142,8 @@ function Get-WhoLines {
 function Remove-BridgeJob([string]$n) {
     if ((Get-JobState $n) -eq 'running') { Fail "job '$n' is still running; stop it first (agent-bridge $AB_PEER stop $n)" }
     $wt = Get-Wt $n
-    if (Test-Path -LiteralPath $wt) {
+    Assert-JobDir $n
+    if (Test-Wt $n) {
         if ($AB_FORCE -eq '1') { git -C $Repo worktree remove --force $wt }
         else {
             if (git -C $wt status --porcelain) { Fail "$wt has uncommitted changes; not removing it (--force removes them)" }
@@ -179,13 +201,15 @@ function Split-Steps([string]$Code) {
 function Op-JobStart {
     Assert-Repo
     $wt = Get-Wt $Name
-    if (-not (Test-Path -LiteralPath $wt)) { Fail "no worktree for job '$Name' on ${AB_PEER}: run agent-bridge $AB_PEER sync $Name first" }
+    if (-not (Test-Wt $Name)) { Fail "no worktree for job '$Name' on ${AB_PEER}: run agent-bridge $AB_PEER sync $Name first" }
+    Assert-JobDir $Name
     if ((Get-JobState $Name) -eq 'running') { Fail "job '$Name' is still running on ${AB_PEER}: agent-bridge $AB_PEER wait $Name (or stop $Name)" }
     Initialize-Bridge
     $jd = Get-JobDir $Name
     if (Test-Path -LiteralPath $jd) { Remove-Item -LiteralPath $jd -Recurse -Force }
     [void](New-Item -ItemType Directory -Force "$jd/steps")
     [void](New-Item -ItemType Directory -Force (Get-BuildDir $Name))
+    [IO.File]::WriteAllText("$(Get-BuildDir $Name)/.agent-bridge-origin", $Pfx)   # the sweep removes only build folders marked with its origin
     $jdWin = (Resolve-Path -LiteralPath $jd).Path
     $user = Get-Unb64 $AB_USER_B64
     $steps = @(Split-Steps $user)
@@ -291,7 +315,8 @@ function Op-Status { Assert-Repo; Get-MachineLine; foreach ($n in Get-JobNames) 
 # The job worktree as it is now, so the client can refuse to overwrite commits it hasn't fetched
 function Get-WtReport {
     $wt = Get-Wt $Name
-    if (Test-Path -LiteralPath $wt) {
+    Assert-JobDir $Name
+    if (Test-Wt $Name) {
         "WT_HEAD=$(git -C $wt rev-parse HEAD)"
         $a = git -C $wt rev-list --count "$(Get-Br $Name)..HEAD" 2>$null; "WT_AHEAD=$(if ($a) { $a } else { '?' })"
         "WT_DIRTY=$(@(git -C $wt status --porcelain).Count)"
@@ -323,9 +348,10 @@ function Op-Sync {
     $b = "$Bridge/bundles/$Pfx-$Name.bundle"
     $wt = Get-Wt $Name
     # Never move a job worktree that holds work the client hasn't fetched (the client checked; this is the backstop)
-    if (Test-Path -LiteralPath $wt) {
+    $exists = Test-Wt $Name
+    if ($exists) {
         if (git -C $wt status --porcelain) { Remove-Item -LiteralPath $b -ErrorAction SilentlyContinue; Fail "the worktree $wt has uncommitted changes; commit and fetch them, or done --force" }
-        $ahead = "$(git -C $wt rev-list --count "$(Get-Br $Name)..HEAD" 2>$null)"; if (-not $ahead) { $ahead = '0' }
+        $ahead = "$(git -C $wt rev-list --count "$(Get-Br $Name)..HEAD" 2>$null)"; if (-not $ahead) { $ahead = '?' }
         if ($ahead -ne '0' -and $AB_FORCE -ne '1') {
             Remove-Item -LiteralPath $b -ErrorAction SilentlyContinue
             Fail "the worktree $wt has $ahead commit(s) beyond what was synced: agent-bridge $AB_PEER fetch $Name first (or sync --force to drop them)"
@@ -339,7 +365,7 @@ function Op-Sync {
         git -C $Repo branch -f (Get-Br $Name) $AB_SHA 2>$null
         if ($LASTEXITCODE) { Fail "$AB_PEER doesn't have $AB_SHA" }
     }
-    if (Test-Path -LiteralPath $wt) {
+    if ($exists) {
         git -C $wt checkout -q --detach; git -C $wt checkout -q -B "$(Get-Br $Name)-wt" (Get-Br $Name)
     } else {
         [void](New-Item -ItemType Directory -Force "$Repo/.claude/worktrees")
@@ -386,6 +412,7 @@ function Op-Wait {
 }
 
 function Op-Stop {
+    Assert-JobDir $Name
     $jd = Get-JobDir $Name; $s = Get-JobState $Name
     if ($s -ne 'running') { "Job '$Name' isn't running (state: $s)."; return }
     [IO.File]::WriteAllText("$jd/stopped", (Get-Date -Format o))
@@ -404,7 +431,7 @@ function Op-Ls {
 
 function Op-FetchPrep {
     $wt = Get-Wt $Name; $base = Get-Br $Name
-    if (-not (Test-Path -LiteralPath $wt)) { Fail "no worktree for job '$Name' on $AB_PEER" }
+    if (-not (Test-Wt $Name)) { Fail "no worktree for job '$Name' on $AB_PEER" }
     git -C $Repo rev-parse -q --verify "refs/heads/$base" 2>$null | Out-Null
     if ($LASTEXITCODE) { Fail "the job's base branch $base is missing on $AB_PEER (removed by another cleanup tool?): its commits can't be told apart. Look with: agent-bridge $AB_PEER run -c 'git -C .claude/worktrees/bridge-$Pfx-$Name log --oneline -20'" }
     Initialize-Bridge
@@ -436,7 +463,7 @@ function Op-CleanScan {
     foreach ($n in Get-JobNames) {
         $wt = Get-Wt $n; $jd = Get-JobDir $n; $bd = Get-BuildDir $n
         $last = 0; $paths = @("$jd", "$jd/started", "$jd/exit", "$jd/log.txt", $bd)
-        if (Test-Path -LiteralPath $wt) {
+        if (Test-WtReal $n) {
             $last = [int64](git -C $wt log -1 --format=%ct)
             $gd = "$(git -C $wt rev-parse --absolute-git-dir 2>$null)"; if ($gd) { $paths += "$gd/HEAD", "$gd/index" }
             $head = "$(git -C $wt rev-parse HEAD)"; $dirty = @(git -C $wt status --porcelain).Count
@@ -452,23 +479,25 @@ function Op-CleanScan {
     }
     $global:LASTEXITCODE = 0
 }
-# Build folders this origin made (bridge-<origin>-* only, never anything else in a shared folder): ORPHAN when its job
-# is gone, STALE when nothing was built in it for AB_STALE_DAYS days. With AB_APPLY=1 they are removed.
+# Build folders this origin made (bridge-<origin>-* marked with its .agent-bridge-origin, never anything else in a shared
+# folder): ORPHAN when its job is gone, STALE when nothing was built in it for AB_STALE_DAYS days. With AB_APPLY=1 they
+# are removed. Lines are tab-separated, so paths with spaces survive.
 function Op-Sweep {
     $days = if ($AB_STALE_DAYS) { [int]$AB_STALE_DAYS } else { 7 }
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     foreach ($d in @(Get-ChildItem -LiteralPath (Get-BuildRoot) -Directory -Filter "bridge-$Pfx-*" -ErrorAction SilentlyContinue)) {
+        if ((Read-Text "$($d.FullName)/.agent-bridge-origin") -ne $Pfx) { continue }   # another origin's, or not ours at all
         $n = $d.Name.Substring("bridge-$Pfx-".Length); $path = $d.FullName -replace '\\', '/'
         $line = $null
-        if (-not (Test-Path -LiteralPath (Get-Wt $n)) -and -not (Test-Path -LiteralPath (Get-JobDir $n))) { $line = "ORPHAN $path" }
+        if (-not (Test-Path -LiteralPath (Get-Wt $n)) -and -not (Test-Path -LiteralPath (Get-JobDir $n))) { $line = "ORPHAN`t$path" }
         elseif ((Get-JobState $n) -ne 'running') {
             $newest = Get-Mtime $d.FullName
             foreach ($x in @(Get-ChildItem -LiteralPath $d.FullName -Directory -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath $d.FullName -Directory -Recurse -Depth 2 -Filter deps -ErrorAction SilentlyContinue)) {
                 $t = Get-Mtime $x.FullName; if ($t -gt $newest) { $newest = $t } }
             $age = [int][Math]::Floor(($now - $newest) / 86400)
-            if ($age -ge $days) { $line = "STALE $path $age" }
+            if ($age -ge $days) { $line = "STALE`t$path`t$age" }
         }
-        if ($line) { $line; if ($AB_APPLY -eq '1') { Remove-Item -LiteralPath $d.FullName -Recurse -Force; "removed $path" } }
+        if ($line) { $line; if ($AB_APPLY -eq '1') { Remove-Item -LiteralPath $d.FullName -Recurse -Force; "removed`t$path" } }
     }
 }
 

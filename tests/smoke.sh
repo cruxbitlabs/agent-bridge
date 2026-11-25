@@ -146,6 +146,37 @@ echo "-- fetch fails loudly when the base branch is gone"
 git -C "$T/peer" branch -D bridge/alpha/base-gone >/dev/null 2>&1
 expect_rc "fetch refuses without the base branch" 2 "$AB" fetch base-gone
 "$AB" done base-gone --force >/dev/null 2>&1
+echo "-- a peer named on the command line"
+expect_out "bash: <peer> first loads that peer" "No jobs from alpha on beta" "$AB" beta ls
+[ -z "$have_pwsh" ] || expect_out "pwsh: <peer> first loads that peer" "No jobs from alpha on beta" pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" beta ls
+echo "-- safety"
+expect_rc "--expect refuses .git" 2 "$AB" beta job x --expect .git/config -c true
+expect_rc "clean exits 0 (bash)" 0 "$AB" clean
+[ -z "$have_pwsh" ] || expect_rc "clean exits 0 (pwsh)" 0 pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" clean
+mkdir -p "$T/peer/.claude/worktrees/bridge-alpha-left"
+owner_branch="$(git -C "$T/peer" symbolic-ref --short HEAD)"
+expect_rc "sync refuses a leftover folder that isn't a worktree" 2 "$AB" sync left
+expect_rc "job refuses it too" 2 "$AB" job left -c true
+check "the owner's checkout kept its branch" test "$(git -C "$T/peer" symbolic-ref --short HEAD)" = "$owner_branch"
+check "and got no marker" test ! -e "$T/peer/.git/agent-bridge-job"
+rmdir "$T/peer/.claude/worktrees/bridge-alpha-left"
+AGENT_BRIDGE_SELF=alpha-x "$AB" sync y >/dev/null 2>&1
+expect_rc "a dash-prefix origin's worktree is refused (alpha + x-y vs alpha-x + y)" 2 "$AB" sync x-y
+AGENT_BRIDGE_SELF=alpha-x "$AB" done y >/dev/null 2>&1
+echo "-- sweep with spaces in the path"
+mkdir -p "$T/sp ace"; git clone -q "$T/origin.git" "$T/sp ace/peer" 2>/dev/null
+jq --arg r "$T/sp ace/peer" '.peers.delta = {ssh: "d", os: .peers.beta.os, repo: $r}' "$T/user.json" > "$T/user2.json"
+mkdir -p "$T/sp" && touch "$T/sp/keep"
+AGENT_BRIDGE_CONFIG="$T/user2.json" "$AB" delta sync sw >/dev/null 2>&1
+AGENT_BRIDGE_CONFIG="$T/user2.json" "$AB" delta job sw -c true >/dev/null 2>&1
+b="$T/sp ace/peer/.claude/agent-bridge/build"
+mkdir -p "$b/bridge-alpha-decoy"     # no origin marker: not the sweep's to remove
+git -C "$T/sp ace/peer" worktree remove --force "$T/sp ace/peer/.claude/worktrees/bridge-alpha-sw"; rm -rf "$T/sp ace/peer/.claude/agent-bridge/jobs/alpha-sw"
+expect_out "the orphaned build folder is listed with its full path" "would sweep $b/bridge-alpha-sw (its job is gone)" env AGENT_BRIDGE_CONFIG="$T/user2.json" "$AB" delta clean
+AGENT_BRIDGE_CONFIG="$T/user2.json" "$AB" delta clean --apply >/dev/null 2>&1
+check "clean --apply removed it" test ! -e "$b/bridge-alpha-sw"
+check "the unmarked decoy is kept" test -d "$b/bridge-alpha-decoy"
+check "nothing outside was touched" test -f "$T/sp/keep"
 echo "-- guard"
 printf 'SF:a\nLF:100\nLH:90\nend_of_record\n' > "$T/good.info"; printf 'SF:a\nLF:100\nLH:60\nend_of_record\n' > "$T/low.info"
 expect_out "guard records a first value" "ok: cov = 90.00" "$AB" guard cov --lcov "$T/good.info"

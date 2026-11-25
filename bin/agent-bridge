@@ -82,7 +82,7 @@ my_ips() {
 }
 
 # --- The repo, the configuration, this machine ---
-case "${1:-}" in ""|help|-h|--help) sed -n '2,/^set -eo/p' "$src" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;; version|--version) echo "agent-bridge $AB_VERSION"; exit 0 ;; esac
+case "${1:-}" in ""|help|-h|--help) sed -n '4,/^set -eo/p' "$src" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;; version|--version) echo "agent-bridge $AB_VERSION"; exit 0 ;; esac
 if [ "${1:-}" = is-job ]; then
   p="${2:-}"; [ -n "$p" ] || die "is-job <path>"
   gd="$(git -C "$p" rev-parse --absolute-git-dir 2>/dev/null)" || exit 1
@@ -118,8 +118,7 @@ peer=""
 if is_peer "${1:-}"; then peer="$1"; shift; fi
 cmd="${1:-}"; shift || true
 pick_peer() {
-  [ -z "$peer" ] || return 0
-  peer="${AGENT_BRIDGE_PEER:-$(cfg .default_peer)}"
+  [ -n "$peer" ] || peer="${AGENT_BRIDGE_PEER:-$(cfg .default_peer)}"
   if [ -z "$peer" ]; then
     local all; all="$(peer_names)"
     if [ -z "$all" ]; then die "no peers configured: see /agent-bridge:setup, or put one in $user_cfg"; fi
@@ -183,8 +182,8 @@ link_reason() {
   elif [ -s "$f" ]; then tail -1 "$f"
   else echo "ssh exited 255 without saying why"; fi
 }
-# Failures before the login (the command never ran), so one retry is safe
-transient() { grep -qiE 'timed out|Connection reset|kex_exchange_identification|Connection closed by|No route to host|Network is unreachable|Host is down' "$1" && ! grep -qi 'Timeout, server not responding' "$1"; }
+# Failures before the login (the command never ran), so one retry is safe ("Connection reset" is not one: it can come mid-command)
+transient() { grep -qiE 'timed out|kex_exchange_identification|Connection closed by|No route to host|Network is unreachable|Host is down' "$1" && ! grep -qi 'Timeout, server not responding' "$1"; }
 
 # ssh_call <timeout> <stdin file> <remote command>
 ssh_call() {
@@ -412,8 +411,8 @@ user_code() { # the job's script: a -f file, then presets, then each -c (one ste
   (( ${#opt_cs[@]} + ${#opt_presets[@]} )) || return 1
 }
 check_expect() { local e; for e in ${opt_expect[@]+"${opt_expect[@]}"}; do
-  [[ $e =~ ^(@build/)?[A-Za-z0-9._][A-Za-z0-9._/-]*$ && ! $e =~ (^|/)\.\.?(/|$) && $e != */ ]] \
-    || die "--expect takes a plain relative path (in the worktree, or @build/<path>), without '..': '$e'"; done; }
+  [[ $e =~ ^(@build/)?[A-Za-z0-9._][A-Za-z0-9._/-]*$ && ! $e =~ (^|/)(\.\.?|\.git)(/|$) && $e != */ ]] \
+    || die "--expect takes a plain relative path (in the worktree, or @build/<path>), without '..' or '.git': '$e'"; done; }
 code_of_state() { case $1 in exit=*) echo "${1#exit=}" ;; stopped) echo 143 ;; *) echo 125 ;; esac; }
 have_commit() { [ "$1" != none ] && git -C "$here" cat-file -e "$1^{commit}" 2>/dev/null; }
 
@@ -608,7 +607,7 @@ case "$cmd" in
     if [ -n "$opt_apply" ] && [ -n "$eligible" ]; then peer_op 600 remove AB_NAMES "$eligible"; fi
     peer_op 600 sweep AB_APPLY "${opt_apply:-0}" AB_STALE_DAYS "$opt_stale" > "$tmpd/sweep" || exit $?
     strip_cr "$tmpd/sweep"
-    while read -r tag d age; do
+    while IFS="$(printf '\t')" read -r tag d age; do   # tab-separated: paths may hold spaces
       case $tag in
         ORPHAN) echo "$([ -n "$opt_apply" ] && echo 'sweep' || echo 'would sweep') $d (its job is gone)" ;;
         STALE) echo "$([ -n "$opt_apply" ] && echo 'sweep' || echo 'would sweep') $d (no build for $age days; it's rebuilt on the next run)" ;;

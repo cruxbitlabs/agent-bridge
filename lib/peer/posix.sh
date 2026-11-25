@@ -45,6 +45,18 @@ br_of() { printf 'bridge/%s/%s' "$pfx" "$1"; }   # the base branch: what the cli
 jd_of() { printf '%s' "$bridge/jobs/$pfx-$1"; }
 bd_root() { if [ -n "${AB_BUILD_ROOT:-}" ]; then ab_expand "$AB_BUILD_ROOT"; else printf '%s' "$bridge/build"; fi; }
 bd_of() { printf '%s/bridge-%s-%s' "$(bd_root)" "$pfx" "$1"; }
+# A job worktree counts only when git agrees it is a worktree of its own: a leftover folder (after `git worktree prune`,
+# say) would make `git -C` fall through to the owner's checkout. And it must be this origin's: on its branch.
+wt_real() { local wt; wt="$(wt_of "$1")"; [ -d "$wt" ] && [ "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$wt" && pwd -P)" ]; }
+wt_check() { # 0 = this origin's worktree is there, 1 = no folder; anything else fails
+  local wt; wt="$(wt_of "$1")"
+  [ -e "$wt" ] || return 1
+  wt_real "$1" || ab_fail "$wt is a leftover folder, not a git worktree. Look at it, remove it by hand, and sync again"
+  [ "$(git -C "$wt" symbolic-ref -q --short HEAD 2>/dev/null)" = "$(br_of "$1")-wt" ] \
+    || ab_fail "$wt isn't on $(br_of "$1")-wt: another machine's job (machine names must not be a dash-prefix of each other), or changed by hand"
+  return 0
+}
+jd_check() { local jd; jd="$(jd_of "$1")"; [ ! -d "$jd" ] || [ "$(cat "$jd/origin" 2>/dev/null)" = "$pfx" ] || ab_fail "$jd belongs to another machine (machine names must not be a dash-prefix of each other)"; }
 need_repo() { [ -d "$repo/.git" ] || [ -f "$repo/.git" ] || ab_fail "no git repo at $repo (the peer's \"repo\" in the agent-bridge config)"; }
 
 # run with a wall-clock limit; 124 when it was killed
@@ -93,7 +105,7 @@ ab_job_line() {
   local n=$1 wt jd line ahead f steps=""
   wt="$(wt_of "$n")"; jd="$(jd_of "$n")"
   line="job=$n state=$(ab_state "$n")"
-  if [ -d "$wt" ]; then
+  if wt_real "$n"; then
     ahead="$(git -C "$wt" rev-list --count "$(br_of "$n")..HEAD" 2>/dev/null)" || ahead='?'
     line="$line branch=$(git -C "$wt" branch --show-current) head=$(git -C "$wt" rev-parse --short HEAD) ahead=$ahead dirty=$(git -C "$wt" status --porcelain | wc -l | tr -d ' ')"
   else
@@ -105,7 +117,7 @@ ab_job_line() {
   if [ -n "${2:-}" ]; then
     line="$line wt_gb=$(ab_gb "$(ab_kb "$wt")")"
     [ -s "$jd/started" ] && line="$line started=$(cat "$jd/started")"
-    [ -d "$wt" ] && line="$line subject=\"$(git -C "$wt" log -1 --format=%s | tr -d '"\\')\""
+    wt_real "$n" && line="$line subject=\"$(git -C "$wt" log -1 --format=%s | tr -d '"\\')\""
   fi
   printf '%s\n' "$line"
 }
@@ -153,7 +165,8 @@ ab_remove_job() {
   local n=$1 wt
   wt="$(wt_of "$n")"
   [ "$(ab_state "$n")" = running ] && ab_fail "job '$n' is still running; stop it first (agent-bridge $AB_PEER stop $n)"
-  if [ -d "$wt" ]; then
+  jd_check "$n"
+  if wt_check "$n"; then
     if [ "${AB_FORCE:-0}" = 1 ]; then git -C "$repo" worktree remove --force "$wt" || ab_fail "git worktree remove $wt failed"
     else
       [ -z "$(git -C "$wt" status --porcelain)" ] || ab_fail "$wt has uncommitted changes; not removing it (--force removes them)"
@@ -187,7 +200,8 @@ op_job_start() {
   local wt jd s tp
   need_repo
   wt="$(wt_of "$name")"; jd="$(jd_of "$name")"
-  [ -d "$wt" ] || ab_fail "no worktree for job '$name' on $AB_PEER: run agent-bridge $AB_PEER sync $name first"
+  wt_check "$name" || ab_fail "no worktree for job '$name' on $AB_PEER: run agent-bridge $AB_PEER sync $name first"
+  jd_check "$name"
   [ "$(ab_state "$name")" = running ] && ab_fail "job '$name' is still running on $AB_PEER: agent-bridge $AB_PEER wait $name (or stop $name)"
   ab_init
   rm -rf "$jd"; mkdir -p "$jd/steps"
@@ -199,6 +213,7 @@ op_job_start() {
   ab_unb64 "${AB_EXPECT_B64:-}" > "$jd/expect.txt"
   ab_split_steps "$jd"
   mkdir -p "$(bd_of "$name")"
+  echo "$pfx" > "$(bd_of "$name")/.agent-bridge-origin"   # the sweep removes only build folders marked with its origin
   {
     ab_q job_name "$name"; ab_q job_origin "$pfx"; ab_q job_peer "$AB_PEER"; ab_q job_wt "$wt"; ab_q job_build "$(bd_of "$name")"
     ab_q job_bridge "$bridge"; ab_q job_bg "$AB_BG"; ab_q job_session "$AB_SESSION"; ab_q job_reply_to "${AB_REPLY_TO:-}"
@@ -310,7 +325,8 @@ op_status() { need_repo; ab_machine_line; local n; for n in $(ab_job_names); do 
 # The job worktree as it is now, so the client can refuse to overwrite commits it hasn't fetched
 ab_wt_report() {
   local wt; wt="$(wt_of "$name")"
-  if [ -d "$wt" ]; then
+  jd_check "$name"
+  if wt_check "$name"; then
     echo "WT_HEAD=$(git -C "$wt" rev-parse HEAD)"
     echo "WT_AHEAD=$(git -C "$wt" rev-list --count "$(br_of "$name")..HEAD" 2>/dev/null || echo '?')"
     echo "WT_DIRTY=$(git -C "$wt" status --porcelain | wc -l | tr -d ' ')"
@@ -335,9 +351,11 @@ op_sync() {
   wt="$(wt_of "$name")"
   b="$bridge/bundles/$pfx-$name.bundle"
   # Never move a job worktree that holds work the client hasn't fetched (the client checked; this is the backstop)
-  if [ -d "$wt" ]; then
+  local exists=0
+  wt_check "$name" && exists=1
+  if [ $exists = 1 ]; then
     [ -z "$(git -C "$wt" status --porcelain)" ] || { rm -f "$b"; ab_fail "the worktree $wt has uncommitted changes; commit and fetch them, or done --force"; }
-    ahead="$(git -C "$wt" rev-list --count "$(br_of "$name")..HEAD" 2>/dev/null || echo 0)"
+    ahead="$(git -C "$wt" rev-list --count "$(br_of "$name")..HEAD" 2>/dev/null || echo '?')"
     if [ "$ahead" != 0 ] && [ "${AB_FORCE:-0}" != 1 ]; then
       rm -f "$b"; ab_fail "the worktree $wt has $ahead commit(s) beyond what was synced: agent-bridge $AB_PEER fetch $name first (or sync --force to drop them)"
     fi
@@ -348,7 +366,7 @@ op_sync() {
   else
     git -C "$repo" branch -f "$(br_of "$name")" "$AB_SHA" > /dev/null 2>&1 || ab_fail "$AB_PEER doesn't have $AB_SHA"
   fi
-  if [ -d "$wt" ]; then
+  if [ $exists = 1 ]; then
     { git -C "$wt" checkout -q --detach && git -C "$wt" checkout -q -B "$(br_of "$name")-wt" "$(br_of "$name")"; } || ab_fail "couldn't move $wt to $(br_of "$name")"
   else
     mkdir -p "$repo/.claude/worktrees"
@@ -403,6 +421,7 @@ op_wait() {
 
 op_stop() {
   local jd s pids
+  jd_check "$name"
   jd="$(jd_of "$name")"; s="$(ab_state "$name")"
   [ "$s" = running ] || { echo "Job '$name' isn't running (state: $s)."; return 0; }
   date +%Y-%m-%dT%H:%M:%S%z > "$jd/stopped"
@@ -425,7 +444,7 @@ op_ls() {
 op_fetch_prep() {
   local wt n b base
   wt="$(wt_of "$name")"; base="$(br_of "$name")"
-  [ -d "$wt" ] || ab_fail "no worktree for job '$name' on $AB_PEER"
+  wt_check "$name" || ab_fail "no worktree for job '$name' on $AB_PEER"
   git -C "$repo" rev-parse -q --verify "refs/heads/$base" > /dev/null \
     || ab_fail "the job's base branch $base is missing on $AB_PEER (removed by another cleanup tool?): its commits can't be told apart. Look with: agent-bridge $AB_PEER run -c 'git -C .claude/worktrees/bridge-$pfx-$name log --oneline -20'"
   ab_init
@@ -461,7 +480,7 @@ op_clean_scan() {
   for n in $(ab_job_names); do
     wt="$(wt_of "$n")"; gd=""
     last=0
-    if [ -d "$wt" ]; then
+    if wt_real "$n"; then
       last="$(git -C "$wt" log -1 --format=%ct)"
       gd="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)"
     fi
@@ -471,30 +490,34 @@ op_clean_scan() {
       m="$(ab_mtime "$d")"; [ "$m" -gt "$last" ] && last=$m
     done
     idle=99999; [ "$last" -gt 0 ] && idle=$(( ($(date +%s) - last) / 60 ))
-    if [ -d "$wt" ]; then
+    if wt_real "$n"; then
       head="$(git -C "$wt" rev-parse HEAD)"; dirty="$(git -C "$wt" status --porcelain | wc -l | tr -d ' ')"
       ahead="$(git -C "$wt" rev-list --count "$(br_of "$n")..HEAD" 2>/dev/null)" || ahead='?'
     else head=none; dirty=0; ahead=0; fi
     echo "JOB $n $head $dirty $(ab_state "$n") $idle $ahead"
   done
 }
-# Build folders this origin made (bridge-<origin>-* only, never anything else in a shared folder): ORPHAN when its job
-# is gone, STALE when nothing was built in it for AB_STALE_DAYS days. With AB_APPLY=1 they are removed.
+# Build folders this origin made (bridge-<origin>-* marked with its .agent-bridge-origin, never anything else in a shared
+# folder): ORPHAN when its job is gone, STALE when nothing was built in it for AB_STALE_DAYS days. With AB_APPLY=1 they
+# are removed. Lines are tab-separated, so paths with spaces survive.
 op_sweep() {
-  local d n root days=${AB_STALE_DAYS:-7} age
+  local d n root days=${AB_STALE_DAYS:-7} age a x line tab
+  tab="$(printf '\t')"
   root="$(bd_root)"
   for d in "$root/bridge-$pfx-"*; do
     [ -d "$d" ] || continue
+    [ "$(cat "$d/.agent-bridge-origin" 2>/dev/null)" = "$pfx" ] || continue   # another origin's, or not ours at all
     n="${d##*/}"; n="${n#bridge-"$pfx"-}"
-    if [ ! -d "$(wt_of "$n")" ] && [ ! -d "$(jd_of "$n")" ]; then echo "ORPHAN $d"
-    else
+    line=""
+    if [ ! -e "$(wt_of "$n")" ] && [ ! -d "$(jd_of "$n")" ]; then line="ORPHAN$tab$d"
+    elif [ "$(ab_state "$n")" != running ]; then
       age=$(( ($(date +%s) - $(ab_mtime "$d")) / 86400 ))
       for x in "$d"/* "$d"/*/deps "$d"/*/*/deps; do [ -e "$x" ] || continue; a=$(( ($(date +%s) - $(ab_mtime "$x")) / 86400 )); [ "$a" -lt "$age" ] && age=$a; done
-      [ "$age" -ge "$days" ] && [ "$(ab_state "$n")" != running ] && echo "STALE $d $age"
+      [ "$age" -ge "$days" ] && line="STALE$tab$d$tab$age"
     fi
-  done | while read -r tag d rest; do
-    echo "$tag $d${rest:+ $rest}"
-    if [ "${AB_APPLY:-0}" = 1 ]; then rm -rf "$d" && echo "removed $d"; fi
+    [ -n "$line" ] || continue
+    echo "$line"
+    if [ "${AB_APPLY:-0}" = 1 ]; then rm -rf "$d" && echo "removed$tab$d"; fi
   done
 }
 
