@@ -112,9 +112,11 @@ SSH (git credential helpers and keychains can need the owner's desktop session),
 - **Ask first:** installs on a peer, changes to its settings, sshd or firewall, and any widening of the link (more
   addresses or keys, a wider network, forwarding, beyond the LAN) need the owner's explicit OK. The setup scripts
   support networks, but the owner runs them; an agent never changes a firewall, `authorized_keys` or sshd on a peer
-  over the link (Claude Code's own safety checks refuse it too). `pair` writes `authorized_keys` and asks for sudo
-  (or a UAC prompt) to let the peer through sshd and the firewall only on the machine it runs on, after the owner
-  confirmed the code there.
+  over the link (Claude Code's own safety checks refuse it too). `pair` writes `authorized_keys` and asks for the
+  owner's password (sudo in a terminal; in an agent session, the system's own password dialog on macOS or a Linux
+  desktop, a UAC prompt on Windows) to let the peer through sshd and the firewall only on the machine it runs on,
+  after the owner confirmed the code there. Before the code, the only such request is for a machine with no SSH host
+  keys yet (`ssh-keygen -A`, which opens nothing); fleet joins answered by `advertise` never ask.
 - Payloads travel over SSH's stdin, not the command line, and are written to temporary files only the user can read.
 
 ## Install
@@ -155,8 +157,8 @@ side, on its own machine only:
   `known_hosts`, adds a `Host bridge-<peer>` block (key only, strict host-key checking, no forwarding) to
   `~/.ssh/config`, and adds the peer to `~/.config/agent-bridge/peers.json` (with `back_ssh`, both directions);
 - lets the other's key in from the other's addresses (`from="…",restrict` in `authorized_keys`), and has sshd allow
-  them: `setup/enable-ssh-<os>.sh --add` under sudo on macOS and Linux, `setup/enable-ssh-windows.ps1 -Add` through a
-  UAC prompt on Windows (which also turns the firewall rule on for those addresses only). `--network 192.0.2.0/24`
+  them: `setup/enable-ssh-<os>.sh --add` under sudo on macOS and Linux (from an agent session: the system's password
+  dialog), `setup/enable-ssh-windows.ps1 -Add` through a UAC prompt on Windows (which also turns the firewall rule on for those addresses only). `--network 192.0.2.0/24`
   lets the peer in from a whole network instead (for a client that moves between Wi-Fi and a cable; the owner's
   call). `--no-accept` pairs a machine that only connects out;
 - pings the other over the new link.

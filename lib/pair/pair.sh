@@ -298,6 +298,32 @@ sshd_allows() { # <from list>
   grep -q '^AllowUsers ' "$d" || sshd_unlimited
 }
 port_open() { (exec 3<>/dev/tcp/127.0.0.1/22) 2>/dev/null; }
+# A program run as root, asked of the owner in the system's own password dialog: an agent session has no terminal for
+# sudo (macOS's administrator prompt; polkit's on a Linux desktop). Every value goes in as an argument, never as script
+# text. Its stderr goes to ours; it returns the program's exit code, or 126 when the owner cancelled, nobody could be
+# asked, or nobody answered within 3 minutes. Never for an unattended join (advertise): nobody is there to answer.
+can_ask_admin() { [ -z "${AGENT_BRIDGE_UNATTENDED:-}" ] && { command -v osascript >/dev/null 2>&1 || { [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v pkexec >/dev/null 2>&1; }; }; }
+admin_dialog() { # <why, shown in the dialog> <program> <args>...
+  local why=$1 err rc p w n; shift
+  can_ask_admin || return 126
+  err="$(mktemp "${TMPDIR:-/tmp}/ab-admin.XXXXXX")"
+  if command -v osascript >/dev/null 2>&1; then
+    osascript -e 'on run argv' -e 'set c to quoted form of item 2 of argv' -e 'repeat with i from 3 to count of argv' \
+      -e 'set c to c & " " & quoted form of item i of argv' -e 'end repeat' \
+      -e 'do shell script c with prompt (item 1 of argv) with administrator privileges' -e 'end run' "$why" "$@" > /dev/null 2> "$err" &
+  else pkexec "$@" > /dev/null 2> "$err" & fi
+  p=$!
+  ( sleep "${AGENT_BRIDGE_ADMIN_SECONDS:-180}"; kill "$p" 2>/dev/null ) > /dev/null 2>&1 & w=$!
+  wait "$p"; rc=$?
+  kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+  if (( rc != 0 )) && command -v osascript >/dev/null 2>&1; then
+    # osascript ends the error with the program's exit code in brackets; -128 is the owner's Cancel
+    n="$(sed -n 's/.*(\(-\{0,1\}[0-9]\{1,\}\))$/\1/p' "$err" | tail -1)"
+    case $n in -128|"") rc=126 ;; *) rc=$n ;; esac
+  elif (( rc == 127 )); then rc=126; fi   # pkexec: no polkit agent to ask with
+  grep -v '^ *$' "$err" >&2; rm -f "$err"
+  return "$rc"
+}
 sshd_off() { if [ "$my_os" = macos ]; then echo "Remote Login is off: turn it on in System Settings > General > Sharing > Remote Login"; else echo "nothing listens on port 22: start the SSH server (sudo systemctl enable --now ssh, or sshd)"; fi; }
 sshd_allow() { # <from list>; prints one line: what happened (the explanations for a sudo prompt go to stderr)
   local s="$plugin/setup/enable-ssh-$my_os.sh" rc
@@ -306,7 +332,11 @@ sshd_allow() { # <from list>; prints one line: what happened (the explanations f
   if is_tty && [ -z "${PAIR_BG:-}" ]; then
     say "sshd must allow $my_user from $1: running sudo $s --add $1 $my_user (your password)"
     sudo "$s" --add "$1" "$my_user" >&2; rc=$?
-  else sudo -n "$s" --add "$1" "$my_user" >/dev/null 2>&1; rc=$?; fi
+  elif sudo -n true 2>/dev/null; then sudo -n "$s" --add "$1" "$my_user" >/dev/null 2>&1; rc=$?
+  else
+    admin_dialog "agent-bridge pair: let ${peer:-the other machine} in over SSH, as $my_user, from $1 only (key only, no forwarding). Type your password only if you started this pairing." \
+      /bin/bash "$s" --add "$1" "$my_user" 2>/dev/null; rc=$?
+  fi
   case $rc in
     0) echo "sshd: allows $my_user from $1"; return 0 ;;
     3) echo "sshd: allows $my_user from $1, but $(sshd_off)"; return 1 ;;
@@ -532,13 +562,18 @@ pair_run() {
   [[ $my_user =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail "this user name ($my_user) can't be used for pairing (letters, digits, . _ - only)"
   local hk=-
   if [ -n "$accept" ]; then
-    if [ ! -r "$host_key_file" ]; then
-      if is_tty && [ -z "${PAIR_BG:-}" ] && [ "${AGENT_BRIDGE_PAIR_SSHD:-}" != skip ]; then
+    if [ ! -r "$host_key_file" ] && [ "${AGENT_BRIDGE_PAIR_SSHD:-}" != skip ]; then
+      # The host keys only (part of what both sides commit to): nothing is turned on or opened before the code
+      local kg=/usr/bin/ssh-keygen; [ -x "$kg" ] || kg="$(command -v ssh-keygen)"
+      if is_tty && [ -z "${PAIR_BG:-}" ]; then
         say "this machine has no SSH host key yet: making them (sudo ssh-keygen -A)"
-        sudo ssh-keygen -A >/dev/null || fail "couldn't make the host keys"
+        sudo "$kg" -A >/dev/null || fail "couldn't make the host keys"
+      elif can_ask_admin; then
+        st preparing "self=$self" "waiting=the owner's password, for this machine's SSH host keys (ssh-keygen -A)"
+        admin_dialog "agent-bridge pair: make this machine's SSH host keys (ssh-keygen -A), so it can pair. Nothing is turned on or opened to the network." "$kg" -A 2>/dev/null || true
       fi
-      [ -r "$host_key_file" ] || fail "no SSH host key here ($host_key_file): run 'sudo ssh-keygen -A' first, or pair with --no-accept (this machine then only connects out)"
     fi
+    [ -r "$host_key_file" ] || fail "no SSH host key here ($host_key_file): run 'sudo ssh-keygen -A' first, or pair with --no-accept (this machine then only connects out)"
     hk="$(awk '{ print $2; exit }' "$host_key_file")"; valid_key "$hk" || fail "$host_key_file isn't an ssh-ed25519 public key"
   fi
 
@@ -798,7 +833,7 @@ do_advertise() {
             case " $tried " in *" $n:"*) [ $(( $(date +%s) - $(printf '%s' "$tried" | tr ' ' '\n' | sed -n "s/^$n://p" | tail -1) )) -ge 600 ] || continue ;; esac
             tried="$(printf '%s' "$tried" | tr ' ' '\n' | grep -v "^$n:" | tr '\n' ' ') $n:$(date +%s)"
             flog "advertise: $n asks to join (fleet $fl)"
-            if bash "$src" pair "$n" --fleet-only --timeout 120 >> "$fleet_log" 2>&1; then flog "advertise: paired with $n"; else flog "advertise: pairing with $n failed"; fi
+            if AGENT_BRIDGE_UNATTENDED=1 bash "$src" pair "$n" --fleet-only --timeout 120 >> "$fleet_log" 2>&1; then flog "advertise: paired with $n"; else flog "advertise: pairing with $n failed"; fi
           done < <(ds_list "$raw" | awk -F'\t' '$1 !~ /_/')
         fi
         # The browser's record of what it saw only grows: start it afresh every 10 minutes (it drops what's gone)

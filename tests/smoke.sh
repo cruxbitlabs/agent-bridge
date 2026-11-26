@@ -426,6 +426,7 @@ side() {
 export HOME=$d AGENT_BRIDGE_CONFIG=$d/peers.json AGENT_BRIDGE_SELF=$2 AGENT_BRIDGE_SSH_DIR=$d/ssh AGENT_BRIDGE_HOST_KEY=$d/hostkey.pub
 export AGENT_BRIDGE_PAIR_SSHD=skip AGENT_BRIDGE_PAIR_PING=skip AGENT_BRIDGE_DISCOVERY=dir:${d%/*}/net AGENT_BRIDGE_MY_IPS=$3
 export DS_HOST=$2.local XDG_CACHE_HOME=$d/cache LOCALAPPDATA=$d/cache AGENT_BRIDGE_USER=u$2 AGENT_BRIDGE_LOOKUP_SECONDS=2 AGENT_BRIDGE_PAIR_NOTIFY=off
+export AGENT_BRIDGE_UNATTENDED=1   # never a real password dialog during the tests (the dialog's own test clears it, with a stand-in)
 ENV
 }
 as() { local d=$1 c=$2; shift 2; ( . "$d/env"; [ -z "${AB_NOTIFY:-}" ] || export AGENT_BRIDGE_PAIR_NOTIFY="$AB_NOTIFY"; [ -z "${AB_ENV:-}" ] || export ${AB_ENV?}; if [ "$c" = sh ]; then bash "$root/lib/pair/pair.sh" "$@"; else pwsh -NoProfile -File "$root/lib/pair/pair.ps1" "$@"; fi ) 2>&1; }
@@ -539,8 +540,35 @@ printf 'AllowUsers bob ualpha@192.0.2.20\n' >> "$E/sshd_config.d/010-agent-bridg
 expect_out "sshd: the drop-in's own AllowUsers counts then" "allows" sa 192.0.2.20
 sed '$d' "$E/sshd_config.d/010-agent-bridge.conf" > "$E/x" && mv "$E/x" "$E/sshd_config.d/010-agent-bridge.conf"; printf 'Port 22\n' > "$E/sshd_config"
 if [ "$(id -u)" != 0 ]; then chmod 000 "$E/sshd_config"; expect_out "sshd: a config it can't read means it can't tell" "doesn't allow" sa 192.0.2.20; chmod 644 "$E/sshd_config"; fi
+# The owner's password dialog, for an agent session (no terminal for sudo): a stand-in osascript records each argument
+mkdir -p "$T/admin-bin"
+printf '#!/bin/sh\n# no cached sudo here\nexit 1\n' > "$T/admin-bin/sudo"
+cat > "$T/admin-bin/osascript" <<'STUB'
+#!/bin/sh
+# a stand-in for the administrator dialog: each argument on its own record, then "the owner typed the password"
+mkdir -p "$AB_REC"; i=0; for a in "$@"; do i=$((i + 1)); printf '%s\n' "$a" > "$AB_REC/arg.$i"; done
+exit 0
+STUB
+chmod +x "$T/admin-bin/sudo" "$T/admin-bin/osascript"; mkdir -p "$T/sshetc-none"
+admin_flow() { # the plugin in a folder whose path holds a space and a quote: the values go in as arguments, never as script text
+  local P="$T/plug in\"q" A="$T/pair-admin/alpha" B="$T/pair-admin/beta" code i
+  mkdir -p "$P"; cp -R "$root/bin" "$root/lib" "$root/setup" "$P/"
+  side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20
+  ( . "$A/env"; export PATH="$T/admin-bin:$PATH" AB_REC="$T/rec-admin" AGENT_BRIDGE_PAIR_SSHD=run AGENT_BRIDGE_SSHD_ETC="$T/sshetc-none"
+    unset AGENT_BRIDGE_UNATTENDED; exec bash "$P/lib/pair/pair.sh" pair --bg ) > /dev/null 2>&1 & as "$B" sh pair --bg > /dev/null &
+  wait
+  code="$(net_code "$T/pair-admin/net")"
+  owner_types "$code" "$A" sh pair --confirm > /dev/null & owner_types "$code" "$B" sh pair --confirm > /dev/null &
+  wait
+  for i in $(seq 1 20); do grep -qE '^phase=(done|failed)' "$A/cache/agent-bridge/pair/state" && break; sleep 1; done
+  check "admin dialog: the setup script's path arrives whole, as one argument" grep -qxF "$(cd "$P" && pwd)/setup/enable-ssh-$os.sh" "$T"/rec-admin/arg.*
+  check "admin dialog: and the addresses and user, each as its own" sh -c "grep -qx 192.0.2.20 '$T'/rec-admin/arg.* && grep -qx ualpha '$T'/rec-admin/arg.*"
+  check "admin dialog: the AppleScript text holds no value" sh -c "! grep -h -e argv -e 'do shell script' '$T'/rec-admin/arg.* | grep -q -e 'plug in' -e 192.0.2"
+  expect_out "admin dialog: the owner's password let the peer in" "sshd=sshd: allows ualpha from 192.0.2.20" cat "$A/cache/agent-bridge/pair/state"
+}
+admin_flow
 # The setup script ran, but the SSH server isn't listening (exit 3): pairing says so instead of "allows"
-mkdir -p "$T/sudo3"; printf '#!/bin/sh\nexit 3\n' > "$T/sudo3/sudo"; chmod +x "$T/sudo3/sudo"
+mkdir -p "$T/sudo3"; printf '#!/bin/sh\n# sudo -n true: no password needed; the setup script: exit 3\n[ "$2" = true ] && exit 0\nexit 3\n' > "$T/sudo3/sudo"; chmod +x "$T/sudo3/sudo"
 sshd3_flow() {
   local A="$T/pair-sshd3/alpha" B="$T/pair-sshd3/beta" code i
   side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20; mkdir -p "$T/sshetc-empty"
@@ -616,7 +644,9 @@ fleet_flow() { # <label> <client a> <client b> <same|diff|join>
     join)
       as "$A" "$2" fleet accept on --network 192.0.2.0/24 > /dev/null
       # exec: $! is the advertiser itself, so the kill below reaches it (a leftover would answer joins forever)
-      ( . "$A/env"; if [ "$2" = sh ]; then exec bash "$root/lib/pair/pair.sh" advertise --run; else exec pwsh -NoProfile -File "$root/lib/pair/pair.ps1" advertise --run; fi ) > /dev/null 2>&1 &
+      ( . "$A/env"; export PATH="$T/admin-bin:$PATH" AB_REC="$T/rec-unattended-$L" AGENT_BRIDGE_PAIR_SSHD=run AGENT_BRIDGE_SSHD_ETC="$T/sshetc-none"
+        unset AGENT_BRIDGE_UNATTENDED   # the advertiser marks its own joins unattended
+        if [ "$2" = sh ]; then exec bash "$root/lib/pair/pair.sh" advertise --run; else exec pwsh -NoProfile -File "$root/lib/pair/pair.ps1" advertise --run; fi ) > /dev/null 2>&1 &
       local ap=$!
       sleep 3
       expect_out "$L: pair --fleet joins a member that accepts, with no code" "no code needed" as "$B" "$3" pair --fleet
@@ -625,7 +655,8 @@ fleet_flow() { # <label> <client a> <client b> <same|diff|join>
       expect_out "$L: and logged it" "advertise: paired with beta" cat "$A/cache/agent-bridge/fleet.log"
       expect_out "$L: a second pair --fleet finds nothing new" "already paired here" as "$B" "$3" pair --fleet
       pkill -P "$ap" 2>/dev/null; kill "$ap" 2>/dev/null; wait "$ap" 2>/dev/null
-      check "$L: and the advertiser is gone after the test" sh -c "! kill -0 $ap 2>/dev/null" ;;
+      check "$L: and the advertiser is gone after the test" sh -c "! kill -0 $ap 2>/dev/null"
+      check "$L: an unattended join never opens a password dialog" test ! -e "$T/rec-unattended-$L" ;;
   esac
 }
 fleet_flow fleet-same sh sh same

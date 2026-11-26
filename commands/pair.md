@@ -16,7 +16,9 @@ itself).
    code the other machine shows: tell them it's there, and never answer it yourself. If it says the codes differ,
    stop and tell the user: something else answered, or a side restarted; nothing was written here. If there is no
    desktop, the user runs `agent-bridge pair --confirm` in a terminal on this machine.
-5. `agent-bridge pair --status` until `phase=done`. Report the `link=` and `sshd=` lines. If the `sshd:` line names a
+5. A password dialog may open on this machine (macOS, a Linux desktop) or a UAC prompt (Windows): it lets the other
+   machine in through sshd and the firewall. Tell the user it's theirs to answer. `agent-bridge pair --status` until
+   `phase=done`. Report the `link=` and `sshd=` lines. If the `sshd:` line names a
    command, show it to the user (they run it: sudo, or an elevated PowerShell); if it says Remote Login is off or
    nothing listens on port 22, tell them to turn the SSH server on (macOS: System Settings > General > Sharing). Never run sudo yourself
    without the user, and never change the other machine's settings over the link.
