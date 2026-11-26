@@ -22,7 +22,7 @@ copy or send a private key. Peer name: `$ARGUMENTS` (ask if empty: short, lowerc
 2. **Key (here).** `ssh-keygen -t ed25519 -N '' -C 'agent-bridge <self> to <peer>' -f ~/.ssh/agent_bridge_<peer>_ed25519`
    (skip if it exists). Show the user the `.pub` line only.
 3. **Peer side (the user runs it there, as admin).**
-   - Windows: copy `${CLAUDE_PLUGIN_ROOT}/setup/enable-ssh-windows.ps1` to that machine and run in an elevated pwsh:
+   - Windows: copy the plugin's `setup/enable-ssh-windows.ps1` to that machine and run in an elevated pwsh:
      `.\enable-ssh-windows.ps1 -SourceIPs <this machine's IPs or network> -PubKey '<the .pub line>'`.
    - macOS: `sudo setup/enable-ssh-macos.sh <this machine's IPs or network, comma-separated> <user> '<the .pub line>'`.
    - Linux: `sudo setup/enable-ssh-linux.sh <this machine's IPs or network, comma-separated> <user> '<the .pub line>'`.
@@ -46,7 +46,7 @@ copy or send a private key. Peer name: `$ARGUMENTS` (ask if empty: short, lowerc
      ClearAllForwardings yes
    ```
 6. **agent-bridge config (here).** Create or extend `~/.config/agent-bridge/peers.json` (see
-   `${CLAUDE_PLUGIN_ROOT}/examples/peers.example.json`): `self`, and under `peers.<name>`: `ssh` (the alias), `os`,
+   the plugin's `examples/peers.example.json`): `self`, and under `peers.<name>`: `ssh` (the alias), `os`,
    `repo` (or `repos` per project), `allowed_from` (this machine's IPs or network), and optionally `addresses` (the
    peer's addresses, tried when its name doesn't resolve), `build_dir`, `jobs` (a cap on parallel build jobs, for a
    Windows machine that runs out of commit memory), `back_ssh` (the peer's alias for this machine, once the reverse link

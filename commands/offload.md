@@ -16,8 +16,9 @@ Use the agent-bridge skill (workflows W2 and W3). Request: `$ARGUMENTS`.
 4. Pick a job name: lowercase with dashes, from the branch and the purpose (e.g. `feat-x-tests`). Then
    `agent-bridge <peer> sync <job>` and `agent-bridge <peer> job <job> --bg --preset <name>` (or `-c '<command>'`;
    several `-c` make several steps). Add `--expect <path>` for any report the job must produce.
-5. Wait without blocking the user: `agent-bridge watch --once --new` with `run_in_background`, or
-   `agent-bridge <peer> wait <job>` when they asked to wait. Then report each step's summary line (passed/failed
+5. Wait without blocking the user: with the plugin's monitor running, the job's done notice arrives by itself;
+   otherwise `agent-bridge watch --once --new` with `run_in_background`, or `agent-bridge <peer> wait <job>` when
+   they asked to wait. Then report each step's summary line (passed/failed
    counts, failing test names, crashes) and, for a failure, the relevant part of `agent-bridge <peer> logs <job>
    --step NN -n 80`.
 6. Leave the job in place for the next round (its build folder stays warm) and tell the user; `done <job>` when the

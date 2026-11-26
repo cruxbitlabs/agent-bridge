@@ -1,11 +1,11 @@
 ---
 description: Show the peer's load, your jobs there, who is working there, and unread messages
 argument-hint: "[peer]"
+allowed-tools: Bash(agent-bridge status:*), Bash(agent-bridge ls:*), Bash(agent-bridge inbox:*), Bash(agent-bridge config:*)
 ---
 
-Use the agent-bridge skill. The CLI is `agent-bridge` on macOS/Linux, or
-`pwsh -NoProfile -File "${CLAUDE_PLUGIN_ROOT}/bin/agent-bridge.ps1"` on Windows. Peer: `$ARGUMENTS` (leave it out
-when empty: the default peer is used; `agent-bridge config` lists them).
+Use the agent-bridge skill. Peer: `$ARGUMENTS` (leave it out when empty: the default peer is used; `agent-bridge
+config` lists them).
 
 1. `agent-bridge $ARGUMENTS status`, then `agent-bridge $ARGUMENTS ls`.
 2. `agent-bridge inbox --unread --pull`.

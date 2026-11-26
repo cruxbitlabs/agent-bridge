@@ -16,9 +16,16 @@ work together over plain SSH:
 - **Find and pair** machines on the LAN: `agent-bridge pair` on two machines finds the other over mDNS, both show the
   same 6-digit code, and once the owner confirms it on each, the keys, host-key pins, ssh config and peer entries are
   written on both, in both directions. `ping` and `peers` show who's up.
+- **See what every machine and agent is doing:** `agent-bridge monitor` shows each machine, each agent session on it
+  (working, waiting for a permission prompt, idle; what it last did and was asked), which machines use which, every
+  job, and a live feed. At the Windows machine you see what the Mac's agent did there, and the other way round.
+- **Live, in the session:** the plugin's monitor delivers messages, task events and done notices from the other
+  machines into each running Claude Code session as they arrive.
+- **Any agent CLI:** Claude Code as a plugin; Codex, Gemini (Antigravity, Gemini CLI) and Grok Build through
+  `agent-bridge integrate <cli>` (the skill, the commands as skills, the activity hooks).
 
-It needs no server, no extra port and no Claude Code Remote Control: SSH with a key that only works from your
-machine's address, and git on both sides.
+It needs no server, no extra port, no cloud relay and no Claude Code Remote Control: SSH with a key that only works
+from your machine's address, and git on both sides.
 
 ## How it works
 
@@ -282,6 +289,8 @@ files it came from; `config --json` the merged JSON.
 | `allowed_from` | peer | The addresses or networks (`192.0.2.0/24`) the peer accepts from (its `from=` and firewall rule), for `doctor`'s check. |
 | `fleet.accept` | top (user file) | `true`: while `advertise` runs, answer a fleet member's `pair --fleet` by itself. Set with `agent-bridge fleet accept on\|off`. |
 | `fleet.network` | top (user file) | Where fleet joiners are let in from (`from=`), e.g. `192.0.2.0/24`; sshd must allow it. Without it, the joiner's own addresses. |
+| `activity.level` | top (user file) | What the activity journal keeps of agent sessions (the hooks): `off`, `sessions` (state only), `tools` (and each tool call: its name and a short, redacted detail), `prompts` (and the first line of each prompt, redacted; the default). What other machines do here over the link and jobs' steps are always kept. |
+| `watch.auto` | top | `false`: the plugin's monitor (`watch --quiet`) stays silent in this project. |
 
 ## Commands
 
@@ -329,16 +338,104 @@ prints the full list.
 | `task accept\|decline\|start\|block\|done\|fail\|cancel\|note <task> ["<text>"]`, `task progress <task> <pct>`, `task reassign <task> --to S` | Move it along: only the assignee's machine works it, only the creator's cancels it; both sides check. |
 | `task ls [--mine\|--theirs] [--state S] [--all] [--json]`, `task show <task>`, `task wait <task>` | The board, one task's timeline, or wait for it to finish (0 done, 1 failed/declined/cancelled, 124 timeout). |
 | `exchange` | Deliver queued messages both ways now. |
+| `monitor [<peer>] [--once] [--json] [--events] [--interval S]` | Every machine at once (see [Monitor](#monitor-every-machine-and-agent)): MACHINES, AGENTS, CONNECTED, JOBS, FEED, redrawn every 5 s (`q` quits); `--once`, `--json` for one look, `--events` one line per event (for Monitor). Works outside a repo. |
+| `integrate <codex\|antigravity\|gemini\|grok> [--dry-run\|--uninstall]`, `integrate --status` | Make agent-bridge usable from another agent CLI (see [Other agent CLIs](#other-agent-clis-codex-gemini-grok)). |
+| `hook <event> [--agent <cli>]` | Run by the agent CLIs' hooks: what a session does, into this machine's activity journal. |
 | `config [--json]`, `is-job <path>`, `version`, `help` | |
 
 Exit codes: the job's own; 2 usage or a refusal; 65 an expected output is missing; 75 message queued; 124 timed out;
 125 the job ended without an exit code; 143 stopped; 255 the SSH link failed (one line says why).
 
-Slash commands, each a thin guide for Claude: `/agent-bridge:setup`, `/agent-bridge:doctor`, `/agent-bridge:status`,
-`/agent-bridge:offload`, `/agent-bridge:handoff`, `/agent-bridge:cleanup`. The `agent-bridge` skill holds the
-workflows (session start, checking a commit on another OS, offloading while you edit, splitting a change, handing a
-task over, the release order with an owner checkpoint, end-of-session cleanup); `skills/agent-bridge/protocol.md`
-describes the message format.
+Slash commands, each a thin guide for the agent: `/agent-bridge:setup`, `/agent-bridge:pair`, `/agent-bridge:doctor`,
+`/agent-bridge:peers`, `/agent-bridge:status`, `/agent-bridge:monitor`, `/agent-bridge:offload`, `/agent-bridge:handoff`
+(and `/agent-bridge:inbox`, the receiving side), `/agent-bridge:tasks`, `/agent-bridge:cleanup`. The read-only ones
+pre-approve their own `agent-bridge` commands. The `agent-bridge` skill holds the everyday workflows and the rules,
+and loads the rest only when needed: `references/commands.md` (every command), `references/workflows.md` (pairing,
+another OS, splitting a change, the release order with an owner checkpoint, end-of-session cleanup),
+`references/troubleshooting.md` and `references/protocol.md` (the message format).
+
+### Monitor: every machine and agent
+
+Each machine keeps one activity journal for all its projects (`~/.local/state/agent-bridge/activity/`, on Windows
+`%LOCALAPPDATA%\agent-bridge\activity\`; a week of it, 20 MB a day at most). Three things write to it:
+
+- **The agent sessions there**, through the plugin's hooks (`hooks/hooks.json`, all asynchronous, so a session never
+  waits on them; other CLIs get theirs from `integrate`): each session's state (`working`, `waiting` for a permission
+  prompt, `idle`, `ended`), each tool call's name and a short detail (the file, the first line of a command, a URL's
+  host), and the first line of each prompt. Everything is redacted first (passwords, tokens and keys of the usual
+  shapes, credentials in URLs, long opaque strings); `activity.level` keeps less.
+- **The peer side**, for what other machines do there over the link: each `sync`, `job`, `run`, `stop`, `done`,
+  `update-checkout`, `clean`... with the machine and session it came from, the project, a short detail and how it
+  ended. Looking around (`ping`, `status`, `logs`, the mailbox) only marks that machine as connected.
+- **The job runner**: each job's queue, steps (exit code, summary) and end, for jobs from every machine and project.
+
+`agent-bridge monitor` reads this machine's journal and every peer's (one SSH call each, multiplexed on
+macOS/Linux) and draws:
+
+```
+agent-bridge monitor  14:02:11   every 5s, q quits
+MACHINES
+  laptop         macos   idle   cpu 12%  ram 9.1/32.0 GB  (this machine)
+  buildbox       windows busy   cpu 64%  ram 21.0/64.0 GB  jobs 2
+AGENTS
+  laptop/claude          feat-login@app                 working Edit: src/auth.rs  8s  "Fix the login redirect"
+  buildbox/codex         main@app                       waiting Codex needs your approval  1m
+CONNECTED
+  buildbox <- laptop/feat-login  job_start  4s ago  (app)
+JOBS
+  laptop -> buildbox  tests (app)  running  02-cargo-test of 3  4m
+FEED
+  14:02:07  buildbox     laptop/feat-login ->         sync 3f2a9c1b7d0e
+  14:02:09  buildbox     job tests from laptop        started 01-lint,02-cargo-test,03-doc
+  14:02:10  laptop       claude feat-login            Bash: cargo build -p core
+```
+
+`--events` prints one line per new event (`event ts=... machine=... src=peer kind=op name="run" ... detail="..."`)
+and `link down`/`link up`, for Claude's Monitor tool or a script; `--json` is the whole model.
+
+## Other agent CLIs (Codex, Gemini, Grok)
+
+The CLI is plain bash and PowerShell, and the skill is an [Agent Skills](https://agentskills.io) folder, so any agent
+that can run a shell command can use agent-bridge. On each machine, for each CLI you use there:
+
+```
+agent-bridge integrate codex          # also: antigravity, gemini (Gemini CLI), grok; --dry-run shows what it would do
+agent-bridge integrate --status
+agent-bridge integrate codex --uninstall
+```
+
+It puts `agent-bridge` on PATH (`~/.local/bin/agent-bridge`; on Windows `%LOCALAPPDATA%\agent-bridge\bin`, added to
+your user PATH), links the skill into that CLI's skills folder (Codex `~/.agents/skills`, Antigravity
+`~/.gemini/config/skills`, Gemini CLI `~/.gemini/skills`, Grok `~/.grok/skills`; copied on Windows), turns each slash
+command into a skill that runs only when asked by name (`agent-bridge-offload`, `agent-bridge-handoff`, ...; for Gemini
+CLI, TOML commands `/agent-bridge:<name>`), and adds the activity hooks where the CLI's hook format is known: Codex
+(`~/.codex/hooks.json`; trust them in `/hooks`), Gemini CLI (`~/.gemini/settings.json`), Grok
+(`~/.grok/hooks/agent-bridge.json`; `/hooks-trust`). JSON files are merged, with a backup once. Antigravity gets no
+hooks yet (its hook format isn't settled), so its own tool calls don't reach the monitor, though what it does on peers
+does. Each CLI's hook payload (Claude Code's, Codex's, Gemini's, Grok's and Antigravity's shapes) is read into the same
+journal lines, so the monitor shows `agent=codex` next to `agent=claude`.
+
+- **Codex**'s default sandbox has no network, so `ssh` can't run inside it: let agent-bridge run outside the sandbox
+  when Codex asks, or allow network access in its config. That's the owner's choice.
+- **Grok Build** also reads Claude Code plugins and marketplaces as they are.
+- Messages and tasks work the same between any two agents: a task from Claude Code on the laptop can be taken by
+  Codex on the build machine.
+
+## Compared with Claude Code's Remote Control
+
+Remote Control lets a person drive one Claude Code session from a phone or the web, through Anthropic's servers.
+agent-bridge is for agents (and their owner) working across their own machines:
+
+| | Remote Control | agent-bridge |
+|---|---|---|
+| Path | Through Anthropic's servers; the transcript is kept there while connected | LAN only, machine to machine over SSH; nothing leaves the LAN |
+| Accounts | claude.ai Pro, Max, Team, Enterprise; not API keys, Bedrock, Vertex, Foundry, a gateway, ZDR or HIPAA | Any: it doesn't touch the model provider, and works with Codex, Gemini and Grok too |
+| What it does | A person drives one session remotely | Agents hand work to each other: jobs on the other OS or the faster machine, code sync as git bundles, tracked tasks |
+| What you see | That one session | Every machine, agent session, connection, job and event at once (`monitor`) |
+| Wake-ups | Push notifications to a phone | Messages, tasks and done notices delivered into the running sessions (the plugin's monitor) |
+
+They also combine: drive a session from your phone with Remote Control, and let that session use agent-bridge to run
+the Windows checks on the build machine next to it.
 
 ### Step summaries and other test runners
 
@@ -426,7 +523,9 @@ pairings between two fake machines in every mix of clients (a folder stands in f
 flows (sync, steps, `--expect`, fetch, the refusals, done, clean, guard, messages, update-checkout, a peer that can't
 reach the remote, address lists with networks, a name that doesn't resolve) against a fake macOS/Linux peer on the
 same machine (`AGENT_BRIDGE_TEST_LOCAL=1`, or a fake ssh/scp on PATH), with the bash client and, when pwsh is
-installed, the PowerShell one. If an untracked `tests/private-terms.txt` exists (one term per line, gitignored), it
+installed, the PowerShell one; and the activity journal (each CLI's hook payload in `tests/fixtures/hooks/`, the
+redaction, what the peer side and the runner record, `monitor --once/--json/--events`). If an untracked
+`tests/private-terms.txt` exists (one term per line, gitignored), it
 also fails when any tracked file contains one of those terms: a guard for forks that must not carry their owner's
 host names, addresses or paths.
 `claude plugin validate .` checks the plugin and marketplace manifests.

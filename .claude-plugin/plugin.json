@@ -1,8 +1,8 @@
 {
   "name": "agent-bridge",
   "displayName": "Agent Bridge",
-  "version": "0.2.0",
-  "description": "Let Claude Code agents on two or more LAN machines (macOS, Linux, Windows) find and pair with each other, offload builds and tests, sync code as git bundles, run jobs and message each other over plain SSH.",
+  "version": "0.3.0",
+  "description": "Let coding agents (Claude Code, Codex, Gemini, Grok) on two or more LAN machines (macOS, Linux, Windows) find and pair with each other, offload builds and tests, sync code as git bundles, run jobs, hand each other tasks, and see what every machine and agent is doing, over plain SSH.",
   "author": {
     "name": "Cruxbit Labs"
   },
@@ -21,6 +21,10 @@
     "multi-machine",
     "agents",
     "mdns",
-    "pairing"
+    "pairing",
+    "monitor",
+    "codex",
+    "gemini",
+    "grok"
   ]
 }

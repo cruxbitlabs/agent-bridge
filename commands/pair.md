@@ -3,12 +3,11 @@ description: Pair this machine with another one on the LAN running agent-bridge 
 argument-hint: "[peer name]"
 ---
 
-Use the agent-bridge skill, workflow W0. The CLI is `agent-bridge` on macOS/Linux, or
-`pwsh -NoProfile -File "${CLAUDE_PLUGIN_ROOT}/bin/agent-bridge.ps1"` on Windows. Peer: `$ARGUMENTS` (optional: the
-only other machine pairing is picked by itself).
+Use the agent-bridge skill, workflow W0. Peer: `$ARGUMENTS` (optional: the only other machine pairing is picked by
+itself).
 
 1. `agent-bridge discover` and show the user what's on the LAN. Ask them to run `agent-bridge pair` on the other
-   machine now (on Windows: `pwsh -File <plugin>/bin/agent-bridge.ps1 pair`).
+   machine now (in a terminal there; on Windows, PowerShell 7 and `agent-bridge.cmd` or `agent-bridge.ps1`).
 2. `agent-bridge pair --bg $ARGUMENTS`, then `agent-bridge pair --status` until `phase=code` (or `phase=failed`: report
    the reason and stop).
 3. Show the user the other machine's name, address and host-key fingerprint, and tell them this machine's code is in

@@ -3,8 +3,8 @@ description: The task board across machines (what's open on each side), or hand 
 argument-hint: "[peer] [\"<title>\"]"
 ---
 
-Use the agent-bridge skill, workflow W5. The CLI is `agent-bridge` on macOS/Linux, or
-`pwsh -NoProfile -File "${CLAUDE_PLUGIN_ROOT}/bin/agent-bridge.ps1"` on Windows. Arguments: `$ARGUMENTS`.
+Use the agent-bridge skill, workflow W5. Arguments: `$ARGUMENTS` (the user's request). Tasks for this machine are
+handled with `/agent-bridge:inbox`.
 
 - Without a title: the board. Run `agent-bridge exchange`, then `agent-bridge task ls`
   (and `task ls --all` if the user wants finished ones). Summarise per task: state, progress, who has it, what it's
