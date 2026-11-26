@@ -81,7 +81,7 @@
 $ErrorActionPreference = 'Stop'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
-$AbVersion = '0.3.0'
+$AbVersion = '0.4.0'
 $Plugin = Split-Path -Parent $PSScriptRoot
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('agent-bridge-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -1203,7 +1203,7 @@ try {
                 $ips = Get-MyIPs
                 if ($P.Allowed) {
                     $hit = @(foreach ($e in ($P.Allowed -split ',')) { foreach ($m in ($ips -split ',')) { if (Test-InNet $m $e) { $m } } })
-                    if ($hit) { "ok    this machine's addresses: $ips ($Peer accepts $($P.Allowed))" } else { "FAIL  this machine's addresses ($ips) aren't the ones $Peer accepts ($($P.Allowed)): the owner updates the peer's firewall rule and from= (README, Troubleshooting)"; $fails++ }
+                    if ($hit) { "ok    this machine's addresses: $ips ($Peer accepts $($P.Allowed))" } else { "FAIL  this machine's addresses ($ips) aren't the ones $Peer accepts ($($P.Allowed)): pair again and choose the whole network, or the owner updates the peer's firewall rule and from= (docs/troubleshooting.md)"; $fails++ }
                 } else { "warn  no `"allowed_from`" for ${Peer}: doctor can't tell whether your address is one it accepts (this machine has $ips)" }
             }
             $open = Test-LocalMode

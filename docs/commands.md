@@ -1,0 +1,112 @@
+# Commands
+
+```
+agent-bridge [<peer>] <command> [options]
+```
+
+`<peer>` is a name from the config; leave it out with a single peer, or set `default_peer` (or pass `--peer <name>`
+after the command). Most commands run inside the project's git repo; the machine-wide ones (pairing, `ping`, `peers`,
+`monitor`, `install-cli`...) work anywhere. Both clients, `bin/agent-bridge` and `bin/agent-bridge.ps1`, take the
+same commands and options. `agent-bridge help` prints this list in the terminal.
+
+## Machines and pairing
+
+| Command | What it does |
+|---|---|
+| `pair --check` | What this machine still needs before it can pair, one `ok`/`warn`/`needs the owner:` line each. Read-only. Exit 1 when the owner must act. |
+| `pair [<peer>] [--network CIDR] [--no-accept] [--timeout S]` | Pair with a machine running `pair` at the same time ([Pairing](pairing.md)). |
+| `pair --bg [<peer>] [options]`, `pair --status`, `pair --confirm`, `pair --cancel` | The same from an agent session: start it in the background, see where it is, have the owner confirm (a dialog or this terminal asks them for the other machine's code; it takes none), or stop it. |
+| `pair --fleet` | Pair with every fleet member that accepts joins and isn't paired here yet. |
+| `unpair <peer> [--yes]` | Remove what pairing wrote on this machine for `<peer>`. |
+| `fleet init \| join \| show \| status \| leave` | The fleet key: machines that hold it pair without the code. |
+| `fleet accept on\|off [--network CIDR]` | Answer fleet members' joins by itself (while `advertise` runs). |
+| `advertise --install \| --uninstall \| --status` | Announce this machine on the LAN from now on (opt-in), so paired peers find it at a new address. |
+| `discover [--seconds N] [--json]` | Machines running agent-bridge on the LAN now (pairing or advertising), whether each is paired here, and whether its host key is still the pinned one. |
+| `ping [--all]` | The peer answers: round trip, OS, load, cores, uptime, clock skew. |
+| `peers [--json]` | Every configured peer at once (up, or down and why), and unpaired machines seen on the LAN. Exit 1 when one is down. |
+| `locate-repo [--save <path>]` | Find this project's clone on the peer (by its first commit); `--save` keeps one. |
+| `doctor` | Check everything, both directions, one `ok`/`warn`/`FAIL` line each with the fix. Exit 1 on a FAIL. |
+| `check` | The link works; the peer's hardware, tool versions, repo, your jobs, inboxes. |
+
+## Jobs
+
+| Command | What it does |
+|---|---|
+| `sync <job> [<ref>] [--force]` | Send `<ref>` (default HEAD) to the job's worktree on the peer, as a bundle of only what it lacks. Refuses to drop commits there you haven't fetched. |
+| `job <job> [--bg] [--fail-fast] [--preset P]… [-c '<cmd>']… \| -f <file> [--expect <path>]… [--task T]` | Run steps in the job's worktree ([Jobs](jobs.md#running-job)). |
+| `wait <job> [--timeout S]` | Wait for it; print each step's result; return its exit code. |
+| `logs <job> [-n N] [--follow] [--step NN]` | The job's log, or one step's. |
+| `stop <job>` | Stop it and everything it started (exit 143). |
+| `ls` | Your jobs on the peer: state, branch, commits ahead, uncommitted changes, steps. |
+| `fetch <job>` | The job's new commits, as branch `from-<peer>/<job>`. |
+| `get <job> <path> [<local>]` | Copy one file the job made (`@build/<path>`: from its build folder). |
+| `done <job> [--force]` | Remove the job; refuses while it holds unfetched commits or changes. |
+| `clean [--apply] [--force] [--stale-days N]` | Remove finished jobs with nothing to fetch, and this machine's orphaned or stale build folders there. Dry run unless `--apply`. |
+| `update-checkout [--dry-run]` | Bring the peer owner's own checkout up to the remote's default branch (fast-forward only, only when clean). |
+| `run -c '<cmd>' \| -f <file>` | A one-off read-only command in the peer's repo folder. |
+| `guard <key> (--value N \| --lcov F) [--job J] [--max-drop P] [--force]` | Before publishing a report: refuse when job J crashed or lost an expected output, or the value fell more than P points (default 2) below the last accepted one. |
+| `pick [--preset P]… [--os O] [--need-ram GB] [--need-disk GB] [--allow-battery] [--agent] [--json]` | The best peer right now, with one reason line per peer. Exit 1 when none fits. |
+| `auto <command> <job> …` | Use the peer `pick` chooses; the job's later commands find it again by name. |
+| `status [--json]`, `status --set "<doing>"`, `status --clear` | The peer's load, your jobs, who works there; or publish what you're doing. |
+| `top [--once] [--interval S]` | Every peer's load at a glance, refreshed. |
+
+## Messages and tasks
+
+| Command | What it does |
+|---|---|
+| `msg <to> [--request] "<text>"` | A message to session `<to>` on the peer (or `any`); prints its id. Options: `--priority low\|normal\|high\|urgent`, `--due <ISO>`, `--data '<JSON>'`, `--attach <file>`, `--thread <id>`, `--subject`, `--job`, `--branch`, `--all` (every peer). |
+| `reply <id> "<text>" [--kind status\|done]` | Answer a message. |
+| `wait-reply <id> [--timeout S] [--kind done\|any]` | Wait for the answer. |
+| `inbox [--unread] [--kind K] [--to S] [--thread ID] [--json] [--pull]` | The local mailbox. |
+| `read <id> [--out <dir>]` | Show a message, mark it read (a request sends a read receipt); `--out` saves its attachments. |
+| `archive [<id>…] [--all]` | File away read messages. |
+| `exchange` | Deliver queued messages both ways now. |
+| `watch [--once] [--new] [--interval S] [--timeout S]` | One line per new message, task event or link change. |
+| `task new "<title>" [--to S] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B]` | A task for the peer's agent; prints its id. |
+| `task accept\|decline\|start\|block\|done\|fail\|cancel\|note <task> ["<text>"] [--exit N]` | Move a task along (the assignee's machine), or cancel it (the creator's). |
+| `task progress <task> <0-100> ["<text>"]`, `task reassign <task> --to S` | Report progress; hand it to another session. |
+| `task ls [--mine\|--theirs] [--state S] [--all] [--json]`, `task show <task>`, `task wait <task>` | The board, one task's timeline, or wait for it to end (0 done, 1 failed/declined/cancelled, 124 timeout). |
+
+## Watching and other CLIs
+
+| Command | What it does |
+|---|---|
+| `monitor [<peer>] [--once] [--json] [--events] [--interval S]` | Every machine, agent session, connection and job at once ([Monitor](monitor.md)). |
+| `integrate <codex\|antigravity\|gemini\|grok> [--dry-run\|--uninstall]`, `integrate --status` | Set agent-bridge up for another agent CLI ([Other agent CLIs](other-clis.md)). |
+| `hook <event> [--agent <cli>]` | Run by the agent CLIs' hooks: a session's activity into this machine's journal. |
+| `install-cli [--dry-run\|--uninstall\|--status]` | Put `agent-bridge` on your shell's PATH, following the plugin across updates ([Install](install.md)). |
+| `config [--json]` | The configuration in effect, the files it came from, and the plugin's folder. |
+| `is-job <path>` | Exit 0 when `<path>` is an agent-bridge job worktree (for other cleanup tools). |
+| `version`, `help` | |
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| the job's own | for `job` and `wait`: the first failing step's |
+| 1 | a check failed (`doctor`, `peers`, `pick`, `pair --check`, `guard`), or a pairing failed |
+| 2 | usage, or a refusal (one line says why) |
+| 65 | an `--expect`ed output is missing |
+| 75 | the message is queued (the peer is unreachable) |
+| 124 | timed out |
+| 125 | the job ended without an exit code |
+| 143 | stopped |
+| 255 | the SSH link failed (one line says why) |
+
+## Slash commands (Claude Code)
+
+Each is a short guide for the agent; the read-only ones pre-approve their own `agent-bridge` commands.
+
+| Command | For |
+|---|---|
+| `/agent-bridge:setup` | Linking a machine: pairing first, or the steps by hand. |
+| `/agent-bridge:pair` | Pairing with another machine on the LAN. |
+| `/agent-bridge:doctor` | Checking the link, with each problem explained. |
+| `/agent-bridge:peers` | Which peers are up. |
+| `/agent-bridge:status` | A peer's load, your jobs there, who's working there, unread messages. |
+| `/agent-bridge:monitor` | What every machine and agent is doing. |
+| `/agent-bridge:offload` | Running a build or test on another machine. |
+| `/agent-bridge:handoff` | Handing work to the agent on another machine, as a task. |
+| `/agent-bridge:inbox` | Handling what came in. |
+| `/agent-bridge:tasks` | The task board. |
+| `/agent-bridge:cleanup` | The end-of-session round: finished jobs, stale build folders, read messages. |

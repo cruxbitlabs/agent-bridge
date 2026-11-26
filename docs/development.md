@@ -1,0 +1,93 @@
+# Development
+
+- [Layout](#layout)
+- [Two implementations, one behaviour](#two-implementations-one-behaviour)
+- [Tests](#tests)
+- [Adding a step summary](#adding-a-step-summary)
+- [Releasing](#releasing)
+
+## Layout
+
+See [How it works](how-it-works.md#whats-in-the-plugin) for what each folder is. To work on the plugin, load your
+checkout instead of the installed copy (`claude --plugin-dir .`), or run `bin/agent-bridge` from the checkout
+directly: it finds its own files from wherever it's run.
+
+## Two implementations, one behaviour
+
+Everything a client does exists twice: in bash (`bin/agent-bridge`, `lib/**/*.sh`; bash 3.2, the one macOS ships)
+and in PowerShell 7.4 (`bin/agent-bridge.ps1`, `lib/**/*.ps1`). They must stay interchangeable:
+
+- the same commands, options, output lines and exit codes;
+- the same files, in the same formats (config, state, mailbox, journal), so either client can pick up where the
+  other left off;
+- the same wire behaviour: a bash client pairs with a PowerShell one, and talks to a Windows peer and the other way
+  round. Pairing's arithmetic (the commitment, the code, the fleet proof) is checked against fixed vectors in both.
+
+A change to one is a change to both, in the same commit, with a test that runs both.
+
+The peer side follows the same rule (`lib/peer/posix.sh`, `lib/peer/windows.ps1`), and so do the step summaries.
+
+## Tests
+
+```
+tests/smoke.sh
+```
+
+It checks everything that doesn't need a second machine (bash, git and jq needed; pwsh and shellcheck are used when
+present), in about ten minutes:
+
+1. syntax of every script (`bash -n`, the PowerShell parser) and shellcheck warnings;
+2. the plugin and marketplace manifests, the example configs, the slash commands' frontmatter, and
+   `claude plugin validate` when `claude` is installed;
+3. the step-summary parsers on `tests/fixtures/*.log`, which must agree between bash and PowerShell;
+4. config layering, peer resolution and path mapping, and the repo-config trust rules;
+5. message encoding;
+6. whole flows (sync, steps, `--expect`, fetch, the refusals, done, clean, guard, messages) against a fake
+   macOS/Linux peer on this machine (`AGENT_BRIDGE_TEST_LOCAL=1` runs the peer side locally instead of over ssh),
+   with the bash client and the PowerShell one;
+7. a peer that can't reach the remote, update-checkout, address lists with networks, a name that doesn't resolve (a
+   fake ssh/scp on PATH);
+8. discovery and pairing: the dns-sd, avahi and mDNS parsers on captured output, the pairing arithmetic in both
+   implementations, and whole pairings between two fake machines in every mix of clients, with a folder standing in
+   for the network (`AGENT_BRIDGE_DISCOVERY=dir:<path>`): wrong codes, a tampered state file, the code window, the
+   whole-network choice, failures that must be reported at once, `pair --check`, the sshd checks, the password
+   dialog (with a stand-in `osascript`), fleets and zero-touch joins;
+9. messages v2 and tasks;
+10. monitoring and delegation (`status`, `pick`, `max_jobs`, `auto`);
+11. the activity journal: each CLI's hook payload (`tests/fixtures/hooks/`), redaction, levels, what the peer side
+    and the runner record, `monitor --once/--json/--events`;
+12. `install-cli` and `integrate`.
+
+Some rules the tests keep:
+
+- They never touch the real network, the real `~/.ssh`, `/etc/ssh` or `peers.json`: every fake machine has its own
+  folder, with `HOME`, `AGENT_BRIDGE_CONFIG`, `AGENT_BRIDGE_SSH_DIR`, `AGENT_BRIDGE_HOST_KEY` and
+  `AGENT_BRIDGE_SSHD_ETC` pointing into it.
+- They never open a real dialog or password prompt: dialogs are stand-in scripts on PATH, `AGENT_BRIDGE_PAIR_NOTIFY`
+  is off, and every fake machine is `AGENT_BRIDGE_UNATTENDED`; the one test of the password dialog uses a stand-in
+  `osascript` and a `sudo` that never succeeds.
+- Whatever they start in the background, they stop.
+- bash reads a script as it runs: don't edit `tests/smoke.sh` while it runs (copy it, run the copy).
+
+**The white-label guard.** If an untracked `tests/private-terms.txt` exists (one term per line; gitignored), the
+tests also fail when any tracked file contains one of those terms (case-insensitive): a guard for forks that must
+not carry their owner's host names, addresses or paths. Use the documentation ranges (`192.0.2.0/24`,
+`198.51.100.0/24`) and example names (`laptop`, `buildbox`) in tests and docs.
+
+## Adding a step summary
+
+Summaries come from `lib/job/summary.awk` (macOS/Linux) and `lib/job/summary.ps1` (Windows), which must give the same
+output for the same log. To teach them a new tool:
+
+1. Add a `tests/fixtures/<name>.log` with real output of that tool (passing and failing), and
+   `tests/fixtures/<name>.expected` with the one line the summary should be.
+2. Extend both files the same way. A parser speaks only when its tool's output is there, and matches
+   case-sensitively (`FAILED` must never match `0 failed`).
+3. `tests/smoke.sh` runs both on every fixture and fails when either differs from the expected line.
+
+## Releasing
+
+The version is in three places, which must agree: `.claude-plugin/plugin.json` (`version`, what Claude Code compares
+to offer an update), `AB_VERSION` in `bin/agent-bridge`, and `$AbVersion` in `bin/agent-bridge.ps1` (what
+`agent-bridge version` prints). Bump all three in one commit, run `tests/smoke.sh`, and push: the marketplace serves
+the repository's default branch.

@@ -117,7 +117,7 @@
 set -eo pipefail
 shopt -s nullglob
 
-AB_VERSION=0.3.0
+AB_VERSION=0.4.0
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
 plugin="$(cd "$(dirname "$src")/.." && pwd -P)"   # the plugin's real folder (not install-cli's link to it, which can move)
@@ -1169,7 +1169,7 @@ case "$cmd" in
         hit=""; IFS=, read -ra al <<< "$p_allowed"; IFS=, read -ra mine <<< "$ips"
         for a in "${al[@]}"; do for m in ${mine[@]+"${mine[@]}"}; do in_net "$m" "$a" && hit=1; done; done
         if [ -n "$hit" ]; then ok "this machine's addresses: $ips ($peer accepts $p_allowed)"
-        else bad "this machine's addresses ($ips) aren't the ones $peer accepts ($p_allowed): the owner updates the peer's firewall rule and from= (README, Troubleshooting)"; fi
+        else bad "this machine's addresses ($ips) aren't the ones $peer accepts ($p_allowed): pair again and choose the whole network, or the owner updates the peer's firewall rule and from= (docs/troubleshooting.md)"; fi
       else warn "no \"allowed_from\" for $peer: doctor can't tell whether your address is one it accepts (this machine has $ips)"; fi
     fi
     if test_local || run_limited 5 bash -c "exec 3<>/dev/tcp/$hn/$port" 2>/dev/null; then

@@ -14,7 +14,7 @@ a terminal, `agent-bridge install-cli --status` there says whether `agent-bridge
 user's OK first). Do the same here if the user wants to run it in their own terminal.
 
 Otherwise (mDNS blocked, the peer has no plugin, or the user prefers it), walk the user through the manual steps
-below. Use the agent-bridge skill and the README's "Setup by hand" section. Go one step at a time, show each command
+below. Use the agent-bridge skill and the plugin's `docs/pairing.md` ("Setting up a link by hand"; `agent-bridge config` shows the plugin's folder). Go one step at a time, show each command
 before it runs, and wait for the user where a step happens on the other machine or needs their eyes. Never print,
 copy or send a private key. Peer name: `$ARGUMENTS` (ask if empty: short, lowercase, e.g. `buildbox`, `linuxbox`).
 

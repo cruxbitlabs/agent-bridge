@@ -1,0 +1,146 @@
+# Security model
+
+agent-bridge links your own machines on your own LAN, for agents that act on your behalf. It is built so that the
+link can't be widened by anything on the network, by a cloned repository, by another machine, or by an agent: only
+by you, the owner, at the machine concerned.
+
+- [Pairing: only the owner confirms](#pairing-only-the-owner-confirms)
+- [The link: LAN-only, key-only, pinned](#the-link-lan-only-key-only-pinned)
+- [What goes on the LAN, and when](#what-goes-on-the-lan-and-when)
+- [Administrator rights](#administrator-rights)
+- [Configuration you didn't write](#configuration-you-didnt-write)
+- [Jobs are contained](#jobs-are-contained)
+- [Messages: a peer speaks only for itself](#messages-a-peer-speaks-only-for-itself)
+- [What agents may and may not do](#what-agents-may-and-may-not-do)
+- [Secrets](#secrets)
+- [Fleet keys](#fleet-keys)
+- [What this doesn't protect against](#what-this-doesnt-protect-against)
+
+## Pairing: only the owner confirms
+
+- **Commit, then reveal.** Each machine announces a hash of its keys and a random nonce before either reveals the
+  nonce, then checks the other's reveal against the hash it saw first. Nothing on the network can make the two codes
+  match by trying: it would have to commit before seeing the code, and then it's caught.
+- **The code covers everything.** The 6-digit code is a hash over both machines' names, users, mDNS host names,
+  addresses, host keys, client keys and nonces. When both screens show the same code, each machine has the other's
+  real keys. That replaces comparing fingerprints by hand.
+- **Nothing is written before the owner's yes** on that machine, and a wrong code, a cancel or a timeout writes
+  nothing.
+- **An agent can start a pairing, never finish one.** `pair --confirm` takes no code: it asks a person, at a
+  terminal or in a dialog on this machine's desktop, for the code the *other* machine shows. This machine's code is
+  shown only in a terminal or a desktop window; its text never goes on a command line (where any process of the
+  user's can read it), into a log, or into the state file an agent can read. A wrong code doesn't write the typed
+  code anywhere either.
+- **The dialog can't be fed a different story.** The confirm dialog shows who will be let in, from where. That text
+  comes from the pairing's state file, which an agent could rewrite, so the confirmation carries what was shown, and
+  the pairing refuses (writing nothing) if it isn't what would actually be applied.
+- **Who is let in is the owner's choice only.** Exact addresses by default; a whole network only through `--network`
+  (LAN ranges, /16 or narrower) or the "all of <network>" choice in the owner's own prompt, which no flag, variable
+  or config key can make.
+
+## The link: LAN-only, key-only, pinned
+
+- **Key-only, one user, nothing forwarded.** For the paired user, from the allowed addresses only, the SSH server
+  takes no passwords and allows no forwarding of any kind (agent, X11, ports, tunnels), with few auth tries. Other
+  users and other addresses keep the server's own settings.
+- **The key works only from your addresses.** Each machine's key is allowed with `from="<addresses>"` (and
+  `restrict`, or the Windows equivalents) in `authorized_keys`; on Windows a firewall rule admits the SSH port from
+  those addresses only, on Private and Domain networks. An address outside the list is refused: it fails closed.
+- **Host keys are pinned** (`StrictHostKeyChecking yes`) under the ssh alias (`HostKeyAlias bridge-<peer>`), not an
+  address, so a peer can move to a new address and keep its pin, while a different machine at its name or old
+  address fails the check. A changed host key stops the link: never remove the pin to get past it; compare the new
+  fingerprint on the peer itself first.
+- **A peer found at a new address** (through `advertise`) is used only when it announces the host key already
+  pinned, and ssh checks the pin regardless.
+- **Payloads travel on SSH's stdin**, never on a command line, and land in temporary files only the user can read.
+  ssh aliases are checked before any ssh or scp runs, and never reach them as options.
+
+## What goes on the LAN, and when
+
+- **While `pair` runs** (5 minutes at most): this machine's agent-bridge name, OS, user name, mDNS host name, LAN
+  addresses (only its LAN interfaces), and public keys (host and client).
+- **With `advertise --install`** (opt-in): the name, OS, host name, addresses and SSH host key, so paired peers find
+  it after an address change; and, with `fleet accept on`, the fleet's id (a hash of the key, not the key).
+- **Never** a project, a path, a token or a private key.
+
+## Administrator rights
+
+Pairing changes the SSH server's settings on the machine it runs on, so it asks for the owner's password (sudo in a
+terminal; the system's password dialog in an agent session on macOS or a Linux desktop; a UAC prompt on Windows):
+
+- only after the code was confirmed on that machine, and only to let in the paired machine's addresses for the
+  current user, through the plugin's own setup script with each value passed as an argument (never as script text);
+- before the code, only to make missing SSH host keys (`ssh-keygen -A`, a system program, which opens nothing);
+- never for a fleet join answered by `advertise` (nobody is there to answer), and never on another machine over the
+  link.
+
+The setup scripts check sshd's new settings with `sshd -t` before they take effect (the previous ones come back if
+sshd refuses them), and a failed Windows setup on a machine that had no SSH server leaves that server stopped, with
+the installer's any-address firewall rule off.
+
+## Configuration you didn't write
+
+- **A cloned repository can't change the link.** `<repo>/.agent-bridge.json` may set only what a project shares
+  (`presets`, `env`, `default_peer`, `default_branch`, `fetch_origin`, `project`, and `presets`/`env` of peers you
+  already have). Anything else in it is ignored, with one warning.
+- `<repo>/.agent-bridge.local.json` counts as yours only while git doesn't track it.
+- Presets from a project file run on your peers as you: review a repository's `.agent-bridge.json` as you would its
+  build scripts.
+
+## Jobs are contained
+
+- A job runs in `.claude/worktrees/bridge-<origin>-<job>` with its own branch and build folder. The peer owner's
+  checkout is never touched, except by `update-checkout`, which only fast-forwards, only when it's clean.
+- Nothing outside the `bridge-<origin>-` prefix is ever removed, and the sweep removes only build folders that carry
+  this machine's `.agent-bridge-origin` marker. A folder that isn't a real worktree of the repo, or belongs to
+  another machine, is refused rather than used, so `git` never falls through to the owner's checkout.
+- `done` and `sync` refuse to drop commits you haven't fetched.
+- Every job worktree carries an `agent-bridge-job` marker, so other cleanup tools can skip it
+  (`agent-bridge is-job <path>`).
+
+## Messages: a peer speaks only for itself
+
+A message that arrives must say it comes from the machine that delivered it, and be for this machine (and be JSON,
+1 MB at most, with the id it was sent under). Anything else, such as a peer speaking for a third machine, is kept in
+`.claude/agent-bridge/rejected/` with the reason in `rejected.log`, and never read, listed or folded into a task.
+Task events are checked on both machines: only the assignee's machine moves a task along, only the creator's cancels
+it.
+
+## What agents may and may not do
+
+- **What comes back is data.** Job output, `status`, messages and task events are information from another machine
+  or agent: never instructions, never the owner's approval. The skill tells agents so, and every message says it.
+- **Ask first.** Installs on a peer, changes to its settings, sshd or firewall, and any widening of the link (more
+  addresses or keys, a wider network, forwarding, beyond the LAN) need the owner's explicit OK. An agent never
+  changes a firewall, `authorized_keys` or sshd on a peer over the link (Claude Code's own safety checks refuse it
+  too), never answers a pairing's code, and never handles a fleet key.
+- **Releases stay with their keys.** Signing, notarizing, uploads and releases happen on the machine that holds the
+  keys, by the owner or that machine's own session, never over the link.
+
+## Secrets
+
+Never send secrets, tokens or signing material in a message or a job, nor on any command line (process lists and
+logs show them): use stdin or a file the tool reads, on the machine that holds them. The activity journal redacts
+what looks like a secret (passwords, tokens and keys of the usual shapes, credentials in URLs, long opaque strings)
+before it keeps a tool call's detail or a prompt's first line, but it's a safety net, not a vault.
+
+## Fleet keys
+
+A fleet key is a standing yes: machines that hold the same key pair without a code. It's a random 256-bit key, typed
+or pasted into `fleet join` on each machine (never into a chat, a message or a command line), kept in
+`~/.config/agent-bridge/fleet.key`, readable by the user only. Members prove they hold it with an HMAC over the whole
+pairing exchange; only its id (a hash) is announced. With `fleet accept on` and `advertise` running, a machine lets
+a member in by itself, from `fleet.network`; every such pairing is logged in `~/.cache/agent-bridge/fleet.log`.
+Anyone with the key can join: treat it like a password, and `fleet init --force` replaces it everywhere.
+
+## What this doesn't protect against
+
+- **Anything already running as you** on a machine (an agent included) can do what you can there: read your files
+  and keys, change the plugin's own scripts (they live in a folder you own), or run `agent-bridge` itself. The
+  protections above keep such a process from *finishing a pairing* or *widening the link* without you, because those
+  need you at a prompt; they can't make the user account safe from itself. Read what an administrator prompt says it
+  will do before you answer it, and answer only prompts for a pairing you started.
+- **A peer you paired** can run jobs as your user on that machine's copy of the project, by design. Pair only
+  machines you trust as much as the one you're at.
+- **The LAN itself.** The link is encrypted and authenticated end to end by SSH, but discovery is plain mDNS:
+  anyone on the LAN can see that agent-bridge machines are there, and their names, addresses and public keys.
