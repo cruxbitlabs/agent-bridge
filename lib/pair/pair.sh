@@ -80,11 +80,24 @@ self="${AGENT_BRIDGE_SELF:-$(cfg .self)}"
 case "$(uname -s)" in Darwin) my_os=macos ;; Linux) my_os=linux ;; *) die "pair.sh runs on macOS and Linux (Windows: bin/agent-bridge.ps1)" ;; esac
 my_user="${AGENT_BRIDGE_USER:-${USER:-$(id -un)}}"
 my_host="${DS_HOST:-$(ds_host)}"
+# This machine's IPv4 addresses with their interfaces, "<interface> <address>" (ifconfig: macOS, older Linux; else ip)
+if_addrs() {
+  if command -v ifconfig >/dev/null 2>&1; then
+    ifconfig 2>/dev/null | awk '/^[^ \t]/ { i = $1; sub(/:$/, "", i) } $1 == "inet" { a = $2; sub("addr:", "", a); print i, a }'
+  else ip -4 -o addr show 2>/dev/null | awk '{ a = $4; sub("/.*", "", a); print $2, a }'; fi
+}
+# Interfaces that aren't the LAN, whose addresses a peer would be let in from for nothing: VPN tunnels, container and VM
+# networks. (A peer reached over a VPN: AGENT_BRIDGE_MY_IPS, or pair --network on the other side.)
+NOT_LAN_IF='^(lo|utun|tun|tap|wg|ipsec|ppp|gif|stf|awdl|llw|anpi|bridge[1-9][0-9][0-9]|docker|br-|veth|virbr|vmnet|vboxnet|vnic|cni|flannel|cali|kube|lxc|lxd|incus|podman|tailscale|zt)'
 my_ips() {
   if [ -n "${AGENT_BRIDGE_MY_IPS:-}" ]; then printf '%s' "$AGENT_BRIDGE_MY_IPS"; return; fi
-  # LAN addresses, private ranges first, as many as fit in one TXT entry (container bridges and the like come last)
-  { if command -v ifconfig >/dev/null 2>&1; then ifconfig 2>/dev/null | awk '$1 == "inet" { sub("addr:", "", $2); print $2 }'
-    else ip -4 -o addr show 2>/dev/null | awk '{ sub("/.*", "", $4); print $4 }'; fi; } | grep -vE '^(127|169\.254)\.' \
+  # LAN addresses, private ranges first, as many as fit in one TXT entry; only the LAN's interfaces, unless there's
+  # nothing else (then better those than none)
+  local all lan
+  all="$(if_addrs | awk '$2 !~ /^(127|169\.254)\./')"
+  lan="$(awk -v x="$NOT_LAN_IF" '$1 !~ x' <<< "$all")"
+  [ -n "$lan" ] || lan="$all"
+  awk '{ print $2 }' <<< "$lan" \
     | awk '{ k = ($0 ~ /^(192\.168|10)\./) ? 0 : ($0 ~ /^172\.(1[7-9]|2[0-9]|3[01])\./ ? 2 : 1); print k, $0 }' | sort -s -k1,1n | cut -d' ' -f2 \
     | awk '{ if (length(s) + length($0) + 1 > 200) exit; s = (s == "" ? $0 : s "," $0) } END { print s }'
 }
@@ -470,7 +483,7 @@ do_pair() {
         (( rc == 0 )) || die "not confirmed (cancelled, timed out, or not a 6-digit code): the pairing still waits; run pair --confirm again, or pair --cancel"
         # The code, and what the owner was shown about who gets in: the worker checks both, so a state file changed
         # under the dialog can't make the owner approve something else
-        { sed -n 1p <<< "$out"; printf 'shown=%s\n' "$(sed -n 2p <<< "$out")"; } > "$state_dir/confirm"
+        { sed -n 1p <<< "$out"; printf 'shown=%s\nwide=%s\n' "$(sed -n 2p <<< "$out")" "$(sed -n 3p <<< "$out")"; } > "$state_dir/confirm"
         local _i; for _i in $(seq 1 30); do sleep 1; grep -qE '^phase=(applying|applied|done|failed)' "$st_file" 2>/dev/null && break; done
         cat "$st_file"; exit 0 ;;
       --cancel) worker_alive || { echo "No pairing is running."; exit 0; }; touch "$state_dir/cancel"; echo "Cancelling."; exit 0 ;;
@@ -559,25 +572,46 @@ pair_cleanup() {
 # Never from an argument, a pipe or a file, so an agent can't confirm a pairing in the owner's place.
 # 0 and two lines: the code, and the addresses the owner was told the peer would be let in from; 1 not confirmed;
 # 2 no terminal and no desktop to ask on.
+# The owner may let the peer in from its whole network (the /24 around its first address) instead of only the
+# addresses it announced, for a machine that moves between DHCP leases there. Offered only to the owner (the prompt or
+# dialog that asks for the code), only when that's a LAN network and the addresses weren't chosen otherwise (--network,
+# a fleet's network). Prints the network, or nothing.
+wide_net() { # <peer addresses> <what it would be let in from>
+  local first="${1%%,*}" n
+  [ -n "$first" ] && [ "$2" = "$1" ] && valid_ipv4 "$first" || return 0
+  n="${first%.*}.0/24"; if valid_lan_cidr "$n"; then printf '%s' "$n"; fi
+}
 ask_owner_code() {
-  local peer addr fp from msg c=""
+  local peer addr fp from msg c="" out btn="" wide=0 net w
   st_kv() { sed -n "s/^$1=//p" "$st_file" | head -1; }
   peer="$(st_kv peer)"; addr="$(st_kv peer_addresses)"; fp="$(st_kv peer_host_key)"; from="$(st_kv accept_from)"
+  net="$( [ -z "$from" ] || [ "$from" = - ] || wide_net "$addr" "$from")"
   msg="Pairing $self with $peer ($addr), host key $fp."
   [ -z "$from" ] || [ "$from" = - ] || msg+=" $peer will be let in here from $from."
+  [ -z "$net" ] || msg+=" (Or from all of $net, its network, if it moves between addresses there: your choice.)"
   msg+=" Type the 6-digit code that $peer shows (the other machine's screen, not this one's):"
-  if is_tty; then printf '%s\nCode: ' "$msg" > /dev/tty; IFS= read -r c < /dev/tty
+  if is_tty; then
+    printf '%s\nCode: ' "$msg" > /dev/tty; IFS= read -r c < /dev/tty
+    if [ -n "$net" ]; then printf 'Let %s in from %s only (Enter), or from all of %s (w)? ' "$peer" "$from" "$net" > /dev/tty; IFS= read -r w < /dev/tty; [ "$w" != w ] || wide=1; fi
   elif command -v osascript >/dev/null 2>&1; then
-    c="$(osascript -e 'on run argv' -e 'display dialog (item 1 of argv) default answer "" with title "agent-bridge pair" buttons {"Cancel", "Pair"} default button "Pair" with icon caution giving up after 240' \
-      -e 'text returned of result' -e 'end run' "$msg" 2>/dev/null)" || return 1
+    out="$(osascript -e 'on run argv' -e 'if item 2 of argv is "" then' -e 'set b to {"Cancel", "Pair"}' -e 'else' \
+      -e 'set b to {"Cancel", "Pair: all of " & item 2 of argv, "Pair"}' -e 'end if' \
+      -e 'set r to display dialog (item 1 of argv) default answer "" with title "agent-bridge pair" buttons b default button "Pair" with icon caution giving up after 240' \
+      -e 'return (button returned of r) & "|" & (text returned of r)' -e 'end run' "$msg" "$net" 2>/dev/null)" || return 1
+    case $out in *"|"*) btn="${out%%|*}"; c="${out#*|}" ;; *) c="$out" ;; esac
+    case $btn in "Pair: all of "*) wide=1 ;; esac
   elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
-    c="$(zenity --entry --title "agent-bridge pair" --text "$msg" --timeout 240 2>/dev/null)" || return 1
+    if [ -n "$net" ]; then
+      out="$(zenity --forms --title "agent-bridge pair" --text "$msg" --add-entry=Code --add-combo="Let $peer in from" --combo-values="$from only|all of $net" --timeout 240 2>/dev/null)" || return 1
+      c="${out%%|*}"; case $out in *"|all of "*) wide=1 ;; esac
+    else c="$(zenity --entry --title "agent-bridge pair" --text "$msg" --timeout 240 2>/dev/null)" || return 1; fi
   elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v kdialog >/dev/null 2>&1; then
     c="$(kdialog --title "agent-bridge pair" --inputbox "$msg" 2>/dev/null)" || return 1
+    if [ -n "$net" ] && kdialog --title "agent-bridge pair" --yesno "Let $peer in from all of $net (its network) instead of $from only?" 2>/dev/null; then wide=1; fi
   else return 2; fi
   c="$(printf '%s' "$c" | tr -dc 0-9)"
   [[ $c =~ ^[0-9]{6}$ ]] || return 1
-  printf '%s\n%s\n' "$c" "${from:--}"
+  printf '%s\n%s\n%s\n' "$c" "${from:--}" "$wide"
 }
 # This machine's code, for the owner to type on the OTHER machine (an agent session has no terminal to print it on): a
 # window on this machine's desktop that stays until the pairing ends, since a notification is easily missed. Its text
@@ -766,16 +800,26 @@ pair_run() {
     local ans; read -r ans < /dev/tty
     case $ans in y|Y|yes|YES) ok=1 ;; esac
     [ -n "$ok" ] || fail "not confirmed. Nothing was written"
+    local net; net="$( [ "$hk" = - ] || wide_net "$p_ip" "$from")"
+    if [ -n "$net" ]; then
+      printf 'Let %s in from %s only (Enter), or from all of %s, its network, if it moves between addresses there (w)? ' "$peer" "$from" "$net" > /dev/tty
+      read -r ans < /dev/tty; [ "$ans" != w ] || { from="$net"; echo "Letting $peer in from $from."; }
+    fi
   else
     echo "Waiting for the owner: agent-bridge pair --confirm (the owner types the code $peer shows)"
     while :; do
       check_cancel; (( $(date +%s) < deadline )) || fail "not confirmed within ${timeout}s. Nothing was written"
       if [ -s "$state_dir/confirm" ]; then
-        local got shown want; got="$(head -1 "$state_dir/confirm" | tr -dc 0-9)"; shown="$(sed -n 's/^shown=//p' "$state_dir/confirm" | head -1)"
-        rm -f "$state_dir/confirm"
+        local got shown want wide; got="$(head -1 "$state_dir/confirm" | tr -dc 0-9)"; shown="$(sed -n 's/^shown=//p' "$state_dir/confirm" | head -1)"
+        wide="$(sed -n 's/^wide=//p' "$state_dir/confirm" | head -1)"; rm -f "$state_dir/confirm"
         [ "$got" = "$code" ] || fail "the code entered isn't this machine's: the two sides don't see the same thing. Nothing was written"
         want="$( [ "$hk" = - ] && echo - || echo "$from")"
         [ "$shown" = "$want" ] || fail "the owner was shown that $peer would be let in from '$shown', but this pairing lets it in from '$want' (the state file changed under the dialog). Nothing was written"
+        if [ "$wide" = 1 ]; then   # the owner chose the peer's whole network: computed here again, from what it announced
+          local net; net="$( [ "$hk" = - ] || wide_net "$p_ip" "$from")"
+          [ -n "$net" ] || fail "the owner chose $peer's whole network, but this pairing can't offer one. Nothing was written"
+          from="$net"; echo "The owner chose to let $peer in from $from."
+        fi
         break
       fi
       sleep 1

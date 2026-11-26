@@ -14,7 +14,9 @@ itself).
 3. Show the user the other machine's name, address and host-key fingerprint, and tell them this machine's code is in a
    window on its desktop, to type on the other machine (it isn't printed where you can read it).
 4. `agent-bridge pair --confirm` (it takes no code). It opens a dialog on this machine where **the user** types the
-   code the other machine shows: tell them it's there, and never answer it yourself. If it says the codes differ,
+   code the other machine shows: tell them it's there, and never answer it yourself. It may also offer to let the
+   other machine in from its whole network (for a laptop that changes address there): that's the user's choice, so
+   don't choose or suggest one for them. If it says the codes differ,
    stop and tell the user: something else answered, or a side restarted; nothing was written here. If there is no
    desktop, the user runs `agent-bridge pair --confirm` in a terminal on this machine.
 5. A password dialog may open on this machine (macOS, a Linux desktop) or a UAC prompt (Windows): it lets the other

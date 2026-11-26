@@ -582,6 +582,41 @@ sshd3_flow() {
   else expect_out "sshd: exit 3 from the setup script means nothing listens" "but nothing listens on port 22" cat "$A/cache/agent-bridge/pair/state"; fi
 }
 sshd3_flow
+# The owner may let the peer in from its whole network (a laptop between DHCP leases): only in the prompt or dialog
+wide_flow() { # <client a> <client b>
+  local L="whole network ($1-$2)" A="$T/pair-wide-$1$2/alpha" B="$T/pair-wide-$1$2/beta" code i
+  side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20
+  as "$A" "$1" pair --bg > /dev/null & as "$B" "$2" pair --bg > /dev/null &
+  wait
+  code="$(net_code "$T/pair-wide-$1$2/net")"
+  owner_types "$code" "$A" "$1" pair --confirm > /dev/null & owner_types "Pair: all of 192.0.2.0/24|$code" "$B" "$2" pair --confirm > /dev/null &
+  wait
+  for i in $(seq 1 20); do grep -q '^phase=done' "$A/cache/agent-bridge/pair/state" && grep -q '^phase=done' "$B/cache/agent-bridge/pair/state" && break; sleep 1; done
+  check "$L: beta lets alpha in from all of its network, as its owner chose" grep -q '^from="192.0.2.0/24",.* agent-bridge alpha to beta$' "$B/ssh/authorized_keys"
+  check "$L: alpha keeps that as what beta accepts" test "$(jq -r '.peers.beta.allowed_from | join(",")' "$A/peers.json")" = 192.0.2.0/24
+  check "$L: alpha, where the owner kept the default, lets beta in from its address only" grep -q '^from="192.0.2.20",' "$A/ssh/authorized_keys"
+}
+wide_flow sh sh
+[ -z "$have_pwsh" ] || wide_flow sh ps
+# What a machine announces: its LAN interfaces, not VPN tunnels or container bridges (unless there's nothing else)
+mkdir -p "$T/fakeif" "$T/fakeif-vpn"
+cat > "$T/fakeif/ifconfig" <<'STUB'
+#!/bin/sh
+cat <<'OUT'
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+	inet 100.101.102.103 --> 100.101.102.103 netmask 0xffffffff
+docker0: flags=4099<UP,BROADCAST,MULTICAST>  mtu 1500
+        inet 172.17.0.1  netmask 255.255.0.0  broadcast 172.17.255.255
+OUT
+STUB
+grep -v -e '^en0' -e '192.168.1.5' "$T/fakeif/ifconfig" > "$T/fakeif-vpn/ifconfig"; chmod +x "$T/fakeif/ifconfig" "$T/fakeif-vpn/ifconfig"
+ipsof() { env PATH="$1:$PATH" AGENT_BRIDGE_SELF=alpha AGENT_BRIDGE_DISCOVERY=off bash "$root/lib/pair/pair.sh" pair --check --no-accept | sed -n 's/^ok    this machine: .*, \([0-9.,]*\))$/\1/p'; }
+check "pairing announces the LAN interface only (no VPN tunnel, no docker bridge)" test "$(ipsof "$T/fakeif")" = 192.168.1.5
+check "and a machine with nothing else still announces those" test "$(ipsof "$T/fakeif-vpn")" = 100.101.102.103,172.17.0.1
 # pair --check: what a machine still needs, read-only (nothing announced, nothing written)
 for c in sh ${have_pwsh:+ps}; do
   D="$T/check-$c/alpha"; side "$D" alpha 192.0.2.10

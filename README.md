@@ -161,7 +161,10 @@ side, on its own machine only:
   them: `setup/enable-ssh-<os>.sh --add` under sudo on macOS and Linux (from an agent session: the system's password
   dialog), `setup/enable-ssh-windows.ps1 -Add` through a UAC prompt on Windows (which also turns the firewall rule on for those addresses only). `--network 192.0.2.0/24`
   lets the peer in from a whole network instead (for a client that moves between Wi-Fi and a cable; the owner's
-  call). `--no-accept` pairs a machine that only connects out;
+  call), and the confirm prompt or dialog offers the same for the other machine's /24 ("Pair: all of …"), only to
+  the owner. `--no-accept` pairs a machine that only connects out. Each side announces the addresses of its LAN
+  interfaces only (no VPN tunnels, container or VM bridges); for a peer reached over a VPN, set
+  `AGENT_BRIDGE_MY_IPS` or pass `--network` on the other side;
 - pings the other over the new link.
 
 The project's repo on the peer is found by itself the first time a project uses it (a clone holding the project's

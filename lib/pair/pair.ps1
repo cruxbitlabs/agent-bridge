@@ -57,9 +57,20 @@ $MyOs = if ($IsWindows) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'linu
 $MyUser = if ($env:AGENT_BRIDGE_USER) { $env:AGENT_BRIDGE_USER } elseif ($env:USERNAME) { $env:USERNAME } else { $env:USER }
 $MyHost = if ($env:DS_HOST) { $env:DS_HOST } else { (([Net.Dns]::GetHostName() -split '\.')[0]) + '.local' }
 $HostKeyFile = if ($env:AGENT_BRIDGE_HOST_KEY) { $env:AGENT_BRIDGE_HOST_KEY } elseif ($IsWindows) { Join-Path $env:ProgramData 'ssh/ssh_host_ed25519_key.pub' } else { '/etc/ssh/ssh_host_ed25519_key.pub' }
+# Interfaces that aren't the LAN, whose addresses a peer would be let in from for nothing: VPN tunnels, container and VM
+# networks (on Windows by the adapter's type and driver description, which the owner can't rename; elsewhere by name).
+# A peer reached over a VPN: AGENT_BRIDGE_MY_IPS, or pair --network on the other side.
+$NotLanName = '^(lo|utun|tun|tap|wg|ipsec|ppp|gif|stf|awdl|llw|anpi|bridge[1-9][0-9][0-9]|docker|br-|veth|virbr|vmnet|vboxnet|vnic|cni|flannel|cali|kube|lxc|lxd|incus|podman|tailscale|zt)'
+$NotLanDesc = 'Hyper-V|VirtualBox|VMware|Docker|WSL|TAP-|WireGuard|Wintun|Tailscale|ZeroTier|OpenVPN|Npcap|Cisco AnyConnect|Fortinet|Pulse Secure'
+function Test-LanInterface($n) {
+    if ($n.NetworkInterfaceType -in 'Loopback', 'Tunnel', 'Ppp') { return $false }
+    if ($IsWindows) { $n.Description -notmatch $NotLanDesc -and $n.Name -notlike 'vEthernet*' } else { $n.Name -notmatch $NotLanName }
+}
 function Get-MyIPs {
     if ($env:AGENT_BRIDGE_MY_IPS) { return $env:AGENT_BRIDGE_MY_IPS }
-    (@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' } |
+    $up = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' })
+    $lan = @($up | Where-Object { Test-LanInterface $_ }); if (-not $lan) { $lan = $up }   # nothing but those: better them than none
+    (@($lan |
             ForEach-Object { $_.GetIPProperties().UnicastAddresses } | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } |
             ForEach-Object { $_.Address.ToString() } | Where-Object { $_ -notlike '127.*' -and $_ -notlike '169.254.*' } | Select-Object -Unique |
             Sort-Object { if ($_ -match '^(192\.168|10)\.') { 0 } elseif ($_ -match '^172\.(1[7-9]|2\d|3[01])\.') { 2 } else { 1 } })) -join ',' | ForEach-Object {
@@ -384,25 +395,52 @@ function Show-CodeWindow([string]$PeerName, [string]$Code, [int]$Seconds) {
 # The code from the owner, for pair --confirm: typed at this console, or into a dialog on this machine's desktop.
 # Never from an argument, a pipe or a file, so an agent can't confirm a pairing in the owner's place.
 # The code; '' when not confirmed; $null when there is no console and no desktop to ask on.
+# The owner may let the peer in from its whole network (the /24 around its first address) instead of only the
+# addresses it announced, for a machine that moves between DHCP leases there. Offered only to the owner (the prompt or
+# dialog that asks for the code), only when that's a LAN network and the addresses weren't chosen otherwise (--network,
+# a fleet's network). The network, or ''.
+function Get-WideNet([string]$PeerIps, [string]$From) {
+    $first = ($PeerIps -split ',')[0]
+    if (-not $first -or $From -cne $PeerIps -or -not (Test-IPv4 $first)) { return '' }
+    $n = ($first -replace '\.\d+$', '.0') + '/24'
+    if (Test-LanCidr $n) { $n } else { '' }
+}
 function Read-OwnerCode {
     $t = Get-StateText
     $kv = { param($k) if ($t -match "(?m)^$k=(.*)$") { $Matches[1].Trim() } else { '' } }
     $peerName = & $kv 'peer'; $from = & $kv 'accept_from'
     $script:ShownFrom = if ($from) { $from } else { '-' }   # what the owner is told about who gets in, for the worker to check
+    $script:Wide = '0'
+    $net = if ($from -and $from -ne '-') { Get-WideNet (& $kv 'peer_addresses') $from } else { '' }
     $msg = "Pairing $Self with $peerName ($(& $kv 'peer_addresses')), host key $(& $kv 'peer_host_key')."
     if ($from -and $from -ne '-') { $msg += " $peerName will be let in here from $from." }
+    if ($net) { $msg += " (Or from all of $net, its network, if it moves between addresses there: your choice.)" }
     $msg += " Type the 6-digit code that $peerName shows (the other machine's screen, not this one's):"
     $c = $null; $global:LASTEXITCODE = 0
-    if (-not [Console]::IsInputRedirected) { [Console]::Error.WriteLine($msg); $c = Read-Host 'Code' }
-    elseif ($IsWindows) {
-        try { Add-Type -AssemblyName Microsoft.VisualBasic; $c = [Microsoft.VisualBasic.Interaction]::InputBox($msg, 'agent-bridge pair', '') } catch { return $null }
+    if (-not [Console]::IsInputRedirected) {
+        [Console]::Error.WriteLine($msg); $c = Read-Host 'Code'
+        if ($net -and (Read-Host "Let $peerName in from $from only (Enter), or from all of $net (w)?") -ceq 'w') { $script:Wide = '1' }
+    } elseif ($IsWindows) {
+        try {
+            Add-Type -AssemblyName Microsoft.VisualBasic; $c = [Microsoft.VisualBasic.Interaction]::InputBox($msg, 'agent-bridge pair', '')
+            if ($c -and $net -and [Microsoft.VisualBasic.Interaction]::MsgBox("Let $peerName in from all of $net (its network) instead of $from only?", 'YesNo,Question,DefaultButton2', 'agent-bridge pair') -eq 'Yes') { $script:Wide = '1' }
+        } catch { return $null }
     } elseif (Get-Command osascript -ErrorAction SilentlyContinue) {
-        $c = & osascript -e 'on run argv' -e 'display dialog (item 1 of argv) default answer "" with title "agent-bridge pair" buttons {"Cancel", "Pair"} default button "Pair" with icon caution giving up after 240' -e 'text returned of result' -e 'end run' $msg 2>$null
+        $out = & osascript -e 'on run argv' -e 'if item 2 of argv is "" then' -e 'set b to {"Cancel", "Pair"}' -e 'else' `
+            -e 'set b to {"Cancel", "Pair: all of " & item 2 of argv, "Pair"}' -e 'end if' `
+            -e 'set r to display dialog (item 1 of argv) default answer "" with title "agent-bridge pair" buttons b default button "Pair" with icon caution giving up after 240' `
+            -e 'return (button returned of r) & "|" & (text returned of r)' -e 'end run' $msg $net 2>$null
         if ($LASTEXITCODE) { return '' }
+        $out = [string]$out
+        if ($out.Contains('|')) { $btn, $c = $out -split '\|', 2; if ($btn.StartsWith('Pair: all of ')) { $script:Wide = '1' } } else { $c = $out }
     } elseif (($env:DISPLAY -or $env:WAYLAND_DISPLAY) -and (Get-Command zenity -ErrorAction SilentlyContinue)) {
-        $c = & zenity --entry --title 'agent-bridge pair' --text $msg --timeout 240 2>$null; if ($LASTEXITCODE) { return '' }
+        if ($net) {
+            $out = [string](& zenity --forms --title 'agent-bridge pair' --text $msg --add-entry=Code --add-combo="Let $peerName in from" --combo-values="$from only|all of $net" --timeout 240 2>$null); if ($LASTEXITCODE) { return '' }
+            $c = ($out -split '\|', 2)[0]; if ($out -match '\|all of ') { $script:Wide = '1' }
+        } else { $c = & zenity --entry --title 'agent-bridge pair' --text $msg --timeout 240 2>$null; if ($LASTEXITCODE) { return '' } }
     } elseif (($env:DISPLAY -or $env:WAYLAND_DISPLAY) -and (Get-Command kdialog -ErrorAction SilentlyContinue)) {
         $c = & kdialog --title 'agent-bridge pair' --inputbox $msg 2>$null; if ($LASTEXITCODE) { return '' }
+        if ($net) { & kdialog --title 'agent-bridge pair' --yesno "Let $peerName in from all of $net (its network) instead of $from only?" 2>$null; if (-not $LASTEXITCODE) { $script:Wide = '1' } }
     } else { return $null }
     $c = ([string]$c) -replace '[^0-9]', ''
     if ($c -match '^\d{6}$') { $c } else { '' }
@@ -486,7 +524,7 @@ function Invoke-Pair([string[]]$A) {
                 if (-not $c) { Stop-Usage 'not confirmed (cancelled, timed out, or not a 6-digit code): the pairing still waits; run pair --confirm again, or pair --cancel' }
                 # The code, and what the owner was shown about who gets in: the worker checks both, so a state file
                 # changed under the dialog can't make the owner approve something else
-                Write-Atomic (Join-Path $StateDir 'confirm') "$c`nshown=$($script:ShownFrom)`n"
+                Write-Atomic (Join-Path $StateDir 'confirm') "$c`nshown=$($script:ShownFrom)`nwide=$($script:Wide)`n"
                 for ($k = 0; $k -lt 30; $k++) { Start-Sleep 1; if ((Get-StateText) -match '(?m)^phase=(applying|applied|done|failed)') { break } }
                 Out-Line (Get-StateText).TrimEnd(); return
             }
@@ -697,6 +735,8 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     } elseif (Test-Tty) {
         $ans = Read-Host "Does $peer show the same code? [y/N]"
         if ($ans -notin 'y', 'Y', 'yes', 'YES') { Stop-Failed 'not confirmed. Nothing was written' }
+        $net = if ($hk -ne '-') { Get-WideNet $t.ip $from } else { '' }
+        if ($net -and (Read-Host "Let $peer in from $from only (Enter), or from all of $net, its network, if it moves between addresses there (w)?") -ceq 'w') { $from = $net; Out-Line "Letting $peer in from $from." }
     } else {
         Out-Line "Waiting for the owner: agent-bridge pair --confirm (the owner types the code $peer shows)"
         $cf = Join-Path $StateDir 'confirm'
@@ -706,9 +746,15 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
                 $lines = @([IO.File]::ReadAllLines($cf)); Remove-Item -LiteralPath $cf
                 $got = ([string]$lines[0]) -replace '[^0-9]', ''
                 $shown = @($lines | Where-Object { $_.StartsWith('shown=') } | ForEach-Object { $_.Substring(6) }) | Select-Object -First 1
+                $wide = @($lines | Where-Object { $_.StartsWith('wide=') } | ForEach-Object { $_.Substring(5) }) | Select-Object -First 1
                 if ($got -ne $code) { Stop-Failed "the code entered isn't this machine's: the two sides don't see the same thing. Nothing was written" }
                 $want = if ($hk -eq '-') { '-' } else { $from }
                 if ($shown -cne $want) { Stop-Failed "the owner was shown that $peer would be let in from '$shown', but this pairing lets it in from '$want' (the state file changed under the dialog). Nothing was written" }
+                if ($wide -eq '1') {   # the owner chose the peer's whole network: computed here again, from what it announced
+                    $net = if ($hk -ne '-') { Get-WideNet $t.ip $from } else { '' }
+                    if (-not $net) { Stop-Failed "the owner chose ${peer}'s whole network, but this pairing can't offer one. Nothing was written" }
+                    $from = $net; Out-Line "The owner chose to let $peer in from $from."
+                }
                 break
             }
             Start-Sleep 1
