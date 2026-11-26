@@ -49,7 +49,12 @@ while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$
 plugin="$(cd "$(dirname "$src")/../.." && pwd)"
 . "$plugin/lib/discovery/dnssd.sh"
 
-die() { echo "agent-bridge: $*" >&2; exit 2; }
+# The background worker (pair --bg) also records why it stopped, so pair --bg and pair --status can say it
+die() {
+  echo "agent-bridge: $*" >&2
+  if [ -n "${PAIR_BG:-}" ] && [ -n "${st_file:-}" ] && declare -F st >/dev/null; then st failed "reason=$*" 2>/dev/null; fi
+  exit 2
+}
 say() { echo "agent-bridge: $*" >&2; }
 jq="$(command -v jq || true)"; [ -n "$jq" ] || { [ -x /usr/bin/jq ] && jq=/usr/bin/jq; } || true
 [ -n "$jq" ] || die "jq is needed (macOS 15+ ships /usr/bin/jq; on Linux install it with your package manager)"
@@ -351,7 +356,8 @@ do_pair() {
   local peer="" network="" accept=1 timeout=300 bg="" worker="" fleet="" fleet_only="" a=("$@")
   while (( $# )); do
     case $1 in
-      --status) [ -f "$st_file" ] || { echo "No pairing has run on this machine."; exit 0; }
+      --status) [ -f "$st_file" ] || { [ -s "$state_dir/log" ] || { echo "No pairing has run on this machine."; exit 0; }
+          echo "phase=none (the last pairing stopped before it began)"; echo "--- log"; tail -15 "$state_dir/log"; exit 0; }
         cat "$st_file"; worker_alive || echo "(not running)"; [ -f "$state_dir/log" ] && { echo "--- log"; tail -15 "$state_dir/log"; }; exit 0 ;;
       --confirm) case ${2:-} in ""|-*) ;; *) die "pair --confirm takes no code: run it, and the owner types the code the OTHER machine shows into the prompt or dialog it opens here (an agent can't)" ;; esac
         worker_alive || die "no pairing is waiting here (agent-bridge pair --status)"
@@ -386,10 +392,17 @@ do_pair() {
     local w=() x; for x in "${a[@]}"; do [ "$x" = --bg ] || w+=("$x"); done
     PAIR_BG=1 nohup bash "$src" pair --worker ${w[@]+"${w[@]}"} </dev/null > "$state_dir/log" 2>&1 &
     echo $! > "$state_dir/pid"
-    local _i; for _i in $(seq 1 60); do sleep 1; grep -qE '^phase=(code|failed)' "$st_file" 2>/dev/null && break; done
+    local _i; for _i in $(seq 1 60); do
+      sleep 1; grep -qE '^phase=(code|failed|done)' "$st_file" 2>/dev/null && break
+      worker_alive || { sleep 1; break; }   # it stopped: say why, now
+    done
+    if [ ! -f "$st_file" ] && ! worker_alive; then   # it stopped before it could write anything: its log says why
+      st failed "reason=$(grep -v '^ *$' "$state_dir/log" 2>/dev/null | tail -1 | sed 's/^agent-bridge: //')"
+    fi
     cat "$st_file" 2>/dev/null
+    grep -q '^phase=failed' "$st_file" 2>/dev/null && exit 1
     grep -q '^phase=code' "$st_file" 2>/dev/null && echo "Next: agent-bridge pair --confirm. It asks the owner, in a dialog on this machine (or this terminal), for the code the OTHER machine shows; an agent can't answer it"
-    worker_alive && ! grep -q '^phase=code' "$st_file" 2>/dev/null && echo "Still looking (agent-bridge pair --status)."
+    worker_alive && ! grep -qE '^phase=(code|done)' "$st_file" 2>/dev/null && echo "Still looking (agent-bridge pair --status)."
     exit 0
   fi
   [ -n "$worker" ] || { worker_alive && die "a pairing is already running here (agent-bridge pair --status, or --cancel)"; echo $$ > "$state_dir/pid"; rm -f "$state_dir/confirm" "$state_dir/cancel"; }
@@ -479,29 +492,30 @@ latest() { ds_list "$RAW" | awk -F'\t' -v i="$1" '$1 == i' | tail -1; }   # the 
 
 pair_run() {
   local peer=$1 network=$2 accept=$3 timeout=$4 fleet_only=${5:-} deadline line c n fk="" fl=""
-  if fk="$(fleet_hex)"; then fl="$(fleet_id "$fk")"; else fk=""; [ -z "$fleet_only" ] || die "no fleet key here (agent-bridge fleet join)"; fi
   trap pair_cleanup EXIT
   trap 'exit 1' INT TERM
+  # What would stop the pairing goes through fail: the reason lands in the state file (pair --bg, pair --status say it)
+  if fk="$(fleet_hex)"; then fl="$(fleet_id "$fk")"; else fk=""; [ -z "$fleet_only" ] || fail "no fleet key here (agent-bridge fleet join)"; fi
   deadline=$(( $(date +%s) + timeout ))
-  ds_backend >/dev/null || exit 2
-  command -v ssh-keygen >/dev/null || die "ssh-keygen is needed"
-  local ips; ips="$(my_ips)"; [ -n "$ips" ] && valid_list valid_ipv4 "$ips" || die "this machine has no LAN IPv4 address"
-  [[ $my_user =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "this user name ($my_user) can't be used for pairing (letters, digits, . _ - only)"
+  local why; why="$(ds_backend 2>&1 >/dev/null)" || fail "${why:-no way to find other machines on the LAN (mDNS)}"
+  command -v ssh-keygen >/dev/null || fail "ssh-keygen is needed (OpenSSH)"
+  local ips; ips="$(my_ips)"; [ -n "$ips" ] && valid_list valid_ipv4 "$ips" || fail "this machine has no LAN IPv4 address"
+  [[ $my_user =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail "this user name ($my_user) can't be used for pairing (letters, digits, . _ - only)"
   local hk=-
   if [ -n "$accept" ]; then
     if [ ! -r "$host_key_file" ]; then
       if is_tty && [ -z "${PAIR_BG:-}" ] && [ "${AGENT_BRIDGE_PAIR_SSHD:-}" != skip ]; then
         say "this machine has no SSH host key yet: making them (sudo ssh-keygen -A)"
-        sudo ssh-keygen -A >/dev/null || die "couldn't make the host keys"
+        sudo ssh-keygen -A >/dev/null || fail "couldn't make the host keys"
       fi
-      [ -r "$host_key_file" ] || die "no SSH host key here ($host_key_file): run 'sudo ssh-keygen -A' first, or pair with --no-accept (this machine then only connects out)"
+      [ -r "$host_key_file" ] || fail "no SSH host key here ($host_key_file): run 'sudo ssh-keygen -A' first, or pair with --no-accept (this machine then only connects out)"
     fi
-    hk="$(awk '{ print $2; exit }' "$host_key_file")"; valid_key "$hk" || die "$host_key_file isn't an ssh-ed25519 public key"
+    hk="$(awk '{ print $2; exit }' "$host_key_file")"; valid_key "$hk" || fail "$host_key_file isn't an ssh-ed25519 public key"
   fi
 
   RAW="$(mktemp "${TMPDIR:-/tmp}/ab-pair.XXXXXX")"
-  WATCH="$(ds_watch "$PT" "$RAW")" || exit 2
-  PUBS+=("$(ds_publish "$self" "$PT" 22 v=1 "name=$self" "os=$my_os" "host=$my_host" ${fl:+"fl=$fl"} ${peer:+"want=$peer"})") || exit 2
+  WATCH="$(ds_watch "$PT" "$RAW")" || fail "couldn't watch the LAN for other machines (mDNS)"
+  PUBS+=("$(ds_publish "$self" "$PT" 22 v=1 "name=$self" "os=$my_os" "host=$my_host" ${fl:+"fl=$fl"} ${peer:+"want=$peer"})") || fail "couldn't announce this machine on the LAN (mDNS)"
   st looking "self=$self"
   echo "Pairing as $self ($my_os, $my_user@$my_host, $ips). Run 'agent-bridge pair' on the other machine now."
 

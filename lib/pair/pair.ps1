@@ -429,9 +429,12 @@ function Invoke-Pair([string[]]$A) {
     for ($i = 0; $i -lt $A.Count; $i++) {
         switch -CaseSensitive ($A[$i]) {
             '--status' {
-                $t = Get-StateText; if (-not $t) { Out-Line 'No pairing has run on this machine.'; return }
-                Out-Line $t.TrimEnd(); if (-not (Test-WorkerAlive)) { Out-Line '(not running)' }
-                $log = Join-Path $StateDir 'log'; if (Test-Path -LiteralPath $log) { Out-Line '--- log'; Get-Content -LiteralPath $log -Tail 15 | ForEach-Object { Out-Line $_ } }
+                $t = Get-StateText
+                $logs = @('log', 'log.err' | ForEach-Object { Join-Path $StateDir $_ } | Where-Object { (Test-Path -LiteralPath $_) -and (Get-Item -LiteralPath $_).Length })
+                if (-not $t -and -not $logs) { Out-Line 'No pairing has run on this machine.'; return }
+                if ($t) { Out-Line $t.TrimEnd() } else { Out-Line 'phase=none (the last pairing stopped before it began)' }
+                if (-not (Test-WorkerAlive)) { Out-Line '(not running)' }
+                foreach ($l in $logs) { Out-Line "--- $(Split-Path -Leaf $l)"; Get-Content -LiteralPath $l -Tail 15 | ForEach-Object { Out-Line $_ } }
                 return
             }
             '--confirm' {
@@ -472,10 +475,18 @@ function Invoke-Pair([string[]]$A) {
         $proc = Start-Process @sp
         Remove-Item Env:PAIR_BG
         [IO.File]::WriteAllText((Join-Path $StateDir 'pid'), "$($proc.Id)")
-        for ($k = 0; $k -lt 60; $k++) { Start-Sleep 1; if ((Get-StateText) -match '(?m)^phase=(code|failed)') { break } }
+        for ($k = 0; $k -lt 60; $k++) {
+            Start-Sleep 1; if ((Get-StateText) -match '(?m)^phase=(code|failed|done)') { break }
+            if (-not (Test-WorkerAlive)) { Start-Sleep 1; break }   # it stopped: say why, now
+        }
+        if (-not (Get-StateText) -and -not (Test-WorkerAlive)) {   # it stopped before it could write anything: its log says why
+            $why = @('log.err', 'log' | ForEach-Object { Join-Path $StateDir $_ } | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { Get-Content -LiteralPath $_ } | Where-Object { $_.Trim() }) | Select-Object -Last 1
+            Set-State 'failed' @("reason=$(([string]$why) -replace '^agent-bridge: ', '')")
+        }
         $t = Get-StateText; if ($t) { Out-Line $t.TrimEnd() }
+        if ($t -match '(?m)^phase=failed') { exit 1 }
         if ($t -match '(?m)^phase=code') { Out-Line 'Next: agent-bridge pair --confirm. It asks the owner, in a dialog on this machine (or this console), for the code the OTHER machine shows; an agent can''t answer it' }
-        elseif (Test-WorkerAlive) { Out-Line 'Still looking (agent-bridge pair --status).' }
+        elseif ((Test-WorkerAlive) -and $t -notmatch '(?m)^phase=done') { Out-Line 'Still looking (agent-bridge pair --status).' }
         return
     }
     if (-not $worker) {
@@ -483,7 +494,12 @@ function Invoke-Pair([string[]]$A) {
         [IO.File]::WriteAllText((Join-Path $StateDir 'pid'), "$PID")
         Remove-Item -LiteralPath (Join-Path $StateDir 'confirm'), (Join-Path $StateDir 'cancel') -ErrorAction SilentlyContinue
     }
-    try { Invoke-PairRun $peer $network $accept $timeout $fleetOnly } finally { Stop-Pairing }
+    if ($worker) {   # the background worker records why it stopped, so pair --bg and pair --status can say it
+        function script:Stop-Usage([string]$m) { Set-State 'failed' @("reason=$m"); Say $m; Stop-Pairing; exit 2 }
+    }
+    try { Invoke-PairRun $peer $network $accept $timeout $fleetOnly }
+    catch { if ($worker) { Stop-Failed "$($_.Exception.Message)" }; throw }
+    finally { Stop-Pairing }
 }
 
 # pair --fleet: every fleet member that accepts joins (it advertises fl=<our fleet> acc=1) and isn't paired here yet
@@ -509,19 +525,19 @@ function Invoke-PairFleet([int]$Timeout) {
 function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$timeout, [bool]$fleetOnly = $false) {
     $deadline = [DateTime]::UtcNow.AddSeconds($timeout)
     $fk = Get-FleetHex; $fl = if ($fk) { Get-FleetId $fk } else { '' }
-    if ($fleetOnly -and -not $fk) { Stop-Usage 'no fleet key here (agent-bridge fleet join)' }
+    if ($fleetOnly -and -not $fk) { Stop-Failed 'no fleet key here (agent-bridge fleet join)' }
     $ips = Get-MyIPs
-    if (-not (Test-List { param($x) Test-IPv4 $x } $ips)) { Stop-Usage 'this machine has no LAN IPv4 address' }
-    if ($MyUser -notmatch '^[A-Za-z0-9._-]{1,64}$') { Stop-Usage "this user name ($MyUser) can't be used for pairing (letters, digits, . _ - only)" }
+    if (-not (Test-List { param($x) Test-IPv4 $x } $ips)) { Stop-Failed 'this machine has no LAN IPv4 address' }
+    if ($MyUser -notmatch '^[A-Za-z0-9._-]{1,64}$') { Stop-Failed "this user name ($MyUser) can't be used for pairing (letters, digits, . _ - only)" }
     $hk = '-'
     if ($accept) {
         if (-not (Test-Path -LiteralPath $HostKeyFile)) {
-            Stop-Usage "no SSH host key here ($HostKeyFile): set up the SSH server first, in an elevated PowerShell: & '$(Join-Path $Root 'setup/enable-ssh-windows.ps1')' -SourceIPs <your LAN network, e.g. 192.0.2.0/24> (no key needed yet); or pair with --no-accept (this machine then only connects out)"
+            Stop-Failed "no SSH host key here ($HostKeyFile): set up the SSH server first, in an elevated PowerShell: & '$(Join-Path $Root 'setup/enable-ssh-windows.ps1')' -SourceIPs <your LAN network, e.g. 192.0.2.0/24> (no key needed yet); or pair with --no-accept (this machine then only connects out)"
         }
         $hk = ((Get-Content -LiteralPath $HostKeyFile -TotalCount 1) -split ' ')[1]
-        if (-not (Test-Key $hk)) { Stop-Usage "$HostKeyFile isn't an ssh-ed25519 public key" }
+        if (-not (Test-Key $hk)) { Stop-Failed "$HostKeyFile isn't an ssh-ed25519 public key" }
     }
-    if ($Disc -eq 'off') { Stop-Usage 'discovery is off here (AGENT_BRIDGE_DISCOVERY=off): pairing needs it' }
+    if ($Disc -eq 'off') { Stop-Failed 'discovery is off here (AGENT_BRIDGE_DISCOVERY=off): pairing needs it' }
     $script:Watch = Start-Watch $PT (Join-Path ([IO.Path]::GetTempPath()) "ab-pair-$PID")
     $life = $timeout + 300
     $script:Pubs += Start-Publish $Self $PT (@('v=1', "name=$Self", "os=$MyOs", "host=$MyHost") + @(if ($fl) { "fl=$fl" }) + @(if ($peer) { "want=$peer" })) $life

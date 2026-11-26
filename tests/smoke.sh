@@ -426,7 +426,7 @@ export AGENT_BRIDGE_PAIR_SSHD=skip AGENT_BRIDGE_PAIR_PING=skip AGENT_BRIDGE_DISC
 export DS_HOST=$2.local XDG_CACHE_HOME=$d/cache LOCALAPPDATA=$d/cache AGENT_BRIDGE_USER=u$2 AGENT_BRIDGE_LOOKUP_SECONDS=2 AGENT_BRIDGE_PAIR_NOTIFY=off
 ENV
 }
-as() { local d=$1 c=$2; shift 2; ( . "$d/env"; [ -z "${AB_NOTIFY:-}" ] || export AGENT_BRIDGE_PAIR_NOTIFY="$AB_NOTIFY"; if [ "$c" = sh ]; then bash "$root/lib/pair/pair.sh" "$@"; else pwsh -NoProfile -File "$root/lib/pair/pair.ps1" "$@"; fi ) 2>&1; }
+as() { local d=$1 c=$2; shift 2; ( . "$d/env"; [ -z "${AB_NOTIFY:-}" ] || export AGENT_BRIDGE_PAIR_NOTIFY="$AB_NOTIFY"; [ -z "${AB_ENV:-}" ] || export ${AB_ENV?}; if [ "$c" = sh ]; then bash "$root/lib/pair/pair.sh" "$@"; else pwsh -NoProfile -File "$root/lib/pair/pair.ps1" "$@"; fi ) 2>&1; }
 # The owner at the pairing dialog: pair --confirm asks a person (a terminal, or a desktop dialog), never an argument.
 # A stand-in osascript/zenity types what the owner would, so no real dialog opens during the test.
 mkdir -p "$T/dialog"
@@ -525,6 +525,19 @@ tamper_flow() { # <client>
 }
 tamper_flow sh
 [ -z "$have_pwsh" ] || tamper_flow ps
+# A pairing that can't start says why, at once, and pair --status keeps the reason
+bgfail() { # <client> <label> <env> <reason>
+  local D="$T/pair-bgfail-$1-$2/alpha" t0 rc=0 out
+  side "$D" alpha 192.0.2.10
+  t0=$(date +%s); out="$(AB_ENV="$3" as "$D" "$1" pair --bg)" || rc=$?
+  if [ "$rc" = 1 ] && [ $(( $(date +%s) - t0 )) -lt 20 ]; then ok "pair --bg ($1, $2): fails at once, exit 1"; else bad "pair --bg ($1, $2): exit $rc after $(( $(date +%s) - t0 ))s"; fi
+  case $out in *"$4"*) ok "pair --bg ($1, $2): says why" ;; *) bad "pair --bg ($1, $2): wanted '$4'"; printf '%s\n' "$out" | sed 's/^/      /' | tail -5 ;; esac
+  expect_out "pair --status ($1, $2): phase=failed, with the reason" "phase=failed" as "$D" "$1" pair --status
+}
+for c in sh ${have_pwsh:+ps}; do
+  bgfail "$c" no-host-key "AGENT_BRIDGE_HOST_KEY=$T/no-such-hostkey.pub" "no SSH host key here"
+  bgfail "$c" discovery-off "AGENT_BRIDGE_DISCOVERY=off" "discovery is off"
+done
 pair_flow bash-bash sh sh
 pair_flow wrong-code sh sh wrong
 if [ -n "$have_pwsh" ]; then pair_flow bash-pwsh sh ps; pair_flow pwsh-pwsh ps ps; fi
