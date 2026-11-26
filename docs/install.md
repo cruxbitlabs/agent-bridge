@@ -93,10 +93,12 @@ Then [pair](pairing.md).
 
 Nothing touches the network or another machine until you pair. From the moment it's installed:
 
-- **Hooks** (`hooks/hooks.json`, all asynchronous: a session never waits for them) write each Claude Code session's
+- **Hooks** (`hooks/hooks.json`, asynchronous: a session never waits for them) write each Claude Code session's
   state into this machine's [activity journal](monitor.md). Until the machine has a peer they keep only the state
   (working, waiting, idle); once paired, also each tool call's name with a short redacted detail and the first line
-  of each prompt. `"activity": {"level": "off"}` in `~/.config/agent-bridge/peers.json` turns them off.
+  of each prompt. `"activity": {"level": "off"}` in `~/.config/agent-bridge/peers.json` turns them off. One more
+  hook runs at a session's start, before its first answer: it gives the session one line when unread messages from
+  other machines wait in the project's mailbox (their count, never their text).
 - **A monitor** (`monitors/monitors.json`) runs `agent-bridge watch --new --quiet` in each session, which delivers
   [messages and task events](messages-and-tasks.md) from other machines into the session as they arrive. Outside a
   git repository, with no peers, or with `"watch": {"auto": false}`, it stays silent.

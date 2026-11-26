@@ -77,7 +77,7 @@ host name, addresses and public keys. Pairing itself is commit-then-reveal over 
 | `setup/` | The SSH server setup scripts (one per OS), run with administrator rights by pairing or by you. |
 | `skills/agent-bridge/` | The skill: how an agent uses agent-bridge, its rules, and references loaded when needed. |
 | `commands/` | The `/agent-bridge:*` slash commands, each a short guide for the agent. |
-| `hooks/hooks.json` | Claude Code hooks for the activity journal (asynchronous). |
+| `hooks/hooks.json` | Claude Code hooks for the activity journal (asynchronous), and one at a session's start that says how many unread messages wait. |
 | `monitors/monitors.json` | Claude Code's monitor: `watch --new --quiet`, which delivers messages into the session. |
 
 ## Compared with Claude Code's Remote Control

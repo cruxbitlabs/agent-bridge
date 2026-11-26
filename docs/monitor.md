@@ -74,4 +74,6 @@ write to it:
 
 Default: `prompts` once this machine has a peer, and `sessions` before (there's nobody to show the rest to). Every
 detail and prompt line is redacted first: passwords, tokens and keys of the usual shapes, credentials in URLs, long
-opaque strings. The hooks run asynchronously, so a session never waits for them, and they never print anything.
+opaque strings. The hooks run asynchronously, so a session never waits for them, and they never print anything. (One more hook,
+at a session's start and not in the background, gives the session a single line when unread messages wait in the
+project's mailbox: their count, never their text. It keeps nothing.)
