@@ -968,6 +968,10 @@ mbox_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   head -c 300000 /dev/zero | tr '\0' 'a' > "$D/big.txt"; head -c 2000000 /dev/zero | tr '\0' 'a' > "$D/huge.txt"
   expect_out "$L: --body-file sends a 300 KB text" "delivered" A beta msg any --body-file "$D/big.txt"
   expect_out "$L: a 2 MB text is refused before it is queued" "larger than 1 MB" A beta msg any --body-file "$D/huge.txt"
+  touch -t 202001010000 "$ha/archive"/*.json 2>/dev/null; x="$(ls "$ha/archive" | wc -l | tr -d ' ')"
+  expect_rc "$L: archive --prune refuses less than 30 days" 2 A archive --prune 7
+  expect_out "$L: archive --prune removes old filed mail" "Pruned" A archive --prune 30
+  if [ "$x" -gt 0 ] && [ "$(ls "$ha/archive" | wc -l | tr -d ' ')" = 0 ] && [ -n "$(ls "$ha/tasks")" ]; then ok "$L: the archive is empty, and the tasks keep their logs"; else bad "$L: prune left $(ls "$ha/archive" | wc -l | tr -d ' ') of $x"; fi
   expect_out "$L: monitor <peer> takes the peer after the command" "MACHINES" A monitor beta --once
   expect_rc "$L: and refuses a name that isn't a peer" 2 A monitor nosuch --once
 }

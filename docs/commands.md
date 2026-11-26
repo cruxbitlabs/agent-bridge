@@ -60,7 +60,7 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `inbox [--unread] [--kind K] [--to S] [--thread ID] [--json] [--pull]` | The local mailbox. |
 | `inbox --held`, `inbox --release <id>... \| --release --all` | Messages your `inbox` rules hold for you (who and when, never the text), and letting them in. |
 | `read <id> [--out <dir>]` | Show a message, mark it read (a request sends a read receipt); `--out` saves its attachments. For one you sent: how far it got (queued, delivered, shown to a session, read). |
-| `archive [<id>…] [--all]` | File away read messages. |
+| `archive [<id>…] [--all]`, `archive --prune <days>` | File away read messages. `--prune`: remove for good what was filed, sent, rejected or refused more than `<days>` ago (30 or more); tasks keep their logs. |
 | `exchange` | Deliver queued messages both ways now. |
 | `watch [--once] [--new] [--interval S] [--timeout S] [--quiet] [--mine\|--all]` | One line per new message, task event or link change (`link down: <peer>: <why>`, `link up: <peer>`), and per message rejected here or refused there. `--once`: stop at the first event. `--quiet` (the plugin's monitor): silent where there is nothing to watch, and only this session's own mail (as `--mine`; `--all` shows everything). |
 | `task new "<title>" [--to S] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B] [--priority P] [--due ISO]` | A task for the peer's agent; prints its id. |

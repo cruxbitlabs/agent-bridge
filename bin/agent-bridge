@@ -77,6 +77,8 @@
 #                                             ("inbox": {"from": {"<peer>": "hold" | "refuse"}, "max_per_minute": N})
 #   read <id>                                 show one message and mark it read
 #   archive [<id>...] [--all]                 file away read messages (or these, or all)
+#   archive --prune <days>                    remove for good what was filed, sent, rejected or refused more than
+#                                             <days> ago (30 or more); tasks keep their logs
 #   watch [--once] [--new] [--interval S] [--timeout S]   one line per new message, or link change, peer by peer
 #                                             (for Monitor); --once stops at the first one
 #   exchange                                  deliver queued messages both ways now
@@ -1119,7 +1121,7 @@ task_line() { # one task (folded JSON on stdin) as one line
 # --- Options ---
 POS=()
 opt_cs=(); opt_presets=(); opt_expect=(); opt_f=""; opt_fail_fast=""; opt_step=""; opt_bg=""; opt_n=40; opt_follow=""
-opt_held=""; opt_release=""; opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
+opt_held=""; opt_release=""; opt_prune=""; opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
 opt_branch=""; opt_json=""; opt_unread=""; opt_to=""; opt_pull=""; opt_once=""; opt_new=""; opt_interval=15; opt_all=""; opt_save=""
 opt_body_file=""; opt_priority=""; opt_due=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""
 opt_state=""; opt_details=""; opt_mine=""; opt_theirs=""; opt_os=""; opt_need_ram=""; opt_need_disk=""; opt_allow_battery=""; opt_agent=""
@@ -1177,6 +1179,7 @@ while (( $# )); do
     --json) opt_json=1; shift ;;
     --unread) opt_unread=1; shift ;;
     --held) opt_held=1; shift ;;
+    --prune) need "$@"; opt_prune="$2"; shift 2 ;;
     --release) opt_release=1; shift ;;
     --pull) opt_pull=1; shift ;;
     --once) opt_once=1; shift ;;
@@ -1937,6 +1940,18 @@ case "$cmd" in
 
   archive)
     init_bridge; ingest   # fold task events and receipts first: filed away unread, they'd never reach their task
+    if [ -n "$opt_prune" ]; then
+      # Old mail goes for good: what was filed away, sent, rejected or refused more than <days> ago, and the markers
+      # that go with it. Tasks keep their logs. At least 30 days: a message is told apart from one that comes twice by
+      # the copy in archive/, so only what no machine would still offer again is removed.
+      [[ $opt_prune =~ ^[0-9]{1,5}$ ]] && (( 10#$opt_prune >= 30 )) || die "archive --prune <days>: 30 or more"
+      n=0
+      for d in archive sent rejected refused read acked shown acks-sent released; do
+        [ -d "$bridge/$d" ] || continue
+        n=$(( n + $(find "$bridge/$d" -type f -mtime "+$(( 10#$opt_prune ))" -print -delete 2>/dev/null | wc -l | tr -d ' ') ))
+      done
+      echo "Pruned $n file(s) older than $(( 10#$opt_prune )) days from archive/, sent/, rejected/, refused/ and their markers."; exit 0
+    fi
     ids=()
     if (( ${#POS[@]} )); then ids=("${POS[@]}")
     else for f in "$bridge"/inbox/*.json; do id="$(basename "$f" .json)"; if [ -n "$opt_all" ] || [ -e "$bridge/read/$id" ]; then ids+=("$id"); fi; done; fi

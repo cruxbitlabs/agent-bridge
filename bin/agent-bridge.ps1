@@ -1197,7 +1197,7 @@ $Pos = @()
 $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' = 'step'; '-f' = 'f'; '-n' = 'n'; '--timeout' = 'timeout'; '--kind' = 'kind'
     '--subject' = 'subject'; '--reply-to' = 'replyto'; '--job' = 'job'; '--branch' = 'branch'; '--to' = 'to'; '--interval' = 'interval'; '--set' = 'set'
     '--stale-days' = 'staledays'; '--value' = 'value'; '--lcov' = 'lcov'; '--max-drop' = 'maxdrop'; '--peer' = 'peer'; '--save' = 'save'
-    '--priority' = 'priority'; '--due' = 'due'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--body-file' = 'bodyfile'; '--out' = 'out'; '--task' = 'task'
+    '--priority' = 'priority'; '--due' = 'due'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--body-file' = 'bodyfile'; '--prune' = 'prune'; '--out' = 'out'; '--task' = 'task'
     '--exit' = 'exit'; '--parent' = 'parent'; '--after' = 'after'; '--state' = 'state'; '-d' = 'details'; '--details' = 'details'
     '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since' }
 $flags = @{ '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
@@ -1879,6 +1879,17 @@ try {
         }
         'archive' {
             Initialize-LocalBridge; Import-Received   # fold task events and receipts first: filed away unread, they'd never reach their task
+            if ($Opt.prune) {
+                # Old mail goes for good: what was filed away, sent, rejected or refused more than <days> ago, and the
+                # markers that go with it. Tasks keep their logs. At least 30 days: a message is told apart from one
+                # that comes twice by the copy in archive/, so only what no machine would still offer again is removed.
+                if ([string]$Opt.prune -cnotmatch '\A[0-9]{1,5}\z' -or [int]$Opt.prune -lt 30) { Stop-Usage 'archive --prune <days>: 30 or more' }
+                $cut = (Get-Date).AddDays(-[int]$Opt.prune); $n = 0
+                foreach ($d in 'archive', 'sent', 'rejected', 'refused', 'read', 'acked', 'shown', 'acks-sent', 'released') {
+                    foreach ($f in @(Get-ChildItem -LiteralPath "$Bridge/$d" -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut })) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue; $n++ }
+                }
+                "Pruned $n file(s) older than $([int]$Opt.prune) days from archive/, sent/, rejected/, refused/ and their markers."; break
+            }
             $ids = if ($Pos.Count) { $Pos } else { @(Get-InboxFiles | Where-Object { $Opt.all -or (Test-Read $_.BaseName) } | ForEach-Object BaseName) }
             $n = 0
             foreach ($id in $ids) {
