@@ -260,7 +260,7 @@ expect_out "inbox lists the done messages" "kind" "$AB" inbox --json
 expect_out "archive files them" "Archived" "$AB" archive --all
 
 echo "== 6b. a peer speaks only for itself; ids; a Windows checkout's line endings"
-pb="$T/peer/.claude/agent-bridge"; hb="$T/here/.claude/agent-bridge"
+pb="$T/peer/.git/agent-bridge-mail"; hb="$T/here/.git/agent-bridge-mail"   # the mailboxes: in each clone's git folder
 for c in sh ${have_pwsh:+ps}; do
   if [ "$c" = ps ]; then M=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else M=("$AB"); fi
   mkdir -p "$pb/outbox/alpha" "$hb/outbox/beta"
@@ -291,7 +291,7 @@ fi
 echo "== 6c. what a peer answers is data: its numbers are checked before any arithmetic"
 # bash arithmetic runs a $(command) found in the text it is given. A stand-in ssh answers every call with numbers that
 # carry one: nothing may run it, and each command says the answer is wrong. (${IFS}: the payload holds no space.)
-hb="$T/here/.claude/agent-bridge"; evil="$T/evil-ran"
+hb="$T/here/.git/agent-bridge-mail"; evil="$T/evil-ran"
 mkdir -p "$T/evilbin" "$T/evildate"
 cat > "$T/evilbin/ssh" <<FAKE
 #!/usr/bin/env bash
@@ -811,7 +811,7 @@ task_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   expect_out "$L: read --out saves the attachment, checked" "saved $D/out/f.txt" B read "$mid" --out "$D/out"
   check "$L: with its content" grep -qx "file for $L" "$D/out/f.txt"
   B exchange > /dev/null; A inbox > /dev/null
-  check "$L: the read receipt came back" test -e "$D/here/.claude/agent-bridge/acked/$mid"
+  check "$L: the read receipt came back" test -e "$D/here/.git/agent-bridge-mail/acked/$mid"
   tid2="$(A task new "run tests" | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"
   A sync tj > /dev/null
   expect_rc "$L: job --task returns the job's code" 3 A job tj --task "$tid2" -c 'echo one' -c 'echo two' -c 'exit 3'
@@ -829,7 +829,7 @@ task_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   A stop tj > /dev/null
   expect_out "$L: a stopped job fails its task" '"exit": 143' A task show "$tid4" --json
   # The fold is the same whatever order the events come in, and the same in both clients
-  ev="$D/here/.claude/agent-bridge/tasks/$tid.events"
+  ev="$D/here/.git/agent-bridge-mail/tasks/$tid.events"
   want="$(jq -s -c -f "$T/fold.jq" "$ev" | jq -c '[.state, .pct, .exit, (.rejected | length)]')"
   for i in 1 2 3; do
     awk 'BEGIN { srand('"$i"') } { print rand() "\t" $0 }' "$ev" | sort | cut -f2- > "$D/shuf.events"
@@ -863,10 +863,19 @@ mbox_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   cl() { if [ "$1" = ps ]; then pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" "${@:2}"; else "$AB" "${@:2}"; fi; }
   A() { ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead cl "$CA" "$@" < /dev/null ) 2>&1; }
   B() { ( cd "$D/peer" && AGENT_BRIDGE_CONFIG="$D/b.json" AGENT_BRIDGE_SESSION=worker cl "$CB" "$@" < /dev/null ) 2>&1; }
-  ha="$D/here/.claude/agent-bridge"; hbb="$D/peer/.claude/agent-bridge"
+  ha="$D/here/.git/agent-bridge-mail"; hbb="$D/peer/.git/agent-bridge-mail"
   msgj() { # <id> <from> <to> <jq changes>: a good note, then changed
     jq -n --arg id "$1" --arg from "$2" --arg to "$3" '{protocol: "agent-bridge/2", id: $id, from: $from, to: $to, kind: "note", subject: "s", body: "b", created_epoch: 1} | '"${4:-.}"
   }
+  # A mailbox from before 0.5 (in .claude/agent-bridge/) is brought over at the first command, and from then on
+  # nothing that clears the working tree touches the mail
+  mkdir -p "$D/here/.claude/agent-bridge/inbox" "$D/here/.claude/agent-bridge/outbox/beta"
+  msgj 20990101T000000-beta-old1 beta/x alpha/any '.subject = "from the old mailbox"' > "$D/here/.claude/agent-bridge/inbox/20990101T000000-beta-old1.json"
+  expect_out "$L: a mailbox in .claude/agent-bridge/ is moved into the clone's git folder" "the mailbox moved from" A inbox
+  check "$L: its messages are in .git/agent-bridge-mail/, and the old folders are gone" test -f "$ha/inbox/20990101T000000-beta-old1.json" -a ! -e "$D/here/.claude/agent-bridge/inbox" -a ! -e "$D/here/.claude/agent-bridge/outbox"
+  git -C "$D/here" clean -fdxq
+  expect_out "$L: git clean -fdx leaves the mail" "from the old mailbox" A inbox
+  A archive --all > /dev/null
   # Real traffic first: nothing either client or either peer side makes is ever rejected
   mid="$(A beta msg any --request "look at this" --thread th-1 --priority high | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
   B reply "$mid" "accepted" > /dev/null; B reply "$mid" --kind "done" "all good" > /dev/null
@@ -1012,7 +1021,7 @@ sess_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   # B as one of its two sessions: <name> <id> <command...>  (name "" = its branch, main)
   Bs() { local n=$1 i=$2; shift 2; ( cd "$D/peer" && export AGENT_BRIDGE_CONFIG="$D/b.json" CLAUDE_CODE_SESSION_ID="$i"; if [ -n "$n" ]; then export AGENT_BRIDGE_SESSION="$n"; else unset AGENT_BRIDGE_SESSION; fi; cl "$CB" "$@" < /dev/null ) 2>&1; }
   hook() { local n=$1 i=$2 e=$3; ( cd "$D/peer" && export AGENT_BRIDGE_CONFIG="$D/b.json"; if [ -n "$n" ]; then export AGENT_BRIDGE_SESSION="$n"; else unset AGENT_BRIDGE_SESSION; fi; printf '{"session_id":"%s","cwd":"%s","prompt":"do it"}' "$i" "$D/peer" | cl "$CB" hook "$e" --agent claude ) > /dev/null 2>&1; }
-  hbb="$D/peer/.claude/agent-bridge"
+  hbb="$D/peer/.git/agent-bridge-mail"
   # Two sessions are live on the peer: one on the branch (main), one that calls itself "reviewer"
   hook "" "$s1" session-start; hook reviewer "$s2" session-start; hook reviewer "$s2" prompt
   x="$(A sessions)"
@@ -1058,7 +1067,7 @@ sess_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   expect_rc "$L: a session nobody has is exit 1" 1 A beta wait-idle nosuch --timeout 6
   hook "" "$s1" session-end; hook reviewer "$s2" session-end
   # The receiver's say ("inbox" in its own config): hold a peer's messages for the owner, refuse them, or cap their rate
-  local ha="$D/here/.claude/agent-bridge" mh mr
+  local ha="$D/here/.git/agent-bridge-mail" mh mr
   Ac() { local c=$1; shift; ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$c" AGENT_BRIDGE_SESSION=lead cl "$CA" "$@" < /dev/null ) 2>&1; }
   jq '. + {inbox: {from: {beta: "hold"}}}' "$D/a.json" > "$D/a-hold.json"; jq '. + {inbox: {from: {beta: "refuse"}}}' "$D/a.json" > "$D/a-refuse.json"
   jq '. + {inbox: {max_per_minute: 1}}' "$D/a.json" > "$D/a-rate.json"

@@ -36,7 +36,7 @@ try {
         $mcwd = if ($pj -is [Collections.IDictionary] -and $pj.cwd -is [string] -and (Test-Path -LiteralPath $pj.cwd)) { $pj.cwd } else { $PWD.Path }
         $mtop = "$(git -C $mcwd rev-parse --show-toplevel 2>$null)"; if (-not $mtop) { exit 0 }
         $mg = "$(git -C $mtop rev-parse --git-common-dir 2>$null)" -replace '\\', '/'; if (-not [IO.Path]::IsPathRooted($mg)) { $mg = "$mtop/$mg" }
-        $mb = ([IO.Path]::GetFullPath("$mg/..").TrimEnd('\', '/')) + '/.claude/agent-bridge'
+        $mb = ([IO.Path]::GetFullPath($mg).TrimEnd('\', '/')) + '/agent-bridge-mail'   # the mailbox: in the clone's own git folder
         if (-not (Test-Path -LiteralPath "$mb/inbox")) { exit 0 }
         if (@(git -C $mtop ls-files -- .claude/agent-bridge 2>$null | Select-Object -First 1).Count) { exit 0 }   # (a mailbox a repository brought isn't one)
         $n = @(Get-ChildItem -LiteralPath "$mb/inbox" -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.tmp-*' -and -not (Test-Path -LiteralPath "$mb/read/$($_.BaseName)") }).Count

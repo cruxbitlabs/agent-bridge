@@ -9,6 +9,7 @@
 jd=$1
 . "$jd/job.env"
 echo $$ > "$jd/pid"
+job_mail="${job_mail:-$job_bridge}"   # the mailbox (a job started by an older client has it beside the job logs)
 # This machine's activity journal (the peer's journal functions, saved by job_start): the job's queue, steps and end
 [ ! -s "$jd/journal.sh" ] || . "$jd/journal.sh"
 # shellcheck disable=SC2034   # read by the journal's functions
@@ -44,19 +45,19 @@ new_id() { printf '%s-%s-%s' "$(date +%Y%m%dT%H%M%S)" "$job_peer" "$(od -An -N4 
 ts_last="${job_task_floor:-0}"; [[ $ts_last =~ ^[0-9]{1,10}$ ]] || ts_last=0
 stamp() { local n; n=$(date +%s); if (( n <= ts_last )); then n=$(( ts_last + 1 )); fi; ts_last=$n; echo "$n" > "$jd/task-epoch"; }
 post() { # <id> task <subject> <body> <data json> <seq>
-  local out="$job_bridge/outbox/$job_origin" line
-  mkdir -p "$out" "$job_bridge/sent" "$job_bridge/tasks"
+  local out="$job_mail/outbox/$job_origin" line
+  mkdir -p "$out" "$job_mail/sent" "$job_mail/tasks"
   line="$(printf '{"protocol":"agent-bridge/2","id":%s,"from":%s,"from_host":%s,"to":%s,"kind":"task","task":%s,"thread":%s,"reply_to":%s,"seq":%s,"created_at":%s,"created_epoch":%s,"subject":%s,"body":%s,"data":%s,"refs":{"job":%s,"branch":%s,"log":%s,"peer":%s}}' \
     "$(json_str "$1")" "$(json_str "$job_peer/job-$job_name")" "$(json_str "$(hostname -s 2>/dev/null || hostname)")" \
     "$(json_str "$job_origin/$job_session")" "$(json_str "$job_task")" "$(json_str "$job_task")" "$(json_str "$job_task")" "$6" \
     "$(json_str "$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/')")" "$ts_last" "$(json_str "$3")" "$(json_str "$4")" "$5" \
     "$(json_str "$job_name")" "$(json_str "bridge/$job_origin/$job_name-wt")" "$(json_str "$jd/log.txt")" "$(json_str "$job_peer")")"
   printf '%s\n' "$line" > "$out/.tmp-$1" && mv -f "$out/.tmp-$1" "$out/$1.json"
-  grep -qF "\"id\":$(json_str "$1")" "$job_bridge/tasks/$job_task.events" 2>/dev/null || printf '%s\n' "$line" >> "$job_bridge/tasks/$job_task.events"
+  grep -qF "\"id\":$(json_str "$1")" "$job_mail/tasks/$job_task.events" 2>/dev/null || printf '%s\n' "$line" >> "$job_mail/tasks/$job_task.events"
 }
 # Push one outbox message to the machine that started the job, when back_ssh works (else the next exchange takes it)
 push() {
-  local f="$job_bridge/outbox/$job_origin/$1.json"
+  local f="$job_mail/outbox/$job_origin/$1.json"
   [ -n "$job_back_ssh" ] && [ -n "$job_back_recv" ] && [ -f "$f" ] || return 0
   [[ $job_back_ssh =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 0   # an ssh Host alias, never an option
   printf '%s\t%s\n' "$1" "$(base64 < "$f" | tr -d '\n')" > "$jd/push-$1.txt"
@@ -65,7 +66,7 @@ push() {
   local sp=$! wp
   ( sleep 45; kill "$sp" ) > /dev/null 2>&1 &
   wp=$!
-  if wait "$sp"; then mv -f "$f" "$job_bridge/sent/$1.json"; fi
+  if wait "$sp"; then mv -f "$f" "$job_mail/sent/$1.json"; fi
   kill "$wp" 2> /dev/null
   rm -f "$jd/push-$1.txt"
 }
@@ -165,8 +166,8 @@ if [ -n "${job_task:-}" ]; then
   exit "$first"
 fi
 reply_to=null; [ -z "$job_reply_to" ] || reply_to="$(json_str "$job_reply_to")"
-out="$job_bridge/outbox/$job_origin"
-mkdir -p "$out" "$job_bridge/sent"
+out="$job_mail/outbox/$job_origin"
+mkdir -p "$out" "$job_mail/sent"
 {
   printf '{\n  "protocol": "agent-bridge/1",\n  "id": %s,\n  "from": %s,\n  "from_host": %s,\n' \
     "$(json_str "$id")" "$(json_str "$job_peer/job-$job_name")" "$(json_str "$(hostname -s 2>/dev/null || hostname)")"

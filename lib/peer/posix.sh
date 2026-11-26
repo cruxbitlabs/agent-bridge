@@ -25,7 +25,11 @@ ab_unb64() { printf '%s' "$1" | ab_b64d; }
 # The way back is an ssh Host alias, never an option: anything else is dropped (done messages then wait in the outbox)
 [[ ${AB_BACK_SSH:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { AB_BACK_SSH=""; AB_BACK_RECV=""; }
 repo="$(ab_expand "$AB_REPO")"
-bridge="$repo/.claude/agent-bridge"
+bridge="$repo/.claude/agent-bridge"   # job logs, bundles in transit, build folders
+# The mailbox is in the clone's own git folder, where no repository can put a file (without a clone: a folder that
+# isn't there, so nothing is read or made)
+mail="$(git -C "$repo" rev-parse --git-common-dir 2>/dev/null)"
+case $mail in "") mail="$repo/.git/agent-bridge-mail" ;; /*) mail="${mail%/}/agent-bridge-mail" ;; *) mail="$repo/${mail%/}/agent-bridge-mail" ;; esac
 pfx="$AB_ORIGIN"
 name="${AB_NAME:-}"
 os="$(uname -s)"
@@ -45,9 +49,30 @@ export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
 # that tracks files under .claude/agent-bridge could carry planted messages, counters or job results
 ab_tracked() { [ -n "${AB_REPO:-}" ] && [ -n "$(git -C "$repo" ls-files -- .claude/agent-bridge 2>/dev/null | head -1)" ]; }
 AB_TRACKED="the repository at $repo tracks files under .claude/agent-bridge/ (git ls-files .claude/agent-bridge lists them). A mailbox is made on each machine, never brought in by a repository, so agent-bridge doesn't use this one. Look at those files; to use a mailbox here, the repository must stop tracking that folder"
+# The mailbox was in .claude/agent-bridge/ before 0.5: what is there is brought over, folder by folder (the same as the
+# client's mail_move_old; never from a repository: ab_op stops before this when git tracks that folder). Nothing is
+# ever removed but the emptied folders themselves (rmdir).
+ab_mail_move_old() {
+  local d f o
+  [ -d "$bridge/"inbox ] || [ -d "$bridge/"outbox ] || [ -d "$bridge/"tasks ] || [ -d "$bridge/"sent ] || [ -d "$bridge/"archive ] || return 0
+  ! ab_tracked || return 0
+  for d in inbox read archive outbox sent status tasks seq rejected refused acked acks-sent; do
+    o="$bridge/$d"; [ -d "$o" ] || continue
+    mkdir -p "$mail/$d"
+    if [ "$d" = outbox ]; then
+      for f in "$o"/*; do [ -d "$f" ] || continue; mkdir -p "$mail/$d/${f##*/}"; mv -n "$f"/* "$mail/$d/${f##*/}/" 2>/dev/null; rmdir "${f:?}" 2>/dev/null; done
+    else mv -n "$o"/* "$mail/$d/" 2>/dev/null; fi
+    rmdir "${o:?}" 2>/dev/null
+  done
+  for f in folded.log rejected.log refused.log; do o="$bridge/$f"; [ ! -f "$o" ] || { cat "$o" >> "$mail/$f" && mv -f "$o" "$mail/.old-$f"; }; done
+  return 0
+}
 ab_init() {
-  mkdir -p "$bridge/jobs" "$bridge/inbox" "$bridge/read" "$bridge/archive" "$bridge/outbox" "$bridge/sent" \
-    "$bridge/status" "$bridge/bundles" || ab_fail "can't create $bridge"
+  mkdir -p "$bridge/jobs" "$bridge/bundles" || ab_fail "can't create $bridge"
+  if [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; then
+    mkdir -p "$mail/"inbox "$mail/"read "$mail/"archive "$mail/"outbox "$mail/"sent "$mail/"status || ab_fail "can't create $mail"
+    ab_mail_move_old
+  fi
   [ -f "$bridge/.gitignore" ] || printf '%s\n' '# agent-bridge: job logs, messages and bundles. Never committed.' '*' > "$bridge/.gitignore"
 }
 wt_of() { printf '%s' "$repo/.claude/worktrees/bridge-$pfx-$1"; }
@@ -132,7 +157,7 @@ ab_job_line() {
   fi
   printf '%s\n' "$line"
 }
-ab_unread() { local f n=0 b; for f in "$bridge"/inbox/*.json; do b="${f##*/}"; [ -e "$bridge/read/${b%.json}" ] || n=$((n + 1)); done; echo $n; }
+ab_unread() { local f n=0 b; for f in "$mail"/inbox/*.json; do b="${f##*/}"; [ -e "$mail/read/${b%.json}" ] || n=$((n + 1)); done; echo $n; }
 ab_count() { pgrep -x "$1" 2>/dev/null | wc -l | tr -d ' '; }
 ab_machine_line() {
   local cpu idle total1 total2 idle1 idle2 cores ram_total ram_free fp swap disk load running=0 out=0 n f hn
@@ -165,7 +190,7 @@ ab_machine_line() {
   fi
   disk="$(df -Pk "${repo:-$HOME}" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
   for n in $(ab_job_names); do [ "$(ab_state "$n")" = running ] && running=$((running + 1)); done
-  for f in "$bridge"/outbox/*/*.json; do out=$((out + 1)); done
+  for f in "$mail"/outbox/*/*.json; do out=$((out + 1)); done
   local rustc; rustc="$(ab_count rustc)"
   # More of the machine, for status and pick: load averages, power, heat, GPU, the build disk, uptime, top processes
   local l1=- l5=- l15=- ac=- bat=- thr=- gu=- gmu=- gmt=- bfree up=0 top bt
@@ -206,7 +231,7 @@ ab_machine_line() {
 ab_who_lines() {
   local f now jq; now="$(date +%s)"
   jq="$(command -v jq || true)"
-  for f in "$bridge"/status/*.json; do
+  for f in "$mail"/status/*.json; do
     if [ -z "$jq" ]; then echo "who=? (this peer has no jq to read $f)"; continue; fi
     "$jq" -r --argjson now "$now" '((($now - .updated_epoch) / 60) | floor) as $a | "who=\(.session) host=\(.host) age_min=\($a)\(if $a > 120 then " stale=1" else "" end) branch=\(.branch) doing=\(.doing | @json)"' "$f" 2>/dev/null
   done
@@ -267,7 +292,7 @@ op_job_start() {
   echo "$pfx" > "$(bd_of "$name")/.agent-bridge-origin"   # the sweep removes only build folders marked with its origin
   {
     ab_q job_name "$name"; ab_q job_origin "$pfx"; ab_q job_peer "$AB_PEER"; ab_q job_wt "$wt"; ab_q job_build "$(bd_of "$name")"
-    ab_q job_bridge "$bridge"; ab_q job_bg "$AB_BG"; ab_q job_session "$AB_SESSION"; ab_q job_reply_to "${AB_REPLY_TO:-}"
+    ab_q job_bridge "$bridge"; ab_q job_mail "$mail"; ab_q job_bg "$AB_BG"; ab_q job_session "$AB_SESSION"; ab_q job_reply_to "${AB_REPLY_TO:-}"
     ab_q job_fail_fast "$AB_FAIL_FAST"; ab_q job_shell "$(ab_login_shell)"; ab_q job_back_ssh "${AB_BACK_SSH:-}"
     ab_q job_back_recv "${AB_BACK_RECV:-}"; ab_q job_task "${AB_TASK:-}"; ab_q job_task_floor "${AB_TASK_FLOOR:-0}"; ab_q job_max "${AB_MAX_JOBS:-}"
     ab_q job_project "${repo##*/}"
@@ -362,9 +387,9 @@ op_doctor() {
   fi
   local n=0 f d names=""
   if [ -n "${AB_REPO:-}" ]; then
-    for f in "$bridge"/outbox/*/*.json; do n=$((n + 1)); done
+    for f in "$mail"/outbox/*/*.json; do n=$((n + 1)); done
     [ "$n" -gt 0 ] && say warn "$n message(s) wait in $AB_PEER's outbox (agent-bridge $AB_PEER exchange)" || say ok "outbox empty"
-    for d in "$bridge"/outbox/*/; do d="${d%/}"; names="$names ${d##*/}"; done
+    for d in "$mail"/outbox/*/; do d="${d%/}"; names="$names ${d##*/}"; done
   fi
   echo "OUTBOXES=$names"
   if [ -n "${AB_BACK_SSH:-}" ]; then
@@ -554,7 +579,7 @@ ab_stop_event() {
   origin="$(sed -n "s/^job_origin=//p" "$1/job.env" | tr -d "'")"; session="$(sed -n "s/^job_session=//p" "$1/job.env" | tr -d "'")"
   js() { printf '%s' "$1" | awk 'BEGIN { ORS = ""; printf "\"" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); if (NR > 1) printf "\\n"; printf "%s", $0 } END { printf "\"" }'; }
   id="$(date +%Y%m%dT%H%M%S)-$AB_PEER-$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | grep -E '^[0-9a-f]{8}$' || printf '%04x%04x' $RANDOM $RANDOM)"
-  out="$bridge/outbox/$origin"; mkdir -p "$out" "$bridge/tasks"
+  out="$mail/outbox/$origin"; mkdir -p "$out" "$mail/tasks"
   # Stamped after the job's own last event (task-epoch, the runner's), whatever this machine's clock says
   e="$(cat "$1/task-epoch" 2>/dev/null)"; now="$(date +%s)"
   case $e in ''|*[!0-9]*) ;; *) [ "$e" -lt "$now" ] || now=$((e + 1)) ;; esac
@@ -562,7 +587,7 @@ ab_stop_event() {
     "$(js "$id")" "$(js "$AB_PEER/job-$name")" "$(js "$(hostname -s 2>/dev/null || hostname)")" "$(js "$origin/$session")" "$(js "$task")" "$(js "$task")" "$(js "$task")" \
     "$(js "$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/')")" "$now" "$(js "$AB_PEER job $name: stopped")" "$(js "Job $name on $AB_PEER was stopped (agent-bridge stop): exit 143.")" "$(js "$name")")"
   printf '%s\n' "$line" > "$out/.tmp-$id" && mv -f "$out/.tmp-$id" "$out/$id.json"
-  printf '%s\n' "$line" >> "$bridge/tasks/$task.events"   # this machine's own copy: its board shows the job stopped
+  printf '%s\n' "$line" >> "$mail/tasks/$task.events"   # this machine's own copy: its board shows the job stopped
 }
 
 op_ls() {
@@ -665,13 +690,13 @@ op_run() {
 # uses anything in it. Without jq here only the size is checked.
 AB_MSG_ONE=' if length != 1 then "not JSON" else .[0] | msg_reason($id; $from; $to) end'
 ab_accept() { # <decoded file> <id>
-  local t=$1 id=$2 why=ok jq dst="$bridge/inbox/$2.json"; jq="$(command -v jq || true)"
+  local t=$1 id=$2 why=ok jq dst="$mail/inbox/$2.json"; jq="$(command -v jq || true)"
   if [ "$(wc -c < "$t" | tr -d ' ')" -gt 1048576 ]; then why="larger than 1 MB"
   elif [ -n "$jq" ] && [ -n "${AB_MSG_DEFS:-}" ]; then why="$("$jq" -r -s --arg id "$id" --arg from "$pfx" --arg to "$AB_PEER" "$AB_MSG_DEFS$AB_MSG_ONE" "$t" 2>/dev/null)" || why="not JSON"; fi
   # The first one wins: a hard link never replaces a file that is there
   if [ "$why" = ok ]; then ln "$t" "$dst" 2>/dev/null || { [ -e "$dst" ] || mv -f "$t" "$dst"; }; return 0; fi
-  mkdir -p "$bridge/rejected"; mv -f "$t" "$bridge/rejected/$id.json"
-  printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "$pfx" "$why" >> "$bridge/rejected.log"
+  mkdir -p "$mail/rejected"; mv -f "$t" "$mail/rejected/$id.json"
+  printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "$pfx" "$why" >> "$mail/rejected.log"
   echo "REJECTED $id $why"
 }
 # LIVELIST, then "LIVE <name> <id>" for each agent session that is live here in this project (the activity journal's:
@@ -695,14 +720,14 @@ op_exchange() {
   if ! { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; }; then echo NOREPO; return 0; fi
   ab_init
   ab_live
-  local id b64 out="$bridge/outbox/$pfx" f b
+  local id b64 out="$mail/outbox/$pfx" f b
   while IFS="$(printf '\t')" read -r id b64; do
     case $id in ''|*[!A-Za-z0-9-]*) continue ;; esac
-    if [ -e "$bridge/rejected/$id.json" ]; then echo "REJECTED $id it was rejected before (see rejected.log there)"
-    elif [ ! -e "$bridge/inbox/$id.json" ] && [ ! -e "$bridge/archive/$id.json" ]; then
-      ab_unb64 "$b64" > "$bridge/inbox/.tmp-$id-$$" || : > "$bridge/inbox/.tmp-$id-$$"   # (not base64: an empty file, rejected)
-      ab_accept "$bridge/inbox/.tmp-$id-$$" "$id"
-      rm -f "$bridge/inbox/.tmp-$id-$$"
+    if [ -e "$mail/rejected/$id.json" ]; then echo "REJECTED $id it was rejected before (see rejected.log there)"
+    elif [ ! -e "$mail/inbox/$id.json" ] && [ ! -e "$mail/archive/$id.json" ]; then
+      ab_unb64 "$b64" > "$mail/inbox/.tmp-$id-$$" || : > "$mail/inbox/.tmp-$id-$$"   # (not base64: an empty file, rejected)
+      ab_accept "$mail/inbox/.tmp-$id-$$" "$id"
+      rm -f "$mail/inbox/.tmp-$id-$$"
     fi
     echo "ACK $id"
   done <<EOF
@@ -716,13 +741,13 @@ op_confirm() {
   local id
   for id in ${AB_REFUSED:-}; do
     case $id in *[!A-Za-z0-9-]*) continue ;; esac
-    [ -f "$bridge/outbox/$pfx/$id.json" ] || continue
-    mkdir -p "$bridge/refused"; mv -f "$bridge/outbox/$pfx/$id.json" "$bridge/refused/$id.json"
-    printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "$pfx" "it isn't a message $pfx reads (its rejected.log says why)" >> "$bridge/refused.log"
+    [ -f "$mail/outbox/$pfx/$id.json" ] || continue
+    mkdir -p "$mail/refused"; mv -f "$mail/outbox/$pfx/$id.json" "$mail/refused/$id.json"
+    printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "$pfx" "it isn't a message $pfx reads (its rejected.log says why)" >> "$mail/refused.log"
   done
   for id in $AB_IDS; do
     case $id in *[!A-Za-z0-9-]*) continue ;; esac
-    [ -f "$bridge/outbox/$pfx/$id.json" ] && mv -f "$bridge/outbox/$pfx/$id.json" "$bridge/sent/$id.json"
+    [ -f "$mail/outbox/$pfx/$id.json" ] && mv -f "$mail/outbox/$pfx/$id.json" "$mail/sent/$id.json"
   done
   return 0
 }

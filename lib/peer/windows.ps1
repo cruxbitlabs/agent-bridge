@@ -21,7 +21,11 @@ if ($AB_BACK_SSH -and $AB_BACK_SSH -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { 
 if ($AB_REPO -match '^~[/\\]') { $AB_REPO = $HOME + $AB_REPO.Substring(1) }
 if ($AB_BUILD_ROOT -match '^~[/\\]') { $AB_BUILD_ROOT = $HOME + $AB_BUILD_ROOT.Substring(1) }
 $Repo = ($AB_REPO -replace '\\', '/').TrimEnd('/')
-$Bridge = "$Repo/.claude/agent-bridge"
+$Bridge = "$Repo/.claude/agent-bridge"   # job logs, bundles in transit, build folders
+# The mailbox is in the clone's own git folder, where no repository can put a file (without a clone: a folder that
+# isn't there, so nothing is read or made)
+$Mail = "$Repo/.git/agent-bridge-mail"
+if ($AB_REPO) { $gd = "$(git -C $Repo rev-parse --git-common-dir 2>$null)" -replace '\\', '/'; if ($gd) { if (-not [IO.Path]::IsPathRooted($gd)) { $gd = "$Repo/$gd" }; $Mail = ([IO.Path]::GetFullPath($gd).TrimEnd('\', '/') -replace '\\', '/') + '/agent-bridge-mail' } }
 $Pfx = $AB_ORIGIN
 $Name = $AB_NAME
 $script:AbjMachine = $AB_PEER   # this machine, in its activity journal (lib/activity/journal.ps1 comes ahead of this file)
@@ -31,9 +35,31 @@ $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
 
 function Fail([string]$Message, [int]$Code = 2) { [Console]::Error.WriteLine("peer ${AB_PEER}: $Message"); $script:AbExit = $Code; exit $Code }
 function Get-Unb64([string]$s) { if (-not $s) { return '' }; [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }
+# The mailbox was in .claude/agent-bridge/ before 0.5: what is there is brought over, file by file (the same as the
+# client's Move-OldMail; never from a repository: Invoke-AbOp stops before this when git tracks that folder). Only
+# folders this emptied are removed.
+function Move-OldMail {
+    $old = @('inbox', 'outbox', 'tasks', 'sent', 'archive' | Where-Object { Test-Path -LiteralPath (Join-Path $Bridge $_) })
+    if (-not $old.Count -or (Test-Tracked)) { return }
+    foreach ($d in 'inbox', 'read', 'archive', 'outbox', 'sent', 'status', 'tasks', 'seq', 'rejected', 'refused', 'acked', 'acks-sent') {
+        $o = Join-Path $Bridge $d; if (-not (Test-Path -LiteralPath $o)) { continue }
+        $root = (Resolve-Path -LiteralPath $o).Path
+        foreach ($f in @(Get-ChildItem -LiteralPath $o -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+            $dst = Join-Path (Join-Path $Mail $d) ($f.FullName.Substring($root.Length).TrimStart('\', '/'))
+            [void](New-Item -ItemType Directory -Force (Split-Path -Parent $dst))
+            if (-not (Test-Path -LiteralPath $dst)) { try { [IO.File]::Move($f.FullName, $dst) } catch { } }
+        }
+        foreach ($sub in @(Get-ChildItem -LiteralPath $o -Directory -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending) + @(Get-Item -LiteralPath $o -Force)) {
+            if (-not @(Get-ChildItem -LiteralPath $sub.FullName -Force -ErrorAction SilentlyContinue).Count) { try { [IO.Directory]::Delete($sub.FullName, $false) } catch { } }
+        }
+    }
+    foreach ($f in 'folded.log', 'rejected.log', 'refused.log') { $o = Join-Path $Bridge $f; if (Test-Path -LiteralPath $o) { [IO.File]::AppendAllText((Join-Path $Mail $f), [IO.File]::ReadAllText($o)); [IO.File]::Move($o, (Join-Path $Mail ".old-$f"), $true) } }
+}
 function Initialize-Bridge {
-    foreach ($d in 'jobs', 'inbox', 'read', 'archive', 'outbox', 'sent', 'status', 'bundles') {
-        if (-not (Test-Path -LiteralPath "$Bridge/$d")) { [void](New-Item -ItemType Directory -Force "$Bridge/$d") }
+    foreach ($d in 'jobs', 'bundles') { if (-not (Test-Path -LiteralPath "$Bridge/$d")) { [void](New-Item -ItemType Directory -Force "$Bridge/$d") } }
+    if (Test-Path -LiteralPath "$Repo/.git") {
+        foreach ($d in 'inbox', 'read', 'archive', 'outbox', 'sent', 'status') { if (-not (Test-Path -LiteralPath (Join-Path $Mail $d))) { [void](New-Item -ItemType Directory -Force (Join-Path $Mail $d)) } }
+        Move-OldMail
     }
     if (-not (Test-Path -LiteralPath "$Bridge/.gitignore")) {
         [IO.File]::WriteAllText("$Bridge/.gitignore", "# agent-bridge: job logs, messages and bundles. Never committed.`n*`n")
@@ -135,8 +161,8 @@ function Get-JobLine([string]$n, [switch]$Full) {
     $global:LASTEXITCODE = 0
     $s
 }
-function Get-Unread { @(Get-ChildItem -LiteralPath "$Bridge/inbox" -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path -LiteralPath "$Bridge/read/$($_.BaseName)") }).Count }
-function Get-OutboxCount { @(Get-ChildItem -LiteralPath "$Bridge/outbox" -Recurse -Filter '*.json' -File -ErrorAction SilentlyContinue).Count }
+function Get-Unread { @(Get-ChildItem -LiteralPath "$Mail/inbox" -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path -LiteralPath "$Mail/read/$($_.BaseName)") }).Count }
+function Get-OutboxCount { @(Get-ChildItem -LiteralPath "$Mail/outbox" -Recurse -Filter '*.json' -File -ErrorAction SilentlyContinue).Count }
 function Get-DriveFree([string]$p) {
     try { $q = (Resolve-Path -LiteralPath $p -ErrorAction Stop).Path } catch { $q = $p }
     (Get-PSDrive -Name ($q.Substring(0, 1)) -ErrorAction SilentlyContinue).Free
@@ -175,7 +201,7 @@ function Get-MachineLine {
 }
 function Get-WhoLines {
     $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-    foreach ($f in @(Get-ChildItem -LiteralPath "$Bridge/status" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/status" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
         # -DateKind is 7.5+: on 7.4 the plain parse (these fields are no dates anyway)
         $t = try { [IO.File]::ReadAllText($f.FullName) } catch { continue }
         $s = try { $t | ConvertFrom-Json -DateKind String } catch [System.Management.Automation.ParameterBindingException] { try { $t | ConvertFrom-Json } catch { $null } } catch { $null }
@@ -262,7 +288,7 @@ function Op-JobStart {
     foreach ($s in $steps) { [IO.File]::WriteAllText("$jd/steps/$($s.Id).ps1", $s.Text) }
     $envMap = [ordered]@{}
     foreach ($kv in ((Get-Unb64 $AB_ENV_B64) -split "`n")) { if ($kv -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { $envMap[$Matches[1]] = $Matches[2] } }
-    $job = [ordered]@{ name = $Name; origin = $Pfx; peer = $AB_PEER; wt = $wt; build = (Get-BuildDir $Name); bridge = $Bridge
+    $job = [ordered]@{ name = $Name; origin = $Pfx; peer = $AB_PEER; wt = $wt; build = (Get-BuildDir $Name); bridge = $Bridge; mail = $Mail
         bg = ($AB_BG -eq '1'); session = $AB_SESSION; reply_to = $AB_REPLY_TO; fail_fast = ($AB_FAIL_FAST -eq '1'); task = $AB_TASK; task_floor = $(if (Get-Variable AB_TASK_FLOOR -ErrorAction SilentlyContinue) { [string]$AB_TASK_FLOOR } else { '0' }); max_jobs = $AB_MAX_JOBS
         back_ssh = $AB_BACK_SSH; back_recv = $AB_BACK_RECV; steps = @($steps | ForEach-Object Id); env = $envMap
         cargo_target = ($AB_CARGO_TARGET -ne '0'); jobs = $AB_JOBS; started = (Get-Date -Format o); project = $ProjName
@@ -340,7 +366,7 @@ function Op-Doctor {
         $n = Get-OutboxCount
         if ($n) { Say warn "$n message(s) wait in $AB_PEER's outbox (agent-bridge $AB_PEER exchange)" } else { Say ok 'outbox empty' }
     }
-    "OUTBOXES=" + $(if ($noRepo) { '' } else { (@(Get-ChildItem -LiteralPath "$Bridge/outbox" -Directory -ErrorAction SilentlyContinue) | ForEach-Object Name) -join ' ' })
+    "OUTBOXES=" + $(if ($noRepo) { '' } else { (@(Get-ChildItem -LiteralPath "$Mail/outbox" -Directory -ErrorAction SilentlyContinue) | ForEach-Object Name) -join ' ' })
     if ($AB_BACK_SSH) {
         # From a process outside this SSH session: Windows ssh.exe hangs inside one
         $tmp = Join-Path $env:TEMP "agent-bridge-doctor-$PID"
@@ -537,7 +563,7 @@ function Op-Stop {
         $job = [IO.File]::ReadAllText("$jd/job.json") | ConvertFrom-Json
         if ($job.task -match '^[A-Za-z0-9-]+$') {
             $id = (Get-Date -Format 'yyyyMMddTHHmmss') + "-$AB_PEER-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
-            $out = "$Bridge/outbox/$($job.origin)"; [void](New-Item -ItemType Directory -Force $out); [void](New-Item -ItemType Directory -Force "$Bridge/tasks")
+            $out = "$Mail/outbox/$($job.origin)"; [void](New-Item -ItemType Directory -Force $out); [void](New-Item -ItemType Directory -Force "$Mail/tasks")
             # Stamped after the job's own last event (task-epoch, the runner's), whatever this machine's clock says
             $now = [DateTimeOffset]::Now.ToUnixTimeSeconds(); $te = try { [IO.File]::ReadAllText("$jd/task-epoch").Trim() } catch { '' }
             if ($te -cmatch '\A[0-9]{1,10}\z' -and [long]$te -ge $now) { $now = [long]$te + 1 }
@@ -546,7 +572,7 @@ function Op-Stop {
                 subject = "$AB_PEER job ${Name}: stopped"; body = "Job $Name on $AB_PEER was stopped (agent-bridge stop): exit 143."; data = [ordered]@{ event = 'failed'; exit = 143; pct = 100; job = $Name } }
             $line = $m | ConvertTo-Json -Depth 4 -Compress
             [IO.File]::WriteAllText("$out/.tmp-$id", "$line`n"); [IO.File]::Move("$out/.tmp-$id", "$out/$id.json", $true)
-            [IO.File]::AppendAllText("$Bridge/tasks/$($job.task).events", "$line`n")   # this machine's own copy: its board shows the job stopped
+            [IO.File]::AppendAllText("$Mail/tasks/$($job.task).events", "$line`n")   # this machine's own copy: its board shows the job stopped
         }
     } catch { }
     $global:LASTEXITCODE = 0
@@ -648,9 +674,9 @@ function Test-Msg([string]$Path, [string]$Id, [string]$From, [string]$To) {
     Get-AbMsgReason ([IO.File]::ReadAllText($Path)) $Id $From $To
 }
 function Save-Rejected([string]$File, [string]$Id, [string]$From, [string]$Why) {
-    $rd = "$Bridge/rejected"; if (-not (Test-Path -LiteralPath $rd)) { [void](New-Item -ItemType Directory -Force $rd) }
+    $rd = "$Mail/rejected"; if (-not (Test-Path -LiteralPath $rd)) { [void](New-Item -ItemType Directory -Force $rd) }
     [IO.File]::Move($File, "$rd/$Id.json", $true)
-    [IO.File]::AppendAllText("$Bridge/rejected.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$Id`t$From`t$Why`n")
+    [IO.File]::AppendAllText("$Mail/rejected.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$Id`t$From`t$Why`n")
 }
 # LIVELIST, then "LIVE <name> <id>" for each agent session that is live here in this project (the activity journal's:
 # not ended, seen in the last day), so a sender learns at once when nobody by the name it wrote to is there
@@ -673,10 +699,10 @@ function Op-Exchange {
     foreach ($line in ((Get-Unb64 $AB_INCOMING) -split "`n")) {
         $parts = $line.Trim() -split "`t", 2
         if ($parts[0] -notmatch '^[A-Za-z0-9-]+$') { continue }
-        $id = $parts[0]; $dst = "$Bridge/inbox/$id.json"; $b = if ($parts.Count -eq 2) { $parts[1] } else { '' }
-        if (Test-Path -LiteralPath "$Bridge/rejected/$id.json") { "REJECTED $id it was rejected before (see rejected.log there)" }
-        elseif (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Bridge/archive/$id.json")) {
-            $t = "$Bridge/inbox/.tmp-$id-$PID"
+        $id = $parts[0]; $dst = "$Mail/inbox/$id.json"; $b = if ($parts.Count -eq 2) { $parts[1] } else { '' }
+        if (Test-Path -LiteralPath "$Mail/rejected/$id.json") { "REJECTED $id it was rejected before (see rejected.log there)" }
+        elseif (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Mail/archive/$id.json")) {
+            $t = "$Mail/inbox/.tmp-$id-$PID"
             try { [IO.File]::WriteAllBytes($t, [Convert]::FromBase64String($b)) } catch { [IO.File]::WriteAllText($t, '') }   # (not base64: an empty file, rejected)
             $why = Test-Msg $t $id $Pfx $AB_PEER
             # The first one wins: a move that never replaces a file that is there
@@ -685,7 +711,7 @@ function Op-Exchange {
         }
         "ACK $id"
     }
-    foreach ($f in @(Get-ChildItem -LiteralPath "$Bridge/outbox/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/outbox/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
         "MSG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
     }
 }
@@ -694,13 +720,13 @@ function Op-Exchange {
 function Op-Confirm {
     $refused = if (Get-Variable AB_REFUSED -ErrorAction SilentlyContinue) { [string]$AB_REFUSED } else { '' }
     foreach ($id in ($refused -split '\s+')) {
-        if ($id -notmatch '^[A-Za-z0-9-]+$' -or -not (Test-Path -LiteralPath "$Bridge/outbox/$Pfx/$id.json")) { continue }
-        $rd = "$Bridge/refused"; if (-not (Test-Path -LiteralPath $rd)) { [void](New-Item -ItemType Directory -Force $rd) }
-        [IO.File]::Move("$Bridge/outbox/$Pfx/$id.json", "$rd/$id.json", $true)
-        [IO.File]::AppendAllText("$Bridge/refused.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$id`t$Pfx`tit isn't a message $Pfx reads (its rejected.log says why)`n")
+        if ($id -notmatch '^[A-Za-z0-9-]+$' -or -not (Test-Path -LiteralPath "$Mail/outbox/$Pfx/$id.json")) { continue }
+        $rd = "$Mail/refused"; if (-not (Test-Path -LiteralPath $rd)) { [void](New-Item -ItemType Directory -Force $rd) }
+        [IO.File]::Move("$Mail/outbox/$Pfx/$id.json", "$rd/$id.json", $true)
+        [IO.File]::AppendAllText("$Mail/refused.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$id`t$Pfx`tit isn't a message $Pfx reads (its rejected.log says why)`n")
     }
     foreach ($id in ($AB_IDS -split '\s+')) {
-        if ($id -match '^[A-Za-z0-9-]+$' -and (Test-Path -LiteralPath "$Bridge/outbox/$Pfx/$id.json")) { [IO.File]::Move("$Bridge/outbox/$Pfx/$id.json", "$Bridge/sent/$id.json", $true) }
+        if ($id -match '^[A-Za-z0-9-]+$' -and (Test-Path -LiteralPath "$Mail/outbox/$Pfx/$id.json")) { [IO.File]::Move("$Mail/outbox/$Pfx/$id.json", "$Mail/sent/$id.json", $true) }
     }
 }
 

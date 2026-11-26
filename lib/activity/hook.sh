@@ -33,7 +33,7 @@ if [ "$ev" = mail ]; then   # what waits in this project's mailbox: a count for 
   cwd="$("$jq" -r '(.cwd // .workspaceRoot // "") | strings' <<< "${payload:-{\}}" 2>/dev/null)"; [ -d "$cwd" ] || cwd="$PWD"
   top="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || exit 0
   gcd="$(git -C "$top" rev-parse --git-common-dir 2>/dev/null)"; case $gcd in /*) ;; *) gcd="$top/$gcd" ;; esac
-  b="$(cd "$gcd/.." 2>/dev/null && pwd)/.claude/agent-bridge"
+  b="${gcd%/}/agent-bridge-mail"   # the mailbox: in the clone's own git folder
   [ -d "$b/inbox" ] || exit 0
   [ -z "$(git -C "$top" ls-files -- .claude/agent-bridge 2>/dev/null | head -1)" ] || exit 0   # (a mailbox a repository brought isn't one)
   n=0; for f in "$b"/inbox/*.json; do i="${f##*/}"; [ -e "$b/read/${i%.json}" ] || n=$((n + 1)); done

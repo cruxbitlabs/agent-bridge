@@ -42,8 +42,9 @@ function Get-ExpectPath([string]$p) { if ($p.StartsWith('@build/')) { Join-Path 
 $expect = @($job.expect | Where-Object { $_ })
 foreach ($p in $expect) { $f = Get-ExpectPath $p; if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force } }
 function New-MsgId { (Get-Date -Format 'yyyyMMddTHHmmss') + "-$($job.peer)-" + [guid]::NewGuid().ToString('N').Substring(0, 8) }
-$outDir = "$($job.bridge)/outbox/$($job.origin)"
-foreach ($d in $outDir, "$($job.bridge)/sent") { if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Force $d) } }
+$jobMail = if ($job.mail) { [string]$job.mail } else { [string]$job.bridge }   # the mailbox (a job started by an older client has it beside the job logs)
+$outDir = "$jobMail/outbox/$($job.origin)"
+foreach ($d in $outDir, "$jobMail/sent") { if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Force $d) } }
 # A task event for the job's task (job --task), into the outbox for the machine that started the job
 # Its stamp comes after the newest event the starting machine held for the task (task_floor) and after this job's own
 # earlier ones, whatever this machine's clock says: the fold orders by the stamp. It also goes into this machine's own
@@ -59,7 +60,7 @@ function Write-TaskEvent([string]$Id, [string]$Subject, [string]$Body, $Data, [i
     $file = "$outDir/$Id.json"
     $line = $msg | ConvertTo-Json -Depth 5 -Compress
     [IO.File]::WriteAllText("$file.tmp-$PID", "$line`n"); [IO.File]::Move("$file.tmp-$PID", $file, $true)
-    $tl = "$($job.bridge)/tasks/$($job.task).events"; [void](New-Item -ItemType Directory -Force "$($job.bridge)/tasks")
+    $tl = "$jobMail/tasks/$($job.task).events"; [void](New-Item -ItemType Directory -Force "$jobMail/tasks")
     if (-not ((Test-Path -LiteralPath $tl) -and ([IO.File]::ReadAllText($tl)).Contains("`"id`":`"$Id`""))) { [IO.File]::AppendAllText($tl, "$line`n") }
 }
 # Push one outbox message to the machine that started the job, when back_ssh works (else the next exchange takes it)
@@ -74,7 +75,7 @@ function Send-Back([string]$Id) {
     try {
         $sp = [Diagnostics.Process]::Start($si)
         $sp.StandardInput.Write("$Id`t" + [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) + "`n"); $sp.StandardInput.Close()
-        if ($sp.WaitForExit(45000) -and $sp.ExitCode -eq 0) { [IO.File]::Move($file, "$($job.bridge)/sent/$Id.json", $true) } else { try { $sp.Kill($true) } catch { } }
+        if ($sp.WaitForExit(45000) -and $sp.ExitCode -eq 0) { [IO.File]::Move($file, "$jobMail/sent/$Id.json", $true) } else { try { $sp.Kill($true) } catch { } }
     } catch { }
 }
 
