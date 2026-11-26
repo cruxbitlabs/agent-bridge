@@ -449,6 +449,13 @@ function Test-InboxFile($File) {
     try { Save-Rejected $File.FullName $File.BaseName '(found in the inbox)' $why } catch { }
     $false
 }
+# A message's text: the argument, or --body-file <file>, or stdin when the argument is "-" (so a long text, or one that
+# starts with --, needs no shell quoting)
+function Get-MsgText([string]$Arg) {
+    if ($Opt.bodyfile) { if (-not (Test-Path -LiteralPath $Opt.bodyfile -PathType Leaf)) { Stop-Usage "--body-file: no such file: $($Opt.bodyfile)" }; return ([IO.File]::ReadAllText($Opt.bodyfile) -replace "`r`n", "`n").TrimEnd("`n") }
+    if ($Arg -ceq '-') { $in = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)); return ($in.ReadToEnd() -replace "`r`n", "`n").TrimEnd("`n") }
+    $Arg
+}
 function Assert-MsgId([string]$Id) { if ($Id -cnotmatch '\A[A-Za-z0-9-]{1,128}\z') { Stop-Usage "a message id is letters, digits and dashes: '$Id'" } }
 # A message found on this machine, ready to show: one still in the inbox is checked first
 function Get-VettedMsg([string]$Id) {
@@ -734,11 +741,18 @@ function Send-Msg([string]$Kind, [string]$To, [string]$Text, [string]$ReplyTo, [
 # then filed in archive/, so the inbox holds what a person or agent should read.
 function Import-Received {
     Initialize-LocalBridge
-    # Only one at a time (watch and any other command may run together): an exclusively opened lock file
-    $lock = $null
-    for ($i = 0; $i -lt 50 -and -not $lock; $i++) { try { $lock = [IO.File]::Open("$Bridge/.ingest.lockfile", 'OpenOrCreate', 'ReadWrite', 'None') } catch { Start-Sleep -Milliseconds 100 } }
-    if (-not $lock) { return }
-    try { Import-ReceivedLocked } finally { $lock.Dispose() }
+    # Only one at a time (watch and any other command may run together): the bash client's lock, a folder that holds
+    # the pid, taken over when that process is gone (or, with no pid in it yet, after a minute)
+    $ld = "$Bridge/.ingest.lock"; $got = $false; $script:Ingested = $false
+    for ($i = 0; $i -lt 50 -and -not $got; $i++) {
+        try { [void][IO.Directory]::CreateDirectory("$Bridge"); if (-not (Test-Path -LiteralPath $ld)) { [void](New-Item -ItemType Directory -Path $ld -ErrorAction Stop); [IO.File]::WriteAllText("$ld/pid", "$PID`n"); $got = $true; break } } catch { }
+        $op = try { [IO.File]::ReadAllText("$ld/pid").Trim() } catch { '' }
+        if ($op -cmatch '\A[0-9]{1,10}\z') { if (-not (Get-Process -Id ([int]$op) -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $ld -Recurse -Force -ErrorAction SilentlyContinue } }
+        elseif ((Test-Path -LiteralPath $ld) -and ((Get-Date) - (Get-Item -LiteralPath $ld -Force).LastWriteTime).TotalSeconds -gt 60) { Remove-Item -LiteralPath $ld -Recurse -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not $got) { return }
+    try { Import-ReceivedLocked; $script:Ingested = $true } finally { Remove-Item -LiteralPath $ld -Recurse -Force -ErrorAction SilentlyContinue }
 }
 function Import-ReceivedLocked {
     foreach ($f in Get-InboxFiles) {
@@ -1078,14 +1092,14 @@ function Format-MonModel($M, [int]$Feed, [string]$Hint) {
 $Opt = @{ c = @(); preset = @(); expect = @(); f = $null; failfast = $false; step = ''; bg = $false; n = 40; follow = $false; timeout = 0
     apply = $false; force = $false; request = $false; kind = ''; subject = ''; replyto = ''; job = ''; branch = ''; json = $false; unread = $false
     to = ''; pull = $false; once = $false; new = $false; interval = 15; all = $false; set = $null; clear = $false; dryrun = $false; staledays = 7
-    value = ''; lcov = ''; maxdrop = '2'; peer = ''; save = ''; priority = ''; due = ''; data = ''; attach = @(); thread = ''; out = ''; task = ''
+    value = ''; lcov = ''; maxdrop = '2'; peer = ''; save = ''; priority = ''; due = ''; data = ''; attach = @(); thread = ''; bodyfile = ''; out = ''; task = ''
     exit = ''; parent = ''; after = ''; state = ''; details = ''; mine = $false; theirs = $false; os = ''; needram = '0'; needdisk = '0'
     allowbattery = $false; agent = $false; events = $false; since = '0' }
 $Pos = @()
 $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' = 'step'; '-f' = 'f'; '-n' = 'n'; '--timeout' = 'timeout'; '--kind' = 'kind'
     '--subject' = 'subject'; '--reply-to' = 'replyto'; '--job' = 'job'; '--branch' = 'branch'; '--to' = 'to'; '--interval' = 'interval'; '--set' = 'set'
     '--stale-days' = 'staledays'; '--value' = 'value'; '--lcov' = 'lcov'; '--max-drop' = 'maxdrop'; '--peer' = 'peer'; '--save' = 'save'
-    '--priority' = 'priority'; '--due' = 'due'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--out' = 'out'; '--task' = 'task'
+    '--priority' = 'priority'; '--due' = 'due'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--body-file' = 'bodyfile'; '--out' = 'out'; '--task' = 'task'
     '--exit' = 'exit'; '--parent' = 'parent'; '--after' = 'after'; '--state' = 'state'; '-d' = 'details'; '--details' = 'details'
     '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since' }
 $flags = @{ '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
@@ -1175,6 +1189,7 @@ try {
             # look covers the last hour; then only what's new is fetched. Default: the terminal view, redrawn every
             # --interval seconds (q quits); --once draws it once, --json prints the model, --events one line per event.
             $interval = if ([int]$Opt.interval -ne 15) { [int]$Opt.interval } else { 5 }
+            if (-not $Peer -and $Pos.Count) { if (-not $Peers.Contains([string]$Pos[0])) { Stop-Usage "no peer '$($Pos[0])' in the config (peers: $(@($Peers.Keys) -join ','))" }; $Peer = [string]$Pos[0] }   # monitor <peer>
             $names = if ($Peer -and $Peer -ne 'auto') { @($Peer) } else { @($Peers.Keys) }
             $since = @{}; $evs = @{}; $start = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
             foreach ($n in @('local') + $names) { $since[$n] = $start - 3600; $evs[$n] = [ordered]@{} }
@@ -1610,7 +1625,8 @@ try {
             "ok: $key = $value recorded"
         }
         'msg' {
-            if ($Pos.Count -lt 2) { Stop-Usage 'msg <to> [--request] "<text>"   (<to>: a session name on the peer, or any)' }
+            $text = Get-MsgText $(if ($Pos.Count -gt 1) { [string]$Pos[1] } else { '' })
+            if (-not $Pos.Count -or -not $text) { Stop-Usage 'msg <to> [--request] ("<text>" | - | --body-file <file>)   (<to>: a session name on the peer, or any; -: the text on stdin)' }
             if ($Pos[0] -notmatch '^[A-Za-z0-9._/-]+$') { Stop-Usage "a session name is letters, digits and . _ / -: '$($Pos[0])'" }
             $kind = if ($Opt.request) { 'request' } elseif ($Opt.kind) { $Opt.kind } else { 'note' }
             if ($kind -in 'task', 'ack') { Stop-Usage "task events go through 'agent-bridge task'; acks are sent by read" }
@@ -1620,16 +1636,17 @@ try {
                 $rc = 0
                 foreach ($n in @($Peers.Keys)) {
                     $script:Peer = $n; $script:P = Get-PeerMap $n; if (-not $P.Repo) { Find-PeerRepo }
-                    $out = @(Send-Msg $kind "$n/$($Pos[0])" $Pos[1] $Opt.replyto $x); $out | Select-Object -SkipLast 1; if ($out[-1]) { $rc = $out[-1] }
+                    $out = @(Send-Msg $kind "$n/$($Pos[0])" $text $Opt.replyto $x); $out | Select-Object -SkipLast 1; if ($out[-1]) { $rc = $out[-1] }
                 }
                 break
             }
             Select-Peer
-            $out = @(Send-Msg $kind "$Peer/$($Pos[0])" $Pos[1] $Opt.replyto $x)
+            $out = @(Send-Msg $kind "$Peer/$($Pos[0])" $text $Opt.replyto $x)
             $out | Select-Object -SkipLast 1; $rc = $out[-1]
         }
         'reply' {
-            if ($Pos.Count -lt 2) { Stop-Usage 'reply <id> "<text>" [--kind status|done]' }
+            $text = Get-MsgText $(if ($Pos.Count -gt 1) { [string]$Pos[1] } else { '' })
+            if (-not $Pos.Count -or -not $text) { Stop-Usage 'reply <id> ("<text>" | - | --body-file <file>) [--kind status|done]' }
             Assert-MsgId $Pos[0]; Initialize-LocalBridge
             $f = Get-VettedMsg $Pos[0]
             $to = [string](Read-Msg $f).from
@@ -1639,7 +1656,7 @@ try {
             if ($kind -notin 'reply', 'status', 'done') { Stop-Usage "a reply's kind is reply, status or done" }
             if ($f -like "$Bridge/inbox/*") { Set-Read $Pos[0] }
             Initialize-Extras
-            $out = @(Send-Msg $kind $to $Pos[1] $Pos[0])
+            $out = @(Send-Msg $kind $to $text $Pos[0])
             $out | Select-Object -SkipLast 1; $rc = $out[-1]
         }
         'wait-reply' {
@@ -1714,7 +1731,7 @@ try {
             if ($Opt.quiet -and (-not $Peers.Count -or ($Cfg.watch -is [Collections.IDictionary] -and $Cfg.watch.auto -eq $false))) { break }
             if ($Opt.quiet -and (Test-BridgeTracked)) { "agent-bridge: $BridgeTracked"; break }   # one line for the session, then nothing
             Initialize-LocalBridge
-            $start = Get-Date; $last = [datetime]::MinValue; $down = ''; $seen = @{}
+            $start = Get-Date; $last = [datetime]::MinValue; $seen = @{}; $inboxSig = '?'
             if ($Opt.new) { foreach ($f in Get-InboxFiles) { $seen[$f.BaseName] = 1 } }
             $foldLog = "$Bridge/folded.log"; $foldAt = if (Test-Path -LiteralPath $foldLog) { @([IO.File]::ReadAllLines($foldLog)).Count } else { 0 }
             $rejLog = "$Bridge/rejected.log"; $rejAt = if (Test-Path -LiteralPath $rejLog) { @([IO.File]::ReadAllLines($rejLog)).Count } else { 0 }
@@ -1737,7 +1754,10 @@ try {
                     if (-not (Test-InboxFile $f)) { continue }   # (not a message for this machine: a "rejected" line below says so)
                     try { Format-Event (Read-Msg $f.FullName) } catch { "unreadable id=$($f.BaseName)" }; $found = $true
                 }
-                Import-Received
+                # Folding (receipts, task events, the job history) only when the inbox holds other files than at the last
+                # look: an idle watch reads nothing
+                $sig = (Get-InboxFiles | ForEach-Object Name) -join ' '
+                if ($sig -cne $inboxSig) { Import-Received; if ($script:Ingested) { $inboxSig = (Get-InboxFiles | ForEach-Object Name) -join ' ' } }
                 # What any ingest (this one, or another command's) folded and filed away since the last look
                 if (Test-Path -LiteralPath $foldLog) {
                     $fl = @([IO.File]::ReadAllLines($foldLog))

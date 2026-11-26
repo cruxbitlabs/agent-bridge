@@ -37,8 +37,9 @@ function Stop-Usage([string]$m) { Say $m; exit 2 }
 function Out-Line([string]$m) { [Console]::Out.WriteLine($m); [Console]::Out.Flush() }
 
 $HomeDir = if ($env:HOME) { $env:HOME } else { $env:USERPROFILE }
-$UserCfg = if ($env:AGENT_BRIDGE_CONFIG) { $env:AGENT_BRIDGE_CONFIG } else { Join-Path $HomeDir '.config/agent-bridge/peers.json' }
-$CacheDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $HomeDir '.cache/agent-bridge' }
+# (the same folders as bin/agent-bridge.ps1 and the bash side: XDG_CONFIG_HOME and XDG_CACHE_HOME when they are set)
+$UserCfg = if ($env:AGENT_BRIDGE_CONFIG) { $env:AGENT_BRIDGE_CONFIG } else { Join-Path $(if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HomeDir '.config' }) 'agent-bridge/peers.json' }
+$CacheDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } elseif ($env:XDG_CACHE_HOME) { Join-Path $env:XDG_CACHE_HOME 'agent-bridge' } else { Join-Path $HomeDir '.cache/agent-bridge' }
 $SshDir = if ($env:AGENT_BRIDGE_SSH_DIR) { $env:AGENT_BRIDGE_SSH_DIR } else { Join-Path $HomeDir '.ssh' }
 $StateDir = Join-Path $CacheDir 'pair'; $StFile = Join-Path $StateDir 'state'
 
@@ -140,15 +141,23 @@ function Test-LanCidr([string]$a) {
     if (-not (Test-Cidr $a)) { return $false }
     $n, $b = $a -split '/', 2; $bits = if ($null -eq $b) { 32 } else { [int]$b }
     if ($bits -lt 16) { return $false }
-    $o = [int[]]($n -split '\.'); $x = $o[0]; $y = $o[1]
+    $o = [int[]]($n -split '\.'); $x = $o[0]; $y = $o[1]; $z = $o[2]
+    # (the three documentation /24s only: the rest of 192.0/16, 198.51/16 and 203.0/16 is the internet)
     $x -eq 10 -or ($x -eq 172 -and $y -ge 16 -and $y -le 31) -or ($x -eq 192 -and $y -eq 168) -or ($x -eq 100 -and $y -ge 64 -and $y -le 127) -or
-        ($x -eq 192 -and $y -eq 0) -or ($x -eq 198 -and $y -in 18, 19, 51) -or ($x -eq 203 -and $y -eq 0)
+        ($x -eq 198 -and $y -in 18, 19) -or
+        ($bits -ge 24 -and (($x -eq 192 -and $y -eq 0 -and $z -eq 2) -or ($x -eq 198 -and $y -eq 51 -and $z -eq 100) -or ($x -eq 203 -and $y -eq 0 -and $z -eq 113)))
 }
 function Test-List([scriptblock]$Test, [string]$List) { $xs = @($List -split ',' | Where-Object { $_ }); $xs.Count -gt 0 -and -not @($xs | Where-Object { -not (& $Test $_) }).Count }
 function Test-Key([string]$k) { $k -cmatch '^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}=*$' }
 function Test-Name([string]$n) { $n -cmatch '^[a-z0-9][a-z0-9-]{0,23}$' }
 function Get-Fp([string]$k) { try { ("ssh-ed25519 $k" | & ssh-keygen -lf - 2>$null) -split ' ' | Select-Object -Index 1 } catch { '?' } }
-function Write-Atomic([string]$Path, [string]$Text) { [IO.File]::WriteAllText("$Path.tmp", $Text); Move-Item -Force "$Path.tmp" $Path }
+# Off Windows the file is the user's only (known_hosts: readable by all, as ssh keeps it), like the bash side's; on
+# Windows the profile's own permissions cover it
+function Write-Atomic([string]$Path, [string]$Text) {
+    $t = "$Path.tmp-$PID"; [IO.File]::WriteAllText($t, $Text)
+    if (-not $IsWindows) { try { [IO.File]::SetUnixFileMode($t, $(if ((Split-Path -Leaf $Path) -eq 'known_hosts') { 'UserRead, UserWrite, GroupRead, OtherRead' } else { 'UserRead, UserWrite' })) } catch { } }
+    Move-Item -Force $t $Path
+}
 function Read-Lines([string]$Path) { if (Test-Path -LiteralPath $Path) { @([IO.File]::ReadAllLines($Path)) } else { @() } }
 function Save-Backup([string]$Path) { if ((Test-Path -LiteralPath $Path) -and (Get-Item -LiteralPath $Path).Length -gt 0 -and -not (Test-Path -LiteralPath "$Path.agent-bridge.bak")) { Copy-Item -LiteralPath $Path "$Path.agent-bridge.bak" } }
 function Get-SideStr($n, $os, $u, $h, $ip, $hk, $ck, $nonce) { "name=$n;os=$os;user=$u;host=$h;ip=$ip;hk=$hk;ck=$ck;n=$nonce" }
@@ -714,6 +723,8 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
 
     $code = Get-Code $mine $theirs
     if ($env:AGENT_BRIDGE_FLEET_NET -and -not (Test-List { param($x) Test-LanCidr $x } $env:AGENT_BRIDGE_FLEET_NET)) { Stop-Failed "AGENT_BRIDGE_FLEET_NET isn't a list of LAN networks or addresses: '$($env:AGENT_BRIDGE_FLEET_NET)'. Nothing was written" }
+    # (the config is a file anyone with the account can edit: its fleet network is checked like the option and the variable)
+    if (-not $network -and -not $env:AGENT_BRIDGE_FLEET_NET -and $fleetOk -and $Cfg.fleet -and $Cfg.fleet.network -and -not (Test-List { param($x) Test-LanCidr $x } ([string]$Cfg.fleet.network))) { Stop-Failed "`"fleet`": {`"network`"} in $UserCfg isn't a list of LAN networks or addresses: '$($Cfg.fleet.network)'. Nothing was written" }
     $from = if ($network) { $network } elseif ($env:AGENT_BRIDGE_FLEET_NET) { $env:AGENT_BRIDGE_FLEET_NET } elseif ($fleetOk -and $Cfg.fleet -and $Cfg.fleet.network) { [string]$Cfg.fleet.network } else { [string]$t.ip }
     Set-State 'code' @("peer=$peer", "peer_os=$($t.os)", "peer_user=$($t.user)", "peer_host=$($t.host)", "peer_addresses=$($t.ip)",
         "peer_host_key=$(if ($t.hk -eq '-') { 'none (it only connects out)' } else { Get-Fp $t.hk })", "accept_from=$(if ($hk -eq '-') { '-' } else { $from })")

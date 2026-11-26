@@ -578,6 +578,13 @@ inbox_json() {
   files=( "$bridge"/inbox/*.json )
   if (( ${#files[@]} )); then "$jq" -s . "${files[@]}"; else echo '[]'; fi
 }
+# A message's text: the argument, or --body-file <file>, or stdin when the argument is "-" (so a long text, or one that
+# starts with --, needs no shell quoting)
+msg_text() {
+  if [ -n "$opt_body_file" ]; then [ -f "$opt_body_file" ] || die "--body-file: no such file: $opt_body_file"; cat "$opt_body_file"
+  elif [ "${1:-}" = - ]; then cat
+  else printf '%s' "${1:-}"; fi
+}
 is_msg_id() { [[ ${1:-} =~ ^[A-Za-z0-9-]{1,128}$ ]] || die "a message id is letters, digits and dashes: '${1:-}'"; }
 # A message found on this machine, ready to show: one still in the inbox is checked first
 vetted_msg() { # <id>: prints its file
@@ -627,8 +634,9 @@ make_msg() { # id kind to body reply_to   (also: MSG_TASK, MSG_DATA, MSG_THREAD,
   [ -n "$subject" ] || subject="$(printf '%s\n' "$4" | head -1 | cut -c1-72)"
   if [ -z "$thread" ] && [ -n "$5" ] && f="$(find_msg "$5")"; then thread="$("$jq" -r '.thread // .id' "$f")"; fi
   [ -n "$thread" ] || thread="${5:-$1}"
+  printf '%s' "$4" > "$tmpd/body.txt"   # (through a file: a Linux command line holds at most 128 KB per argument)
   "$jq" -n --arg id "$1" --arg from "$self/$session" --arg host "$(hostname -s 2>/dev/null || hostname)" --arg to "$3" --arg kind "$2" \
-    --arg reply_to "$5" --arg at "$(now_iso)" --argjson epoch "${MSG_EPOCH:-$(date +%s)}" --arg subject "$subject" --arg body "$4" \
+    --arg reply_to "$5" --arg at "$(now_iso)" --argjson epoch "${MSG_EPOCH:-$(date +%s)}" --arg subject "$subject" --rawfile body "$tmpd/body.txt" \
     --arg job "${opt_job:-}" --arg branch "${opt_branch:-}" --arg thread "$thread" --argjson seq "$(next_seq)" \
     --arg priority "${opt_priority:-normal}" --arg due "${opt_due:-}" --arg task "${MSG_TASK:-}" \
     --argjson data "${MSG_DATA:-$MSG_DATA_OPT}" --slurpfile att "${MSG_ATT_FILE:-/dev/null}" \
@@ -1012,7 +1020,7 @@ POS=()
 opt_cs=(); opt_presets=(); opt_expect=(); opt_f=""; opt_fail_fast=""; opt_step=""; opt_bg=""; opt_n=40; opt_follow=""
 opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
 opt_branch=""; opt_json=""; opt_unread=""; opt_to=""; opt_pull=""; opt_once=""; opt_new=""; opt_interval=15; opt_all=""; opt_save=""
-opt_priority=""; opt_due=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""
+opt_body_file=""; opt_priority=""; opt_due=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""
 opt_state=""; opt_details=""; opt_mine=""; opt_theirs=""; opt_os=""; opt_need_ram=""; opt_need_disk=""; opt_allow_battery=""; opt_agent=""
 opt_set=""; opt_clear=""; opt_dry_run=""; opt_quick=""; opt_quiet=""; opt_events=""; opt_since=0; opt_stale=7; opt_value=""; opt_lcov=""; opt_max_drop=2
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
@@ -1040,6 +1048,7 @@ while (( $# )); do
     --data) need "$@"; opt_data="$2"; shift 2 ;;
     --attach) need "$@"; opt_attach+=("$2"); shift 2 ;;
     --thread) need "$@"; opt_thread="$2"; shift 2 ;;
+    --body-file) need "$@"; opt_body_file="$2"; shift 2 ;;
     --out) need "$@"; opt_out="$2"; shift 2 ;;
     --task) need "$@"; opt_task="$2"; shift 2 ;;
     --exit) need "$@"; opt_exit="$2"; shift 2 ;;
@@ -1370,6 +1379,7 @@ case "$cmd" in
     # covers the last hour; then only what's new is fetched. Default: the terminal view, redrawn every --interval
     # seconds (q quits); --once draws it once, --json prints the model, --events prints one line per new event.
     [ "$opt_interval" != 15 ] || opt_interval=5
+    if [ -z "$peer" ] && [ -n "${POS[0]:-}" ]; then is_peer "${POS[0]}" || die "no peer '${POS[0]}' in the config (peers: $(peer_names | paste -sd, -))"; peer="${POS[0]}"; fi   # monitor <peer>
     if [ -n "$peer" ] && [ "$peer" != auto ]; then all="$peer"; else all="$(peer_names)"; fi
     since=$(( $(date +%s) - 3600 ))
     for p in local $all; do : > "$tmpd/mon.$p.ev"; echo "$since" > "$tmpd/mon.$p.since"; done
@@ -1658,8 +1668,8 @@ case "$cmd" in
     ;;
 
   msg)
-    to="${POS[0]:-}"; text="${POS[1]:-}"
-    [ -n "$to" ] && [ -n "$text" ] || die 'msg <to> [--request] "<text>"   (<to>: a session name on the peer, or any)'
+    to="${POS[0]:-}"; text="$(msg_text "${POS[1]:-}")" || exit $?
+    [ -n "$to" ] && [ -n "$text" ] || die 'msg <to> [--request] ("<text>" | - | --body-file <file>)   (<to>: a session name on the peer, or any; -: the text on stdin)'
     [[ $to =~ ^[A-Za-z0-9._/-]+$ ]] || die "a session name is letters, digits and . _ / -: '$to'"
     kind="${opt_kind:-note}"; [ -z "$opt_request" ] || kind=request
     case $kind in task|ack) die "task events go through 'agent-bridge task'; acks are sent by read" ;; esac
@@ -1673,8 +1683,8 @@ case "$cmd" in
     ;;
 
   reply)
-    id="${POS[0]:-}"; text="${POS[1]:-}"
-    [ -n "$id" ] && [ -n "$text" ] || die 'reply <id> "<text>" [--kind status|done]'
+    id="${POS[0]:-}"; text="$(msg_text "${POS[1]:-}")" || exit $?
+    [ -n "$id" ] && [ -n "$text" ] || die 'reply <id> ("<text>" | - | --body-file <file>) [--kind status|done]'
     is_msg_id "$id"; init_bridge
     f="$(vetted_msg "$id")" || exit $?
     to="$("$jq" -r '.from' "$f")"
@@ -1781,7 +1791,7 @@ case "$cmd" in
       if bridge_tracked; then echo "agent-bridge: $BRIDGE_TRACKED"; exit 0; fi   # one line for the session, then nothing
     fi
     init_bridge
-    start=$(date +%s); last=0; down=""; seen=" "
+    start=$(date +%s); last=0; seen=" "; inbox_sig="?"
     if [ -n "$opt_new" ]; then for f in "$bridge"/inbox/*.json; do seen+="$(basename "$f" .json) "; done; fi
     fold_at="$(wc -l < "$bridge/folded.log" 2>/dev/null | tr -d ' ')"; fold_at="${fold_at:-0}"   # task events and receipts folded from now on
     rej_at="$(wc -l < "$bridge/rejected.log" 2>/dev/null | tr -d ' ')"; rej_at="${rej_at:-0}"   # messages that failed the check
@@ -1807,7 +1817,13 @@ case "$cmd" in
         vet_inbox_file "$f" || continue   # (not a message for this machine: a "rejected" line below says so)
         event_line "$f"; found=1
       done
-      ingest
+      # Folding (receipts, task events, the job history) only when the inbox holds other files than at the last look:
+      # an idle watch reads nothing and starts no jq
+      files=( "$bridge"/inbox/*.json ); sig="${files[*]-}"
+      if [ "$sig" != "$inbox_sig" ]; then
+        ingest
+        if [ -n "$INGESTED" ]; then files=( "$bridge"/inbox/*.json ); inbox_sig="${files[*]-}"; fi
+      fi
       # What any ingest (this one, or another command's) folded and filed away since the last look
       n="$(wc -l < "$bridge/folded.log" 2>/dev/null | tr -d ' ')"; n="${n:-0}"
       if (( n > fold_at )); then

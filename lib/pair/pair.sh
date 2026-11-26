@@ -115,15 +115,17 @@ rand_hex() { # <bytes>
 }
 valid_ipv4() { [[ ${1:-} =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1; local IFS=. o; for o in $1; do (( 10#$o <= 255 )) || return 1; done; }
 valid_cidr() { [[ ${1:-} =~ ^([0-9.]+)(/([0-9]|[12][0-9]|3[0-2]))?$ ]] && valid_ipv4 "${BASH_REMATCH[1]}"; }
-# Where the owner may let peers in from: a private (RFC 1918) or carrier-grade NAT (VPN) range, or a documentation
-# range (the examples), /16 or narrower. Never the internet, never "everywhere".
+# Where the owner may let peers in from: a private (RFC 1918) or carrier-grade NAT (VPN) range, /16 or narrower, the
+# benchmark range 198.18.0.0/15, or one of the three documentation /24s (the examples: 192.0.2, 198.51.100,
+# 203.0.113; the rest of those /16s is the internet). Never the internet, never "everywhere".
 valid_lan_cidr() {
   valid_cidr "$1" || return 1
-  local bits=32 a b; case $1 in */*) bits="${1#*/}" ;; esac
+  local bits=32 a b c; case $1 in */*) bits="${1#*/}" ;; esac
   (( bits >= 16 )) || return 1
-  IFS=. read -r a b _ <<< "${1%/*}"; a=$((10#$a)); b=$((10#$b))
+  IFS=. read -r a b c _ <<< "${1%/*}"; a=$((10#$a)); b=$((10#$b)); c=$((10#$c))
   (( a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 100 && b >= 64 && b <= 127) \
-     || (a == 192 && b == 0) || (a == 198 && (b == 18 || b == 19 || b == 51)) || (a == 203 && b == 0) ))
+     || (a == 198 && (b == 18 || b == 19)) \
+     || (bits >= 24 && ((a == 192 && b == 0 && c == 2) || (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113))) ))
 }
 valid_list() { local x ok=1; IFS=, read -ra xs <<< "$2"; (( ${#xs[@]} )) || return 1; for x in "${xs[@]}"; do "$1" "$x" || ok=0; done; (( ok )); }
 valid_key() { [[ ${1:-} =~ ^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}=*$ ]]; }   # an ssh-ed25519 public key's base64
@@ -774,7 +776,10 @@ pair_run() {
   [ -z "${AGENT_BRIDGE_FLEET_NET:-}" ] || valid_list valid_lan_cidr "$AGENT_BRIDGE_FLEET_NET" \
     || fail "AGENT_BRIDGE_FLEET_NET isn't a list of LAN networks or addresses: '$AGENT_BRIDGE_FLEET_NET'. Nothing was written"
   local from="${network:-${AGENT_BRIDGE_FLEET_NET:-}}"
-  [ -n "$from" ] || { [ -n "$fleet_ok" ] && from="$(cfg_fleet network)"; }
+  if [ -z "$from" ] && [ -n "$fleet_ok" ]; then
+    from="$(cfg_fleet network)"   # (a file anyone with the account can edit: checked like the option and the variable)
+    [ -z "$from" ] || valid_list valid_lan_cidr "$from" || fail "\"fleet\": {\"network\"} in $user_cfg isn't a list of LAN networks or addresses: '$from'. Nothing was written"
+  fi
   from="${from:-$p_ip}"
   st code "peer=$peer" "peer_os=$p_os" "peer_user=$p_user" "peer_host=$p_host" "peer_addresses=$p_ip" \
     "peer_host_key=$( [ "$p_hk" = - ] && echo 'none (it only connects out)' || fp_of "$p_hk")" "accept_from=$( [ "$hk" = - ] && echo '-' || echo "$from")"
