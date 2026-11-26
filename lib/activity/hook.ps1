@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
+# agent-bridge hook, PowerShell 7 (the twin of lib/activity/hook.sh): what an agent session does, into this machine's
+# activity journal, for `agent-bridge monitor` here and on the other machines. Run by the agent CLI's hooks:
+#
+#   agent-bridge.ps1 hook <session-start|prompt|tool|notify|stop|session-end> [--agent claude|codex|gemini|antigravity|grok]
+#
+# The hook's JSON comes on stdin, in whichever shape that CLI sends. "activity": {"level": "off|sessions|tools|prompts"}
+# in the user config decides what is kept (default prompts: state, each tool call's name and short detail, and the
+# first line of each prompt), all redacted first. It always exits 0 and prints nothing.
+$ErrorActionPreference = 'SilentlyContinue'
+try {
+    . (Join-Path $PSScriptRoot 'journal.ps1')
+    $ev = if ($args.Count) { [string]$args[0] } else { '' }
+    $agent = 'claude'
+    for ($i = 1; $i -lt $args.Count; $i++) { if ($args[$i] -eq '--agent' -and $i + 1 -lt $args.Count) { $agent = [string]$args[++$i] } }
+    if ($agent -cnotmatch '^[a-z0-9-]{1,20}$') { $agent = 'other' }
+    $payload = [Console]::In.ReadToEnd()
+    if ($payload.Length -gt 1MB) { exit 0 }
+    $cfgPath = if ($env:AGENT_BRIDGE_CONFIG) { $env:AGENT_BRIDGE_CONFIG } else { Join-Path (Join-Path $(if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HOME '.config' }) 'agent-bridge') 'peers.json' }
+    $cfg = if (Test-Path -LiteralPath $cfgPath) { try { [IO.File]::ReadAllText($cfgPath) | ConvertFrom-Json -AsHashtable } catch { @{} } } else { @{} }
+    if ($cfg -isnot [Collections.IDictionary]) { $cfg = @{} }
+    $level = if ($cfg.activity -is [Collections.IDictionary] -and $cfg.activity.level) { [string]$cfg.activity.level } else { 'prompts' }
+    if ($level -eq 'off') { exit 0 }
+    if ($level -notin 'sessions', 'tools', 'prompts') { $level = 'prompts' }
+    $self = if ($env:AGENT_BRIDGE_SELF) { $env:AGENT_BRIDGE_SELF } elseif ($cfg.self) { [string]$cfg.self } else { (([Environment]::MachineName.ToLowerInvariant() -replace '[^a-z0-9-]', '-').TrimStart('-')) }
+    $script:AbjMachine = $self
+
+    # One shape for every CLI: session, folder, tool, its input, the prompt, a notification
+    $j = try { $payload | ConvertFrom-Json -AsHashtable } catch { $null }
+    if ($j -isnot [Collections.IDictionary]) { $j = @{} }
+    function First { foreach ($v in $args) { if ($null -ne $v -and "$v" -ne '') { return $v } }; $null }
+    $sid = [string](First $j.session_id $j.sessionId $j.conversation_id $j.conversationId $j.thread_id)
+    $sid = ($sid -replace '[^A-Za-z0-9._-]', '-'); if ($sid.Length -gt 80) { $sid = $sid.Substring(0, 80) }
+    if (-not $sid) { $sid = "pid-$((Get-Process -Id $PID).Parent.Id)" }
+    $cwd = [string](First $j.cwd $j.workspaceRoot (@($j.workspacePaths) | Select-Object -First 1))
+    if (-not $cwd -or -not (Test-Path -LiteralPath $cwd)) { $cwd = $PWD.Path }
+    $tool = [string](First $j.tool_name $j.toolName $(if ($j.toolCall -is [Collections.IDictionary]) { $j.toolCall.name }) $j.tool)
+    $in = First $j.tool_input $j.toolInput $(if ($j.toolCall -is [Collections.IDictionary]) { $j.toolCall.args }) $j.tool_args $j.toolArgs $j.args
+    if ($in -is [string]) { $in = @{ command = $in } } elseif ($in -isnot [Collections.IDictionary]) { $in = @{} }
+    $project = ''; $branch = ''
+    $top = "$(git -C $cwd rev-parse --show-toplevel 2>$null)"
+    if ($top) {
+        $gcd = "$(git -C $top rev-parse --git-common-dir 2>$null)" -replace '\\', '/'; if (-not [IO.Path]::IsPathRooted($gcd)) { $gcd = "$top/$gcd" }
+        $project = Split-Path -Leaf ([IO.Path]::GetFullPath("$gcd/..").TrimEnd('\', '/')); $branch = "$(git -C $top branch --show-current 2>$null)"
+    }
+    $sessFile = Join-Path (Join-Path (Get-AbjDir) 'sessions') "$agent-$sid.json"
+    $old = if (Test-Path -LiteralPath $sessFile) { try { [IO.File]::ReadAllText($sessFile) | ConvertFrom-Json -AsHashtable } catch { @{} } } else { @{} }
+    $started = if ($old.started) { $old.started } else { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+    $base = @{ project = $project; branch = $branch; cwd = $cwd; started = $started }
+    $x = @{ agent = $agent; session = $sid; project = $project; branch = $branch }
+
+    # The short detail of a tool call: what it worked on, never its whole input
+    function Get-ToolDetail {
+        $cmd = First $(if ($in.command -is [array]) { @($in.command) -join ' ' } else { $in.command }) $in.cmd $(if ($in.argv) { @($in.argv) -join ' ' })
+        if ($tool -match '^(Bash|bash|shell|Shell|run_shell_command|run_command|exec_command|local_shell|PowerShell|terminal)$' -and $cmd) { return [string]$cmd }
+        $p = First $in.file_path $in.path $in.filePath $in.notebook_path $in.target_file
+        if ($p) { $p = [string]$p; if ($p.StartsWith("$cwd/") -or $p.StartsWith("$cwd\")) { $p = $p.Substring($cwd.Length + 1) }; return $p }
+        if ($tool -match '^(WebFetch|web_fetch|fetch|read_url)$' -and $in.url) { return ([string]$in.url -replace '^[a-z]+://', '' -replace '/.*', '') }
+        $q = First $in.pattern $in.query $in.description $in.prompt; if ($q) { return [string]$q }
+        foreach ($v in $in.Values) { if ($v -is [string] -and $v) { return $v } }
+        ''
+    }
+    switch -CaseSensitive ($ev) {
+        'session-start' { Set-AbjSession $agent $sid 'idle' $base; Add-AbjEvent hook state started '' $x }
+        'prompt' {
+            $p = if ($level -eq 'prompts') { Get-AbjShort ([string](First $j.prompt $j.user_prompt $j.userPrompt $j.input)) 100 } else { '' }
+            Set-AbjSession $agent $sid 'working' ($base + @{ prompt = $p })
+            if ($level -ne 'sessions') { Add-AbjEvent hook prompt '' $p $x }
+        }
+        'tool' {
+            $d = if ($level -ne 'sessions') { Get-AbjShort (Get-ToolDetail) 120 } else { '' }
+            # (a tool call's hook landing after the Stop or SessionEnd that followed it doesn't make the session "working" again)
+            $settled = $old.state -in 'idle', 'ended' -and ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$old.updated) -le 3
+            if (-not $settled) { Set-AbjSession $agent $sid 'working' ($base + @{ tool = $tool; detail = $d; prompt = $old.prompt }) }
+            if ($level -ne 'sessions') { Add-AbjEvent hook tool $tool $d $x }
+        }
+        'notify' {
+            $nt = [string](First $j.notification_type $j.notificationType $j.matcher); $msg = Get-AbjShort ([string](First $j.message $j.title)) 120
+            $st = if ("$nt $msg" -match 'idle|waiting for your input') { 'idle' } else { 'waiting' }
+            Set-AbjSession $agent $sid $st ($base + @{ tool = $old.tool; detail = $msg; prompt = $old.prompt })
+            Add-AbjEvent hook state $st $msg $x
+        }
+        'stop' { Set-AbjSession $agent $sid 'idle' ($base + @{ tool = $old.tool; detail = $old.detail; prompt = $old.prompt }); Add-AbjEvent hook state idle '' $x }
+        'session-end' { Set-AbjSession $agent $sid 'ended' ($base + @{ prompt = $old.prompt }); Add-AbjEvent hook state ended '' $x }
+    }
+} catch { }
+exit 0

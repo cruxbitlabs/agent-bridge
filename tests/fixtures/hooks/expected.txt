@@ -1,0 +1,5 @@
+claude	Bash	cargo test --token=***	cl-1
+codex	shell	bash -lc npm test -- --password=***	cx-1
+gemini	write_file	src/app.ts	gm-1
+grok	web_fetch	docs.example.com	gk-1
+antigravity	grep_search	TODO(owner)	ag-1

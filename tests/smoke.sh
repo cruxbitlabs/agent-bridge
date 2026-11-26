@@ -42,14 +42,14 @@ export AGENT_BRIDGE_DISCOVERY=off   # never the real LAN; section 8 uses a folde
 command -v jq >/dev/null 2>&1 || { echo "jq is needed"; exit 2; }
 
 echo "== 1. syntax"
-for f in "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/setup/*.sh "$root"/tests/*.sh; do
+for f in "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/setup/*.sh "$root"/tests/*.sh; do
   check "bash -n ${f#"$root"/}" bash -n "$f"
 done
 if command -v shellcheck >/dev/null 2>&1; then
-  check "shellcheck (warnings)" shellcheck -s bash -S warning -e SC2154,SC2088 "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/setup/*.sh
+  check "shellcheck (warnings)" shellcheck -s bash -S warning -e SC2154,SC2088 "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/setup/*.sh
 else echo "skip  shellcheck (not installed)"; fi
 if [ -n "$have_pwsh" ]; then
-  for f in "$root"/bin/*.ps1 "$root"/lib/peer/*.ps1 "$root"/lib/job/*.ps1 "$root"/lib/pair/*.ps1 "$root"/lib/discovery/*.ps1 "$root"/setup/*.ps1; do
+  for f in "$root"/bin/*.ps1 "$root"/lib/peer/*.ps1 "$root"/lib/job/*.ps1 "$root"/lib/pair/*.ps1 "$root"/lib/discovery/*.ps1 "$root"/lib/activity/*.ps1 "$root"/setup/*.ps1; do
     check "PowerShell parser ${f#"$root"/}" pwsh -NoProfile -Command "\$e = \$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$f', [ref]\$null, [ref]\$e); if (\$e) { \$e | ForEach-Object { \$_.Message }; exit 1 }"
   done
 else echo "skip  PowerShell parser (no pwsh)"; fi
@@ -58,6 +58,7 @@ echo "== 2. manifests"
 check "plugin.json is JSON with a name" jq -e '.name == "agent-bridge"' "$root/.claude-plugin/plugin.json"
 check "marketplace.json lists the plugin" jq -e '.plugins[0].name == "agent-bridge" and .owner.name' "$root/.claude-plugin/marketplace.json"
 for f in "$root"/examples/*.json; do check "example ${f##*/} is JSON" jq -e . "$f"; done
+check "hooks.json runs the activity hook for every event, in the background" jq -e '[.hooks[][] .hooks[]] | length >= 6 and all(.async == true and (.command | test("agent-bridge\" hook ")))' "$root/hooks/hooks.json"
 for f in "$root"/skills/*/SKILL.md "$root"/commands/*.md; do check "frontmatter ${f#"$root"/}" grep -q '^description: ' "$f"; done
 if command -v claude >/dev/null 2>&1; then check "claude plugin validate" claude plugin validate "$root"; fi
 if [ -f "$root/tests/private-terms.txt" ]; then
@@ -632,6 +633,56 @@ for L in bash pwsh; do
   check "$L: and kept in the config" test "$(jq -r '.peers.beta.repos.here' "$T/user7-$L.json")" = "$T/ph/src/here"
 done
 export AGENT_BRIDGE_CONFIG="$T/user.json"
+
+echo "== 11. the activity journal: hooks, the peer side, jobs, monitor"
+export XDG_STATE_HOME="$T/state"   # this machine's journal (the fake peer is this machine: it writes here too)
+hw="$T/here"; hc=("$root/bin/agent-bridge"); [ -z "$have_pwsh" ] || hcp=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1")
+for c in sh ${have_pwsh:+ps}; do
+  rm -rf "$T/state"
+  while IFS=$'\t' read -r agent tool detail sid; do
+    sed "s#__CWD__#$hw#g" "$root/tests/fixtures/hooks/$agent.json" > "$T/hook.json"
+    if [ "$c" = ps ]; then "${hcp[@]}" hook tool --agent "$agent" < "$T/hook.json"; else "${hc[@]}" hook tool --agent "$agent" < "$T/hook.json"; fi
+    got="$(jq -r --arg a "$agent" 'select(.agent == $a and .kind == "tool") | [.agent, .name, .detail, .session] | @tsv' "$T"/state/agent-bridge/activity/events-*.jsonl 2>/dev/null | tail -1)"
+    if [ "$got" = "$(printf '%s\t%s\t%s\t%s' "$agent" "$tool" "$detail" "$sid")" ]; then ok "hook ($c): $agent's tool call, one shape, redacted"; else bad "hook ($c): $agent: [$got]"; fi
+  done < "$root/tests/fixtures/hooks/expected.txt"
+  printf '{"session_id":"cl-1","cwd":"%s","prompt":"Ship it: password=hunter2\\nand more"}' "$hw" | { if [ "$c" = ps ]; then "${hcp[@]}" hook prompt; else "${hc[@]}" hook prompt; fi; }
+  check "hook ($c): the prompt's first line, redacted, is the session's" test "$(jq -r .prompt "$T/state/agent-bridge/activity/sessions/claude-cl-1.json")" = "Ship it: password=***"
+  printf '{"session_id":"cl-1","cwd":"%s","message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}' "$hw" | { if [ "$c" = ps ]; then "${hcp[@]}" hook notify; else "${hc[@]}" hook notify; fi; }
+  check "hook ($c): a permission prompt makes the session waiting" test "$(jq -r .state "$T/state/agent-bridge/activity/sessions/claude-cl-1.json")" = waiting
+  # quotes and backslashes in a prompt survive any number of hooks unchanged (never re-escaped, never growing)
+  printf '{"session_id":"q-1","cwd":"%s","prompt":"fix the \\"foo\\" bug in C:\\\\x"}' "$hw" | { if [ "$c" = ps ]; then "${hcp[@]}" hook prompt; else "${hc[@]}" hook prompt; fi; }
+  for i in 1 2 3 4 5 6; do printf '{"session_id":"q-1","cwd":"%s","tool_name":"Read","tool_input":{"file_path":"a\\"b"}}' "$hw" | { if [ "$c" = ps ]; then "${hcp[@]}" hook tool; else "${hc[@]}" hook tool; fi; }; done
+  check "hook ($c): quotes and backslashes stay as they are, hook after hook" test "$(jq -r .prompt "$T/state/agent-bridge/activity/sessions/claude-q-1.json")" = 'fix the "foo" bug in C:\x'
+  # a tool call's hook that lands after the Stop doesn't make the session "working" again
+  printf '{"session_id":"q-1","cwd":"%s"}' "$hw" | { if [ "$c" = ps ]; then "${hcp[@]}" hook stop; else "${hc[@]}" hook stop; fi; }
+  printf '{"session_id":"q-1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"late"}}' "$hw" | { if [ "$c" = ps ]; then "${hcp[@]}" hook tool; else "${hc[@]}" hook tool; fi; }
+  check "hook ($c): a late tool hook after Stop leaves the session idle" test "$(jq -r .state "$T/state/agent-bridge/activity/sessions/claude-q-1.json")" = idle
+  printf '{"session_id":"r-1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"mysql --password hunter2 -u x; deploy --token abc123"}}' "$hw" | { if [ "$c" = ps ]; then "${hcp[@]}" hook tool; else "${hc[@]}" hook tool; fi; }
+  check "hook ($c): --password and --token with a space are masked too" test "$(jq -r .detail "$T/state/agent-bridge/activity/sessions/claude-r-1.json")" = 'mysql --password *** -u x; deploy --token ***'
+  printf '{"activity": {"level": "off"}}' > "$T/act-off.json"
+  printf '{"session_id":"off-1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"x"}}' "$hw" | { if [ "$c" = ps ]; then AGENT_BRIDGE_CONFIG="$T/act-off.json" "${hcp[@]}" hook tool; else AGENT_BRIDGE_CONFIG="$T/act-off.json" "${hc[@]}" hook tool; fi; }
+  check "hook ($c): \"activity\": {\"level\": \"off\"} records nothing" test ! -e "$T/state/agent-bridge/activity/sessions/claude-off-1.json"
+  check "hook ($c): garbage on stdin is ignored, quietly" sh -c "echo 'not json' | $( [ "$c" = ps ] && printf '%q ' "${hcp[@]}" || printf '%q ' "${hc[@]}") hook tool; test \$? = 0"
+done
+mkdir -p "$T/hooktmp"; echo '{}' | TMPDIR="$T/hooktmp" "${hc[@]}" hook tool
+check "the hook leaves no temp folder behind" test -z "$(ls -A "$T/hooktmp")"
+for c in sh ${have_pwsh:+ps}; do
+  if [ "$c" = ps ]; then M=("${hcp[@]}"); else M=("${hc[@]}"); fi
+  rm -rf "$T/state"
+  "${M[@]}" beta sync mon > /dev/null 2>&1
+  "${M[@]}" beta job mon -c 'echo one' -c 'echo two' > /dev/null 2>&1
+  "${M[@]}" beta run -c 'echo looked' > /dev/null 2>&1
+  expect_out "monitor ($c): what this machine did on beta is in beta's journal" '"name":"sync"' sh -c "cat '$T'/state/agent-bridge/activity/events-*.jsonl"
+  expect_out "monitor ($c): with the job's steps" '"kind":"step"' sh -c "cat '$T'/state/agent-bridge/activity/events-*.jsonl"
+  expect_out "monitor ($c): and run's command" '"detail":"echo looked"' sh -c "cat '$T'/state/agent-bridge/activity/events-*.jsonl"
+  expect_out "monitor ($c): --once shows beta, who's connected and the job" "alpha -> beta  mon" "${M[@]}" monitor --once
+  expect_out "monitor ($c): and the feed" "run echo looked" "${M[@]}" monitor --once
+  expect_out "monitor ($c): --json is the model" '"connected"' "${M[@]}" monitor --json
+  expect_out "monitor ($c): --events is one line per event" 'src=peer kind=op name="run"' "${M[@]}" monitor --events --once
+  expect_out "monitor ($c): it works outside a repo" "MACHINES" sh -c "cd '$T' && $(printf '%q ' "${M[@]}") monitor --once"
+  "${M[@]}" beta done mon --force > /dev/null 2>&1
+done
+unset XDG_STATE_HOME
 
 echo
 echo "$pass passed, $fail failed"

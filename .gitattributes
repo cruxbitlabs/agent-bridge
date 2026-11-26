@@ -5,3 +5,4 @@
 *.awk text eol=lf
 bin/agent-bridge text eol=lf
 tests/fixtures/** -text
+*.cmd text eol=crlf

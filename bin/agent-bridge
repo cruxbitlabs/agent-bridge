@@ -87,6 +87,13 @@
 #   task ls [--mine|--theirs] [--state S] [--all] [--json]; task show <task>; task wait <task> [--state S] [--timeout S]
 #   job ... --task <task>                     the job reports to the task: started, progress per step, done/failed
 #   Options for msg and reply: --subject S, --job J, --branch B, --reply-to ID, --kind note|request|reply|status|done.
+# Seeing what every machine and agent does (the activity journal: lib/activity)
+#   monitor [<peer>] [--once] [--json] [--events] [--interval S]   every machine at once: machines, agent sessions,
+#                                             who is connected where, jobs, the latest events (works outside a repo)
+#   integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status
+#                                             make agent-bridge usable from another agent CLI here (skill, commands,
+#                                             activity hooks); hook <event> [--agent <cli>] is what those hooks run
+#   watch ... --quiet                         (the plugin's monitor) silent where there's nothing to watch
 # Other
 #   config [--json]                           the configuration in effect, and which files it came from
 #   locate-repo [--save <path>]               find this project's clone on the peer (by its first commit); a peer
@@ -106,7 +113,7 @@
 set -eo pipefail
 shopt -s nullglob
 
-AB_VERSION=0.2.0
+AB_VERSION=0.3.0
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
 plugin="$(cd "$(dirname "$src")/.." && pwd)"
@@ -146,7 +153,11 @@ if [ "${1:-}" = is-job ]; then
   [ -f "$gd/agent-bridge-job" ] || exit 1
   tr '\n' ' ' < "$gd/agent-bridge-job"; echo; exit 0
 fi
-case "${1:-}" in discover|pair|unpair|advertise|fleet|lookup) exec bash "$plugin/lib/pair/pair.sh" "$@" ;; esac   # machine-wide, no repo needed
+# Handed over (exec skips the EXIT trap, so the temp folder goes first): machine-wide commands that need no repo, and
+# an agent CLI's hook (into the activity journal)
+case "${1:-}" in discover|pair|unpair|advertise|fleet|lookup) rm -rf "$tmpd"; exec bash "$plugin/lib/pair/pair.sh" "$@" ;; esac
+[ "${1:-}" != hook ] || { shift; rm -rf "$tmpd"; exec bash "$plugin/lib/activity/hook.sh" "$@"; }
+[ "${1:-}" != integrate ] || { rm -rf "$tmpd"; exec bash "$plugin/lib/integrate/integrate.sh" "$@"; }   # other agent CLIs
 [ -n "$jq" ] && [ -x "$jq" ] || die "jq is needed (macOS 15+ ships /usr/bin/jq; on Linux install it with your package manager)"
 
 if here="$(git rev-parse --show-toplevel 2>/dev/null)"; then
@@ -154,7 +165,9 @@ if here="$(git rev-parse --show-toplevel 2>/dev/null)"; then
   main="$(cd "$gcd/.." && pwd)"                     # the main checkout, whichever worktree you're in
   bridge="$main/.claude/agent-bridge"
 else   # ping and peers work anywhere; everything else is about a project
-  case " ${1:-} ${2:-} " in *" ping "*|*" peers "*) here=""; main=""; bridge="" ;; *) die "run agent-bridge inside the project's git repo" ;; esac
+  case " ${1:-} ${2:-} " in *" ping "*|*" peers "*|*" monitor "*|*" activity "*) here=""; main=""; bridge="" ;;
+    *" watch "*) case " $* " in *" --quiet "*) exit 0 ;; esac; die "run agent-bridge inside the project's git repo" ;;   # (a plugin monitor in a folder that isn't one)
+    *) die "run agent-bridge inside the project's git repo" ;; esac
 fi
 user_cfg="${AGENT_BRIDGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/peers.json}"
 # What a file in the repository may set: a cloned repo is not trusted with this machine's link (ssh aliases, repos,
@@ -472,15 +485,16 @@ peer_op() {
     if [ "$p_os" = windows ]; then pre+="\$$1 = $(q_ps "$2")"$'\n'; else pre+="$1=$(q_sh "$2")"$'\n'; fi
     shift 2
   done
-  if [ "$p_os" = windows ]; then lib="$plugin/lib/peer/windows.ps1"; pre+=$'\n'"$(cat "$lib")"$'\n'"Invoke-AbOp $(q_ps "$op")"$'\n'
-  else lib="$plugin/lib/peer/posix.sh"; pre+=$'\n'"$(cat "$lib")"$'\n'"ab_op $(q_sh "$op")"$'\n'; fi
+  # The peer's activity journal (lib/activity) goes ahead of the peer side, which records what this machine does there
+  if [ "$p_os" = windows ]; then lib="$plugin/lib/peer/windows.ps1"; pre+=$'\n'"$(cat "$plugin/lib/activity/journal.ps1")"$'\n'"$(cat "$lib")"$'\n'"Invoke-AbOp $(q_ps "$op")"$'\n'
+  else lib="$plugin/lib/peer/posix.sh"; pre+=$'\n'"$(tr -d '\r' < "$plugin/lib/activity/journal.sh")"$'\n'"$(tr -d '\r' < "$lib")"$'\n'"ab_op $(q_sh "$op")"$'\n'; fi
   printf '%s' "$pre" | b64 > "$tmpd/payload"; echo >> "$tmpd/payload"
   if [ "$p_os" = windows ]; then ssh_call "$t" "$tmpd/payload" "pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $BOOT; exit \$LASTEXITCODE"
   else ssh_call "$t" "$tmpd/payload" "$POSIX_RUN"; fi
 }
 job_files() { # the runner files for the peer's OS, as peer_op arguments
   if [ "$p_os" = windows ]; then
-    printf '%s\n' AB_F_RUNNER "$(b64 "$plugin/lib/job/runner.ps1")" AB_F_STEP "$(b64 "$plugin/lib/job/step.ps1")" AB_F_SUMMARY "$(b64 "$plugin/lib/job/summary.ps1")"
+    printf '%s\n' AB_F_RUNNER "$(b64 "$plugin/lib/job/runner.ps1")" AB_F_STEP "$(b64 "$plugin/lib/job/step.ps1")" AB_F_SUMMARY "$(b64 "$plugin/lib/job/summary.ps1")" AB_F_JOURNAL "$(b64 "$plugin/lib/activity/journal.ps1")"
   else
     printf '%s\n' AB_F_RUNNER "$(b64 "$plugin/lib/job/runner.sh")" AB_F_STEP "$(b64 "$plugin/lib/job/step.sh")" AB_F_SUMMARY "$(b64 "$plugin/lib/job/summary.awk")"
   fi
@@ -729,6 +743,67 @@ split("\n") | map(sub("\r$"; "")) | map(select(length > 0))
 JQ
 )"
 
+# --- monitor: every machine's activity journal (lib/activity) as one picture ---
+# One machine's raw activity (MACHINE, SESSION, PRESENCE, JOB, EVENT lines) as JSON; $name, $local, $up, $reason
+MON_PARSE_JQ="$(cat <<'JQ'
+def kv: [scan("([a-z0-9_]+)=(\"(?:[^\"\\\\]|\\\\.)*\"|[^ ]*)")]
+  | map(.[0] as $k | {($k): (.[1] | if startswith("\"") then (fromjson? // .)
+      elif ($k | IN("host", "name", "top", "os")) then . elif test("^-?[0-9]+(\\.[0-9]+)?$") then tonumber else . end)}) | add // {};
+def tagged($t): map(select(startswith($t + " ")) | .[($t | length) + 1:] | fromjson?) | map(select(type == "object"));
+split("\n") | map(sub("\r$"; "")) | map(select(length > 0)) as $l
+| {name: $name, local: ($local == "1"), up: ($up == "1"), reason: $reason,
+   now: ($l | map(select(startswith("NOW "))) | first // "" | .[4:] | tonumber? // null),
+   m: ($l | map(select(startswith("MACHINE "))) | first // "" | .[8:] | kv),
+   sessions: ($l | tagged("SESSION") | map(select((.updated | type) == "number"))), presence: ($l | tagged("PRESENCE") | map(select((.at | type) == "number"))),
+   jobs: ($l | tagged("JOB") | map(select((.updated | type) == "number"))), events: ($l | tagged("EVENT") | map(select((.ts | type) == "number")))}
+JQ
+)"
+# The machines as one model: {now, machines, sessions, connected, jobs, events} (the newest $n events)
+MON_MODEL_JQ='(now | floor) as $now
+  | {now: $now,
+     machines: map({name, local, up, reason, os: (.m.os // null), load: (.m.load // null), cpu: (.m.cpu_pct // null),
+       ram_free: (.m.ram_free_gb // null), ram_total: (.m.ram_total_gb // null), jobs: (.m.jobs_running // null),
+       ac: (.m.ac // null), battery: (.m.battery_pct // null)}),
+     sessions: [.[] | .name as $mn | .sessions[] | . + {machine: $mn}] | sort_by(.machine, -(.updated // 0)),
+     connected: [.[] | .name as $mn | .presence[] | select($now - (.at // 0) < 180) | . + {machine: $mn}] | sort_by(.machine, .origin),
+     jobs: [.[] | .name as $mn | .jobs[] | . + {machine: $mn}] | sort_by(.state != "running", -(.updated // 0)),
+     events: ([.[] | .events[]] | unique_by([.machine, .ts, .src, .kind, .name, .detail, .session // "", .origin // ""]) | sort_by(.ts) | .[-($n):])}'
+# The model as text: the terminal view (and --once)
+MON_RENDER_JQ='def age: if . == null then "?" elif . < 60 then "\(.)s" elif . < 3600 then "\(. / 60 | floor)m" elif . < 86400 then "\(. / 3600 | floor)h" else "\(. / 86400 | floor)d" end;
+  def s: if . == null then "" else tostring end;
+  def cut($n): s | if length > $n then .[:$n - 1] + "…" else . end;
+  def who: if .src == "hook" then "\(.agent // "agent") \((.branch // "") | if . == "" then "" else . end)"
+           elif .src == "peer" then "\(.origin // "?")/\(.session // "?") ->"
+           elif .src == "job" then "job \(.job // .name) from \(.origin // "?")" else (.src // "") end;
+  def what: if .src == "hook" then (if .kind == "tool" then "\(.name): \(.detail | cut(70))" elif .kind == "prompt" then "asked: \(.detail | cut(70) | @json)"
+              else "\(.name)\(if (.detail // "") != "" then ": " + (.detail | cut(60)) else "" end)" end)
+            elif .src == "peer" then "\(.name)\(if (.detail // "") != "" then " " + (.detail | cut(50)) else "" end)\(if .exit != null and .exit != 0 then " (exit \(.exit))" else "" end)\(if (.dur_s // 0) >= 5 then " \(.dur_s | age)" else "" end)"
+            elif .src == "job" then "\(.kind) \(if .kind == "step" then .name + " " else "" end)\(.detail | cut(60))"
+            else "\(.kind) \(.name) \(.detail | cut(60))" end;
+  . as $M
+  | "agent-bridge monitor  \($now | strflocaltime("%H:%M:%S"))\($hint)",
+    "MACHINES",
+    (.machines[] | if .up then "  \(.name | cut(14) | . + " " * (15 - length))\(.os // "?" | . + " " * (8 - length))\(.load // "?" | . + " " * (6 - length)) cpu \(.cpu // "?")%  ram \(.ram_free // "?")/\(.ram_total // "?") GB\(if (.jobs // 0) > 0 then "  jobs \(.jobs)" else "" end)\(if .ac == 0 then "  on battery \(.battery)%" else "" end)\(if .local then "  (this machine)" else "" end)"
+      else "  \(.name | cut(14) | . + " " * (15 - length))down    \(.reason | cut(90))" end),
+    "AGENTS",
+    (if (.sessions | length) == 0 then "  (none yet: sessions show up here once the agent-bridge hooks run in them)" else
+      (.sessions[] | "  \("\(.machine)/\(.agent)" | cut(22) | . + " " * (23 - length))\("\(.branch // "-")@\(.project // "-")" | cut(30) | . + " " * (31 - length))\(.state | . + " " * (8 - length))\(if .state == "waiting" then (.detail // "" | cut(50)) else "\(.tool // "")\(if (.detail // "") != "" then ": " + (.detail | cut(40)) else "" end)" end)  \(($now - (.updated // $now)) | age)\(if (.prompt // "") != "" then "  " + (.prompt | cut(50) | @json) else "" end)") end),
+    "CONNECTED",
+    (if (.connected | length) == 0 then "  (no other machine used one of these in the last 3 minutes)" else
+      (.connected[] | "  \(.machine) <- \(.origin)/\(.session // "?")  \(.op // "" | if . == "activity" then "monitoring" else . end)  \(($now - .at) | age) ago\(if (.project // "") != "" then "  (\(.project))" else "" end)") end),
+    "JOBS",
+    (if (.jobs | length) == 0 then "  (none)" else
+      (.jobs[] | "  \(.origin) -> \(.machine)  \(.job)\(if (.project // "") != "" then " (\(.project))" else "" end)  \(.state)\(if .state == "running" and .step then "  \(.step)\(if .steps then " of \(.steps)" else "" end)" else "" end)\(if .exit != null and .state != "running" then "  exit \(.exit)" else "" end)  \(($now - (.started // .updated // $now)) | age)") end),
+    "FEED",
+    (if (.events | length) == 0 then "  (nothing yet)" else (.events[-($feed):][] | "  \(.ts | strflocaltime("%H:%M:%S"))  \(.machine | cut(12) | . + " " * (13 - length))\(who | cut(28) | . + " " * (29 - length))\(what)") end)'
+# One event as one line (--events, for the Monitor tool): time, machine, who, what
+MON_EVENT_JQ='def s: if . == null then "" else tostring end;
+  "event ts=\(.ts) machine=\(.machine) src=\(.src) kind=\(.kind) name=\(.name | s | @json)"
+  + (if .agent then " agent=\(.agent)" else "" end) + (if .origin then " origin=\(.origin)" else "" end)
+  + (if .session then " session=\(.session)" else "" end) + (if .project then " project=\(.project | @json)" else "" end)
+  + (if .job then " job=\(.job)" else "" end) + (if .exit != null then " exit=\(.exit)" else "" end)
+  + " detail=\(.detail | s | @json)"'
+
 # --- Job history (pick uses it): how long each preset (or command) took on each peer ---
 history_file="$cache_dir/history.jsonl"
 job_key() { # what a job runs: its presets ("test", "lint+test"), else a hash of its commands
@@ -799,7 +874,7 @@ opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subj
 opt_branch=""; opt_json=""; opt_unread=""; opt_to=""; opt_pull=""; opt_once=""; opt_new=""; opt_interval=15; opt_all=""; opt_save=""
 opt_priority=""; opt_due=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""
 opt_state=""; opt_details=""; opt_mine=""; opt_theirs=""; opt_os=""; opt_need_ram=""; opt_need_disk=""; opt_allow_battery=""; opt_agent=""
-opt_set=""; opt_clear=""; opt_dry_run=""; opt_quick=""; opt_stale=7; opt_value=""; opt_lcov=""; opt_max_drop=2
+opt_set=""; opt_clear=""; opt_dry_run=""; opt_quick=""; opt_quiet=""; opt_events=""; opt_since=0; opt_stale=7; opt_value=""; opt_lcov=""; opt_max_drop=2
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
 while (( $# )); do
   case "$1" in
@@ -858,6 +933,9 @@ while (( $# )); do
     --clear) opt_clear=1; shift ;;
     --dry-run) opt_dry_run=1; shift ;;
     --quick) opt_quick=1; shift ;;
+    --quiet) opt_quiet=1; shift ;;
+    --events) opt_events=1; shift ;;
+    --since) need "$@"; opt_since="$2"; shift 2 ;;
     --) shift; while (( $# )); do POS+=("$1"); shift; done ;;
     -?|--*) die "unknown option $1 (agent-bridge help)" ;;
     *) POS+=("$1"); shift ;;
@@ -867,6 +945,7 @@ done
 [[ $opt_timeout =~ ^[0-9]+$ ]] || die "--timeout takes seconds"
 [[ $opt_stale =~ ^[0-9]+$ ]] || die "--stale-days takes a number"
 [[ $opt_interval =~ ^[0-9]+$ && $opt_interval -ge 2 ]] || die "--interval takes seconds (2 or more)"
+[[ $opt_since =~ ^[0-9]+$ ]] || die "--since takes an epoch time"
 [[ $opt_max_drop =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--max-drop takes a number of points"
 [ -z "$peer" ] || [ "$peer" = auto ] || is_peer "$peer" || die "no peer '$peer' in the config (peers: $(peer_names | paste -sd, -))"
 name="${POS[0]:-}"
@@ -989,7 +1068,7 @@ case "$cmd" in
     ;;
 
   ping)
-    if [ -n "$opt_all" ]; then exec "$src" peers; fi
+    if [ -n "$opt_all" ]; then rm -rf "$tmpd"; exec "$src" peers; fi
     LOAD_NO_REPO=1 pick_peer
     ping_line
     ;;
@@ -1126,6 +1205,76 @@ case "$cmd" in
       done
       [ -z "$opt_once" ] || exit 0
       sleep "$opt_interval"
+    done
+    ;;
+
+  activity)   # (monitor's) one peer's activity journal, raw: MACHINE, SESSION, PRESENCE, JOB and EVENT lines
+    LOAD_NO_REPO=1 pick_peer
+    peer_op 30 activity AB_SINCE "$opt_since"
+    ;;
+
+  monitor)
+    # Every machine at once: this one (its journal, read here) and every peer (or the one named). The first look
+    # covers the last hour; then only what's new is fetched. Default: the terminal view, redrawn every --interval
+    # seconds (q quits); --once draws it once, --json prints the model, --events prints one line per new event.
+    [ "$opt_interval" != 15 ] || opt_interval=5
+    if [ -n "$peer" ] && [ "$peer" != auto ]; then all="$peer"; else all="$(peer_names)"; fi
+    since=$(( $(date +%s) - 3600 ))
+    for p in local $all; do : > "$tmpd/mon.$p.ev"; echo "$since" > "$tmpd/mon.$p.since"; done
+    local_activity() { # this machine, as its own peer side would answer for it (no SSH)
+      { printf 'AB_REPO=%s\nAB_ORIGIN=%s\nAB_PEER=%s\nAB_SINCE=%s\n' "''" "$(q_sh "$self")" "$(q_sh "$self")" "$1"
+        tr -d '\r' < "$plugin/lib/activity/journal.sh"; tr -d '\r' < "$plugin/lib/peer/posix.sh"; echo 'ab_op activity'; } | bash 2>/dev/null
+    }
+    mon_fetch() { # every machine's new activity into $tmpd/mon.<machine>.json
+      local p s
+      for p in local $all; do
+        s="$(cat "$tmpd/mon.$p.since")"
+        if [ "$p" = local ]; then local_activity "$s" > "$tmpd/mon.$p.raw" 2>/dev/null &
+        else AGENT_BRIDGE_SESSION="$session" "$src" "$p" activity --since "$s" > "$tmpd/mon.$p.raw" 2> "$tmpd/mon.$p.err" & fi
+      done
+      wait
+      for p in local $all; do
+        local up=1 why="" nm="$p"
+        [ "$p" != local ] || nm="$self"
+        if [ "$p" != local ] && ! grep -q '^NOW ' "$tmpd/mon.$p.raw" 2>/dev/null; then
+          up=0; why="$(grep -v '^$' "$tmpd/mon.$p.err" 2>/dev/null | tail -1 | sed -e 's/^agent-bridge: //' -e 's/^ssh [^ ]* failed: //')"
+        fi
+        # events accumulate (the fetch is only what's new); the newest event's time is the next fetch's start
+        grep '^EVENT ' "$tmpd/mon.$p.raw" >> "$tmpd/mon.$p.ev" 2>/dev/null || true
+        sort -u "$tmpd/mon.$p.ev" | tail -600 > "$tmpd/mon.$p.ev.new"; mv -f "$tmpd/mon.$p.ev.new" "$tmpd/mon.$p.ev"
+        s="$(sed -n 's/^EVENT .*"ts":\([0-9]*\).*/\1/p' "$tmpd/mon.$p.ev" | sort -n | tail -1)"; [ -z "$s" ] || echo $(( s - 1 )) > "$tmpd/mon.$p.since"
+        { grep -v '^EVENT ' "$tmpd/mon.$p.raw" 2>/dev/null || true; cat "$tmpd/mon.$p.ev"; } \
+          | "$jq" -R -s --arg name "$nm" --arg local "$( [ "$p" = local ] && echo 1 || echo 0)" --arg up "$up" --arg reason "${why:-no answer}" "$MON_PARSE_JQ" > "$tmpd/mon.$p.json"
+      done
+      # shellcheck disable=SC2046
+      "$jq" -s --argjson n 200 "$MON_MODEL_JQ" $(for p in local $all; do printf '%s ' "$tmpd/mon.$p.json"; done) > "$tmpd/mon.model"
+    }
+    if [ -n "$opt_json" ]; then mon_fetch; cat "$tmpd/mon.model"; exit 0; fi
+    if [ -n "$opt_events" ]; then   # one line per new event, and per link change; for Monitor
+      shown=" "; down=""
+      while :; do
+        mon_fetch
+        nd="$("$jq" -r '.machines[] | select(.up | not) | "\(.name): \(.reason)"' "$tmpd/mon.model")"
+        if [ "$nd" != "$down" ]; then if [ -n "$nd" ]; then while IFS= read -r l; do echo "link down: $l"; done <<< "$nd"; else echo "link up"; fi; down="$nd"; fi
+        while IFS=$'\t' read -r k l; do
+          [[ $shown == *" $k "* ]] && continue; shown+="$k "; printf '%s\n' "$l"
+        done < <("$jq" -r '.events[] | [([.machine, (.ts | tostring), .src, .kind, .name, .session // "", .origin // "", .detail // ""] | join(":") | @base64), ('"$MON_EVENT_JQ"')] | @tsv' "$tmpd/mon.model" | safe_text)
+        if (( opt_timeout > 0 )) && (( $(date +%s) - ${mon_start:=$(date +%s)} >= opt_timeout )); then exit 124; fi
+        [ -z "$opt_once" ] || exit 0
+        sleep "$opt_interval"
+      done
+    fi
+    tty=""; [ -t 1 ] && [ -z "$opt_once" ] && [ -r /dev/tty ] && tty=1
+    while :; do
+      mon_fetch
+      rows=40; [ -z "$tty" ] || rows="$(tput lines 2>/dev/null || echo 40)"
+      out="$("$jq" -r --argjson now "$(date +%s)" --argjson feed "$(( rows > 30 ? rows - 22 : 8 ))" \
+        --arg hint "$( [ -n "$tty" ] && echo "   every ${opt_interval}s, q quits" )" "$MON_RENDER_JQ" "$tmpd/mon.model" | safe_text)"
+      if [ -n "$tty" ]; then printf '\033[H\033[2J%s\n' "$out"; else printf '%s\n' "$out"; fi
+      [ -z "$opt_once" ] || exit 0
+      [ -z "$tty" ] || echo
+      if [ -n "$tty" ]; then IFS= read -rsn1 -t "$opt_interval" k < /dev/tty && case $k in q|Q) exit 0 ;; esac
+      else sleep "$opt_interval"; fi
     done
     ;;
 
@@ -1466,12 +1615,18 @@ case "$cmd" in
     ;;
 
   watch)
+    # --quiet (the plugin's monitor, in every session): nothing at all where there's nothing to watch: no peers, or
+    # "watch": {"auto": false} in the config
+    if [ -n "$opt_quiet" ]; then
+      [ -n "$(peer_names)" ] || exit 0
+      ! "$jq" -e '.watch.auto == false' <<< "$CFG" >/dev/null 2>&1 || exit 0   # (not cfg: its "// empty" drops a false)
+    fi
     init_bridge
     start=$(date +%s); last=0; down=""; seen=" "
     if [ -n "$opt_new" ]; then for f in "$bridge"/inbox/*.json; do seen+="$(basename "$f" .json) "; done; fi
     fold_at="$(wc -l < "$bridge/folded.log" 2>/dev/null | tr -d ' ')"; fold_at="${fold_at:-0}"   # task events and receipts folded from now on
     rej_at="$(wc -l < "$bridge/rejected.log" 2>/dev/null | tr -d ' ')"; rej_at="${rej_at:-0}"   # messages that failed the sender check
-    say "watching $bridge/inbox (and ${peer:-every peer}'s outbox every ${opt_interval}s); one line per event"
+    [ -n "$opt_quiet" ] || say "watching $bridge/inbox (and ${peer:-every peer}'s outbox every ${opt_interval}s); one line per event"
     while :; do
       now=$(date +%s)
       if (( now - last >= opt_interval )); then

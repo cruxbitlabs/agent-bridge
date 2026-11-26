@@ -12,6 +12,11 @@ $jd = $PSScriptRoot
 $job = [IO.File]::ReadAllText("$jd/job.json") | ConvertFrom-Json
 $log = "$jd\log.txt"
 $tag = "[$($job.peer) job $($job.name)]"
+# This machine's activity journal (the peer's journal functions, saved by job_start): the job's queue, steps and end
+if (Test-Path -LiteralPath "$jd/journal.ps1") { try { . "$jd/journal.ps1" } catch { } }
+$script:AbjMachine = $job.peer
+function Set-JobState([string]$State, [hashtable]$X = @{}) { if (Get-Command Set-AbjJob -ErrorAction SilentlyContinue) { Set-AbjJob $job.origin ([string]$job.project) $job.name $State ($X + @{ session = $job.session }) } }
+function Add-JobEvent([string]$Kind, [string]$Nm, [string]$Detail, [hashtable]$X = @{}) { if (Get-Command Add-AbjEvent -ErrorAction SilentlyContinue) { Add-AbjEvent 'job' $Kind $Nm $Detail ($X + @{ origin = $job.origin; session = $job.session; project = [string]$job.project; job = $job.name }) } }
 [IO.File]::WriteAllText("$jd/pid", "$PID")
 try { [IO.File]::WriteAllText("$jd/pid.start", (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)) } catch { }
 . "$jd/summary.ps1"
@@ -88,7 +93,7 @@ if ("$($job.max_jobs)" -match '^[1-9]\d*$') {
             try { $slot = [IO.File]::Open((Join-Path $sdir "$i.lock"), 'OpenOrCreate', 'ReadWrite', 'None'); break } catch { $slot = $null }
         }
         if ($slot) { break }
-        if (-not (Test-Path -LiteralPath "$jd/queued")) { [IO.File]::WriteAllText("$jd/queued", ''); Add-Log "$tag queued: $($job.max_jobs) job(s) already run on $($job.peer) (max_jobs)" }
+        if (-not (Test-Path -LiteralPath "$jd/queued")) { [IO.File]::WriteAllText("$jd/queued", ''); Add-Log "$tag queued: $($job.max_jobs) job(s) already run on $($job.peer) (max_jobs)"; Set-JobState 'queued' @{ steps = @($job.steps).Count }; Add-JobEvent 'queued' $job.name "waits for one of $($job.max_jobs) slots" }
         if (Test-Path -LiteralPath "$jd/stopped") { exit 143 }
         Start-Sleep -Seconds 5
     }
@@ -98,6 +103,8 @@ $started = Get-Date
 $pwsh = (Get-Process -Id $PID).Path
 $first = 0; $results = @()
 $nsteps = @($job.steps).Count; $si = 0
+$t0 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+Set-JobState 'running' @{ steps = $nsteps; started = $t0 }; Add-JobEvent 'started' $job.name (@($job.steps) -join ',')
 if ($job.task) { $tid = New-MsgId; Write-TaskEvent $tid "$($job.peer) job $($job.name): started" "Job $($job.name) started on $($job.peer) ($nsteps step(s))." ([ordered]@{ event = 'started'; pct = 0 }) 0; Send-Back $tid }
 foreach ($s in @($job.steps)) {
     $slog = "$jd\steps\$s.log"
@@ -109,6 +116,7 @@ foreach ($s in @($job.steps)) {
     $psi.Arguments = "/d /s /c `"`"$pwsh`" -NoProfile -NonInteractive -File `"$jd\step.ps1`" `"$jd\steps\$s.ps1`" > `"$slog`" 2>&1`""
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true
     $sstart = [DateTimeOffset]::Now.ToUnixTimeSeconds(); Add-Sample; $lastSample = Get-Date
+    Set-JobState 'running' @{ step = $s; steps = $nsteps; started = $t0 }
     $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
     $pos = 0L
     while (-not $p.WaitForExit(500)) { $pos = Copy-New $slog $pos; if (((Get-Date) - $lastSample).TotalSeconds -ge 5) { Add-Sample; $lastSample = Get-Date } }
@@ -118,6 +126,7 @@ foreach ($s in @($job.steps)) {
     [IO.File]::WriteAllText("$jd\steps\$s.exit", "$code")
     $line = "step ${s}: exit $code$(Get-StepSummary $slog)"
     $results += $line; Add-Log "$tag $line"
+    Add-JobEvent 'step' $s ($line -replace "^step $([regex]::Escape($s)): ", '') @{ exit = $code; dur_s = ([DateTimeOffset]::Now.ToUnixTimeSeconds() - $sstart) }
     $results += Get-StepMetrics $s $sstart
     if ($code -ne 0 -and $first -eq 0) { $first = $code }
     $si++
@@ -133,6 +142,8 @@ $min = ((Get-Date) - $started).TotalMinutes.ToString('0.0', [Globalization.Cultu
 [IO.File]::WriteAllText("$jd/result.txt", ($results -join "`n") + "`n")
 Add-Log "$tag exit $first after $min min"
 [IO.File]::WriteAllText("$jd/exit", "$first")
+Set-JobState $(if ($first -eq 0) { 'done' } else { 'failed' }) @{ exit = $first; started = $t0 }
+Add-JobEvent 'end' $job.name "exit $first after $min min" @{ exit = $first; dur_s = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $t0) }
 if (-not $job.bg -and -not $job.task) { exit $first }
 
 # The done message for a background job (or, with a task, the task's last event)

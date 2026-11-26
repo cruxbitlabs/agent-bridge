@@ -54,6 +54,11 @@
     task accept|decline|start|block|done|fail|cancel|note <task> ["<text>"] [--exit N]; task progress <task> <0-100> ["<text>"]
     task reassign <task> --to <session>; task ls [--mine|--theirs] [--state S] [--all] [--json]; task show <task>
     task wait <task> [--state S] [--timeout S]; job ... --task <task> (the job reports started, progress, done/failed)
+  Seeing what every machine and agent does (the activity journal: lib/activity)
+    monitor [<peer>] [--once] [--json] [--events] [--interval S]   every machine at once: machines, agent sessions,
+                                              who is connected where, jobs, the latest events (works outside a repo)
+    integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status   another agent CLI here;
+                                              hook <event> [--agent <cli>] is what its hooks run; watch ... --quiet
   Other: config [--json]; locate-repo [--save <path>] (find this project's clone on the peer; a peer without "repo"
   gets it found and saved the first time it's used); is-job <path>; version; help
 
@@ -72,7 +77,7 @@
 $ErrorActionPreference = 'Stop'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
-$AbVersion = '0.2.0'
+$AbVersion = '0.3.0'
 $Plugin = Split-Path -Parent $PSScriptRoot
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('agent-bridge-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -112,6 +117,8 @@ if ($Command -eq 'is-job') {
     if ($LASTEXITCODE -or -not $gd -or -not (Test-Path -LiteralPath "$gd/agent-bridge-job")) { exit 1 }
     ((Get-Content -LiteralPath "$gd/agent-bridge-job") -join ' '); exit 0
 }
+if ($Command -eq 'integrate') { $intArgs = @($args | Select-Object -Skip 1); & "$Plugin/lib/integrate/integrate.ps1" @intArgs; exit $LASTEXITCODE }   # other agent CLIs
+if ($Command -eq 'hook') { $hookArgs = @($args | Select-Object -Skip 1); & "$Plugin/lib/activity/hook.ps1" @hookArgs; exit 0 }   # an agent CLI's hook: into the activity journal
 if ($Command -in 'discover', 'pair', 'unpair', 'advertise', 'fleet', 'lookup') {   # machine-wide, no repo needed
     & (Get-Process -Id $PID).Path -NoProfile -File "$Plugin/lib/pair/pair.ps1" @args; exit $LASTEXITCODE
 }
@@ -119,7 +126,10 @@ if ($Command -in 'discover', 'pair', 'unpair', 'advertise', 'fleet', 'lookup') {
 if (-not $OnWindows) { & chmod 700 $Tmp 2>$null }
 $Here = "$(git rev-parse --show-toplevel 2>$null)"
 if ($LASTEXITCODE -or -not $Here) {   # ping and peers work anywhere; everything else is about a project
-    if (-not @(@($args | Select-Object -First 2) | Where-Object { $_ -in 'ping', 'peers' }).Count) { Say 'run agent-bridge inside the project''s git repo'; exit 2 }
+    if (-not @(@($args | Select-Object -First 2) | Where-Object { $_ -in 'ping', 'peers', 'monitor', 'activity' }).Count) {
+        if (@($args | Select-Object -First 2) -contains 'watch' -and $args -contains '--quiet') { exit 0 }   # (a plugin monitor in a folder that isn't a repo)
+        Say 'run agent-bridge inside the project''s git repo'; exit 2
+    }
     $Here = ''; $Main = ''; $Bridge = ''
 } else {
     $gcd = "$(git -C $Here rev-parse --git-common-dir)" -replace '\\', '/'
@@ -165,7 +175,7 @@ $global:LASTEXITCODE = 0
 function CfgGet($Map, [string[]]$Path) { $x = $Map; foreach ($k in $Path) { if ($x -is [Collections.IDictionary] -and $x.Contains($k)) { $x = $x[$k] } else { return $null } }; $x }
 $Peers = if (CfgGet $Cfg 'peers') { $Cfg.peers } else { [ordered]@{} }
 $Project = if ($Cfg.project) { [string]$Cfg.project } else { Split-Path -Leaf $(if ($Main) { $Main } else { $PWD.Path }) }
-if ($Project -in '.', '..' -or $Project -match '[/\\\x00-\x1f]') {   # outside a repo (ping, peers) the folder's name doesn't matter
+if ($Project -in '.', '..' -or $Project -match '[/\\\x00-\x1f]') {   # outside a repo (ping, peers, monitor) the folder's name doesn't matter
     if ($Main -or $Cfg.project) { Say "the project's name '$Project' can't be a path (set `"project`" to a plain name)"; exit 2 }
     $Project = ''
 }
@@ -466,12 +476,13 @@ function Invoke-PeerOp([string]$Op, [System.Collections.Specialized.OrderedDicti
     foreach ($k in $Vars.Keys) { $all[$k] = [string]$Vars[$k] }
     $sb = [Text.StringBuilder]::new()
     foreach ($k in $all.Keys) { if ($P.Os -eq 'windows') { [void]$sb.Append("`$$k = $(QPs ([string]$all[$k]))`n") } else { [void]$sb.Append("$k=$(QSh ([string]$all[$k]))`n") } }
-    if ($P.Os -eq 'windows') { [void]$sb.Append("`n" + [IO.File]::ReadAllText("$Plugin/lib/peer/windows.ps1") + "`nInvoke-AbOp $(QPs $Op)`n"); $rc = "pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $Boot; exit `$LASTEXITCODE" }
-    else { [void]$sb.Append("`n" + ([IO.File]::ReadAllText("$Plugin/lib/peer/posix.sh") -replace "`r", '') + "`nab_op $(QSh $Op)`n"); $rc = $PosixRun }
+    # The peer's activity journal (lib/activity) goes ahead of the peer side, which records what this machine does there
+    if ($P.Os -eq 'windows') { [void]$sb.Append("`n" + [IO.File]::ReadAllText("$Plugin/lib/activity/journal.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/peer/windows.ps1") + "`nInvoke-AbOp $(QPs $Op)`n"); $rc = "pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $Boot; exit `$LASTEXITCODE" }
+    else { [void]$sb.Append("`n" + ([IO.File]::ReadAllText("$Plugin/lib/activity/journal.sh") -replace "`r", '') + "`n" + ([IO.File]::ReadAllText("$Plugin/lib/peer/posix.sh") -replace "`r", '') + "`nab_op $(QSh $Op)`n"); $rc = $PosixRun }
     Invoke-Ssh $rc ((B64 $sb.ToString()) + "`n") $Timeout -Capture:$Capture -Quiet:$Quiet
 }
 function Get-JobFiles {
-    if ($P.Os -eq 'windows') { [ordered]@{ AB_F_RUNNER = (B64File "$Plugin/lib/job/runner.ps1"); AB_F_STEP = (B64File "$Plugin/lib/job/step.ps1"); AB_F_SUMMARY = (B64File "$Plugin/lib/job/summary.ps1") } }
+    if ($P.Os -eq 'windows') { [ordered]@{ AB_F_RUNNER = (B64File "$Plugin/lib/job/runner.ps1"); AB_F_STEP = (B64File "$Plugin/lib/job/step.ps1"); AB_F_SUMMARY = (B64File "$Plugin/lib/job/summary.ps1"); AB_F_JOURNAL = (B64File "$Plugin/lib/activity/journal.ps1") } }
     else { [ordered]@{ AB_F_RUNNER = (B64FileLf "$Plugin/lib/job/runner.sh"); AB_F_STEP = (B64FileLf "$Plugin/lib/job/step.sh"); AB_F_SUMMARY = (B64FileLf "$Plugin/lib/job/summary.awk") } }
 }
 
@@ -861,22 +872,105 @@ function Send-TaskEvent([string]$Task, [string]$Ev, [string]$Text, [hashtable]$E
     Say "${Task}: $Ev (queued for ${Peer}: $(if ($r.Reason) { $r.Reason } else { "exit $($r.Code)" }))"; 75
 }
 
+# --- monitor: every machine's activity journal (lib/activity) as one picture ---
+# One machine's raw activity (MACHINE, SESSION, PRESENCE, JOB, EVENT lines) as an object
+function ConvertFrom-Activity([string]$Text, [string]$Name, [bool]$Local, [bool]$Up, [string]$Reason) {
+    $o = [ordered]@{ name = $Name; local = $Local; up = $Up; reason = $Reason; m = @{}; sessions = @(); presence = @(); jobs = @(); events = @() }
+    foreach ($l in ($Text -split "`n")) {
+        $l = $l.TrimEnd("`r"); $sp = $l.IndexOf(' '); if ($sp -lt 1) { continue }
+        $tag = $l.Substring(0, $sp); $rest = $l.Substring($sp + 1)
+        switch -CaseSensitive ($tag) {
+            'MACHINE' { $o.m = ConvertFrom-KV $rest }
+            { $_ -in 'SESSION', 'PRESENCE', 'JOB', 'EVENT' } {
+                $j = try { $rest | ConvertFrom-Json -AsHashtable } catch { $null }
+                # (a line whose times aren't numbers is dropped: another machine's journal is data, never fatal here)
+                $num = { param($v) $v -is [long] -or $v -is [int] -or $v -is [double] }
+                if ($j -is [Collections.IDictionary]) { switch ($tag) { 'SESSION' { if (& $num $j.updated) { $o.sessions += $j } } 'PRESENCE' { if (& $num $j.at) { $o.presence += $j } } 'JOB' { if (& $num $j.updated) { $o.jobs += $j } } 'EVENT' { if (& $num $j.ts) { $o.events += $j } } } }
+            }
+        }
+    }
+    $o
+}
+function ConvertFrom-KV([string]$Line) {
+    $h = @{}
+    foreach ($m in [regex]::Matches($Line, '([a-z0-9_]+)=("(?:[^"\\]|\\.)*"|[^ ]*)')) {
+        $v = $m.Groups[2].Value
+        $h[$m.Groups[1].Value] = if ($v.StartsWith('"')) { try { $v | ConvertFrom-Json } catch { $v } } elseif ($v -match '^-?\d+(\.\d+)?$' -and $m.Groups[1].Value -notin 'host', 'name', 'top', 'os') { [double]$v } else { $v }
+    }
+    $h
+}
+function Get-EventKey($e) { "$($e.machine):$($e.ts):$($e.src):$($e.kind):$($e.name):$($e.session):$($e.origin):$($e.detail)" }
+function Format-MonAge($s) { if ($null -eq $s) { '?' } elseif ($s -lt 60) { "$([int]$s)s" } elseif ($s -lt 3600) { "$([Math]::Floor($s / 60))m" } elseif ($s -lt 86400) { "$([Math]::Floor($s / 3600))h" } else { "$([Math]::Floor($s / 86400))d" } }
+function Format-Cut($s, [int]$n) { $s = [string]$s; if ($s.Length -gt $n) { $s.Substring(0, $n - 1) + [char]0x2026 } else { $s } }
+function Format-Pad($s, [int]$n) { $s = Format-Cut $s ($n - 1); $s + (' ' * [Math]::Max(1, $n - $s.Length)) }
+function Format-MonEventWho($e) {
+    switch ($e.src) { 'hook' { "$(if ($e.agent) { $e.agent } else { 'agent' }) $($e.branch)" } 'peer' { "$($e.origin)/$($e.session) ->" } 'job' { "job $(if ($e.job) { $e.job } else { $e.name }) from $($e.origin)" } default { [string]$e.src } }
+}
+function Format-MonEventWhat($e) {
+    $d = [string]$e.detail
+    switch ($e.src) {
+        'hook' { if ($e.kind -eq 'tool') { "$($e.name): $(Format-Cut $d 70)" } elseif ($e.kind -eq 'prompt') { 'asked: ' + (ConvertTo-Json -Compress (Format-Cut $d 70)) } else { "$($e.name)$(if ($d) { ': ' + (Format-Cut $d 60) })" } }
+        'peer' { "$($e.name)$(if ($d) { ' ' + (Format-Cut $d 50) })$(if ($null -ne $e.exit -and $e.exit -ne 0) { " (exit $($e.exit))" })$(if ([long]$e.dur_s -ge 5) { ' ' + (Format-MonAge $e.dur_s) })" }
+        'job' { "$($e.kind) $(if ($e.kind -eq 'step') { "$($e.name) " })$(Format-Cut $d 60)" }
+        default { "$($e.kind) $($e.name) $(Format-Cut $d 60)" }
+    }
+}
+function Format-MonEventLine($e) {
+    $q = { param($v) ConvertTo-Json -Compress ([string]$v) }
+    "event ts=$($e.ts) machine=$($e.machine) src=$($e.src) kind=$($e.kind) name=$(& $q $e.name)" + $(if ($e.agent) { " agent=$($e.agent)" }) + $(if ($e.origin) { " origin=$($e.origin)" }) +
+        $(if ($e.session) { " session=$($e.session)" }) + $(if ($e.project) { " project=$(& $q $e.project)" }) + $(if ($e.job) { " job=$($e.job)" }) + $(if ($null -ne $e.exit) { " exit=$($e.exit)" }) + " detail=$(& $q $e.detail)"
+}
+function Get-MonModel($Machines) {
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $ev = @($Machines | ForEach-Object { $_.events }); $seen = @{}; $uniq = foreach ($e in ($ev | Sort-Object { [long]$_.ts })) { $k = Get-EventKey $e; if (-not $seen.ContainsKey($k)) { $seen[$k] = 1; $e } }
+    [ordered]@{ now = $now
+        machines = @($Machines | ForEach-Object { [ordered]@{ name = $_.name; local = $_.local; up = $_.up; reason = $_.reason; os = $_.m.os; load = $_.m.load; cpu = $_.m.cpu_pct; ram_free = $_.m.ram_free_gb; ram_total = $_.m.ram_total_gb; jobs = $_.m.jobs_running; ac = $_.m.ac; battery = $_.m.battery_pct } })
+        sessions = @(foreach ($m in $Machines) { foreach ($s in $m.sessions) { $s.machine = $m.name; $s } })
+        connected = @(foreach ($m in $Machines) { foreach ($p in $m.presence) { if ($now - [long]$p.at -lt 180) { $p.machine = $m.name; $p } } })
+        jobs = @(@(foreach ($m in $Machines) { foreach ($j in $m.jobs) { $j.machine = $m.name; $j } }) | Sort-Object { $_.state -ne 'running' }, { -[long]$_.updated })
+        events = @($uniq | Select-Object -Last 200) }
+}
+function Format-MonModel($M, [int]$Feed, [string]$Hint) {
+    $now = $M.now
+    "agent-bridge monitor  $([DateTimeOffset]::FromUnixTimeSeconds($now).ToLocalTime().ToString('HH:mm:ss'))$Hint"
+    'MACHINES'
+    foreach ($mc in $M.machines) {   # (not $m: PowerShell's names ignore case, and $M is the model)
+        if ($mc.up) { "  $(Format-Pad $mc.name 15)$(Format-Pad $(if ($mc.os) { $mc.os } else { '?' }) 8)$(Format-Pad $(if ($mc.load) { $mc.load } else { '?' }) 6) cpu $($mc.cpu)%  ram $(if ($null -ne $mc.ram_free) { '{0:0.0}' -f [double]$mc.ram_free } else { '?' })/$(if ($null -ne $mc.ram_total) { '{0:0.0}' -f [double]$mc.ram_total } else { '?' }) GB$(if ([int]$mc.jobs -gt 0) { "  jobs $($mc.jobs)" })$(if ("$($mc.ac)" -eq '0') { "  on battery $($mc.battery)%" })$(if ($mc.local) { '  (this machine)' })" }
+        else { "  $(Format-Pad $mc.name 15)down    $(Format-Cut $mc.reason 90)" }
+    }
+    'AGENTS'
+    if (-not $M.sessions.Count) { '  (none yet: sessions show up here once the agent-bridge hooks run in them)' }
+    foreach ($s in ($M.sessions | Sort-Object machine, { -[long]$_.updated })) {
+        $what = if ($s.state -eq 'waiting') { Format-Cut $s.detail 50 } else { "$($s.tool)$(if ($s.detail) { ': ' + (Format-Cut $s.detail 40) })" }
+        "  $(Format-Pad "$($s.machine)/$($s.agent)" 23)$(Format-Pad "$(if ($s.branch) { $s.branch } else { '-' })@$(if ($s.project) { $s.project } else { '-' })" 31)$(Format-Pad $s.state 8)$what  $(Format-MonAge ($now - [long]$s.updated))$(if ($s.prompt) { '  ' + (ConvertTo-Json -Compress (Format-Cut $s.prompt 50)) })"
+    }
+    'CONNECTED'
+    if (-not $M.connected.Count) { '  (no other machine used one of these in the last 3 minutes)' }
+    foreach ($p in ($M.connected | Sort-Object machine, origin)) { "  $($p.machine) <- $($p.origin)/$($p.session)  $(if ($p.op -eq 'activity') { 'monitoring' } else { $p.op })  $(Format-MonAge ($now - [long]$p.at)) ago$(if ($p.project) { "  ($($p.project))" })" }
+    'JOBS'
+    if (-not $M.jobs.Count) { '  (none)' }
+    foreach ($j in $M.jobs) { "  $($j.origin) -> $($j.machine)  $($j.job)$(if ($j.project) { " ($($j.project))" })  $($j.state)$(if ($j.state -eq 'running' -and $j.step) { "  $($j.step)$(if ($j.steps) { " of $($j.steps)" })" })$(if ($null -ne $j.exit -and $j.state -ne 'running') { "  exit $($j.exit)" })  $(Format-MonAge ($now - $(if ($j.started) { [long]$j.started } else { [long]$j.updated })))" }
+    'FEED'
+    if (-not $M.events.Count) { '  (nothing yet)' }
+    foreach ($e in @($M.events | Select-Object -Last $Feed)) { "  $([DateTimeOffset]::FromUnixTimeSeconds([long]$e.ts).ToLocalTime().ToString('HH:mm:ss'))  $(Format-Pad $e.machine 13)$(Format-Pad (Format-MonEventWho $e) 29)$(Format-MonEventWhat $e)" }
+}
+
 # --- Options ---
 $Opt = @{ c = @(); preset = @(); expect = @(); f = $null; failfast = $false; step = ''; bg = $false; n = 40; follow = $false; timeout = 0
     apply = $false; force = $false; request = $false; kind = ''; subject = ''; replyto = ''; job = ''; branch = ''; json = $false; unread = $false
     to = ''; pull = $false; once = $false; new = $false; interval = 15; all = $false; set = $null; clear = $false; dryrun = $false; staledays = 7
     value = ''; lcov = ''; maxdrop = '2'; peer = ''; save = ''; priority = ''; due = ''; data = ''; attach = @(); thread = ''; out = ''; task = ''
     exit = ''; parent = ''; after = ''; state = ''; details = ''; mine = $false; theirs = $false; os = ''; needram = '0'; needdisk = '0'
-    allowbattery = $false; agent = $false }
+    allowbattery = $false; agent = $false; events = $false; since = '0' }
 $Pos = @()
 $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' = 'step'; '-f' = 'f'; '-n' = 'n'; '--timeout' = 'timeout'; '--kind' = 'kind'
     '--subject' = 'subject'; '--reply-to' = 'replyto'; '--job' = 'job'; '--branch' = 'branch'; '--to' = 'to'; '--interval' = 'interval'; '--set' = 'set'
     '--stale-days' = 'staledays'; '--value' = 'value'; '--lcov' = 'lcov'; '--max-drop' = 'maxdrop'; '--peer' = 'peer'; '--save' = 'save'
     '--priority' = 'priority'; '--due' = 'due'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--out' = 'out'; '--task' = 'task'
     '--exit' = 'exit'; '--parent' = 'parent'; '--after' = 'after'; '--state' = 'state'; '-d' = 'details'; '--details' = 'details'
-    '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk' }
+    '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since' }
 $flags = @{ '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
-    '--unread' = 'unread'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun'; '--quick' = 'quick' }
+    '--unread' = 'unread'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun'; '--quick' = 'quick'; '--events' = 'events'; '--quiet' = 'quiet' }
 $rc = 0
 try {
     for ($i = 0; $i -lt $ArgList.Count; $i++) {
@@ -949,6 +1043,77 @@ try {
             $w = Invoke-Pick -Quiet:$Opt.json
             if ($Opt.json) { ConvertTo-Json -InputObject @($script:PickRows) -Depth 4; break }
             if ($w) { $w } else { Say 'no peer fits right now'; $rc = 1 }
+        }
+        'activity' {   # (monitor's) one peer's activity journal, raw: MACHINE, SESSION, PRESENCE, JOB and EVENT lines
+            $script:LoadNoRepo = $true; Select-Peer
+            $rc = (Invoke-PeerOp activity ([ordered]@{ AB_SINCE = [string]$Opt.since }) 30).Code
+        }
+        'monitor' {
+            # Every machine at once: this one (its journal, read here) and every peer (or the one named). The first
+            # look covers the last hour; then only what's new is fetched. Default: the terminal view, redrawn every
+            # --interval seconds (q quits); --once draws it once, --json prints the model, --events one line per event.
+            $interval = if ([int]$Opt.interval -ne 15) { [int]$Opt.interval } else { 5 }
+            $names = if ($Peer -and $Peer -ne 'auto') { @($Peer) } else { @($Peers.Keys) }
+            $since = @{}; $evs = @{}; $start = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            foreach ($n in @('local') + $names) { $since[$n] = $start - 3600; $evs[$n] = [ordered]@{} }
+            $me = (Get-Process -Id $PID).Path
+            # This machine, as its own peer side would answer for it (no SSH)
+            $localScript = Join-Path $Tmp 'local-activity'
+            if ($OnWindows) {
+                [IO.File]::WriteAllText("$localScript.ps1", "`$AB_REPO = ''; `$AB_ORIGIN = $(QPs $Self); `$AB_PEER = $(QPs $Self); `$AB_SINCE = '__SINCE__'`n" +
+                    [IO.File]::ReadAllText("$Plugin/lib/activity/journal.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/peer/windows.ps1") + "`nInvoke-AbOp activity`n")
+            } else {
+                [IO.File]::WriteAllText("$localScript.sh", "AB_REPO=''`nAB_ORIGIN=$(QSh $Self)`nAB_PEER=$(QSh $Self)`nAB_SINCE=`"`$1`"`n" +
+                    ([IO.File]::ReadAllText("$Plugin/lib/activity/journal.sh") -replace "`r", '') + "`n" + ([IO.File]::ReadAllText("$Plugin/lib/peer/posix.sh") -replace "`r", '') + "`nab_op activity`n")
+            }
+            $fetch = {
+                $jobs = @(foreach ($n in $names) { Start-ThreadJob -ArgumentList $me, $PSCommandPath, $n, $since[$n] -ScriptBlock { param($exe, $cli, $n, $s)
+                    $err = [IO.Path]::GetTempFileName()
+                    $out = & $exe -NoProfile -File $cli $n activity --since $s 2> $err | Out-String
+                    [pscustomobject]@{ Name = $n; Out = $out; Err = ((Get-Content -LiteralPath $err -ErrorAction SilentlyContinue | Where-Object { $_ }) | Select-Object -Last 1); Code = $LASTEXITCODE }
+                    Remove-Item -LiteralPath $err -ErrorAction SilentlyContinue } })
+                $localOut = if ($OnWindows) { [IO.File]::WriteAllText("$localScript.run.ps1", ([IO.File]::ReadAllText("$localScript.ps1")).Replace('__SINCE__', [string]$since['local'])); & $me -NoProfile -NonInteractive -File "$localScript.run.ps1" 2>$null | Out-String }
+                    else { & bash "$localScript.sh" ([string]$since['local']) 2>$null | Out-String }
+                $res = @([pscustomobject]@{ Name = 'local'; Out = $localOut; Err = ''; Code = 0 }) + @($jobs | Receive-Job -Wait -AutoRemoveJob)
+                $machines = foreach ($r in $res) {
+                    $up = $r.Name -eq 'local' -or $r.Out -match '(?m)^NOW '
+                    $o = ConvertFrom-Activity $r.Out $(if ($r.Name -eq 'local') { $Self } else { $r.Name }) ($r.Name -eq 'local') $up $(if ($r.Err) { ([string]$r.Err) -replace '^agent-bridge: ', '' -replace '^ssh \S+ failed: ', '' } else { 'no answer' })
+                    # events accumulate (the fetch is only what's new); the newest event's time is the next fetch's start
+                    foreach ($e in $o.events) { $evs[$r.Name][(Get-EventKey $e)] = $e }
+                    while ($evs[$r.Name].Count -gt 600) { $evs[$r.Name].RemoveAt(0) }
+                    $o.events = @($evs[$r.Name].Values)
+                    if ($o.events.Count) { $since[$r.Name] = ([long](($o.events | Measure-Object -Property ts -Maximum).Maximum)) - 1 }
+                    [pscustomobject]$o
+                }
+                Get-MonModel @($machines)
+            }
+            if ($Opt.json) { ConvertTo-Json -InputObject (& $fetch) -Depth 8; break }
+            if ($Opt.events) {   # one line per new event, and per link change; for Monitor
+                $shown = @{}; $down = ''
+                while ($true) {
+                    $M = & $fetch
+                    $nd = (@($M.machines | Where-Object { -not $_.up } | ForEach-Object { "$($_.name): $($_.reason)" }) -join "`n")
+                    if ($nd -ne $down) { if ($nd) { $nd -split "`n" | ForEach-Object { "link down: $_" } } else { 'link up' }; $down = $nd }
+                    foreach ($e in $M.events) { $k = Get-EventKey $e; if (-not $shown.ContainsKey($k)) { $shown[$k] = 1; Remove-Ctl (Format-MonEventLine $e) } }
+                    if ($Opt.timeout -gt 0 -and [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $start -ge $Opt.timeout) { $rc = 124; break }
+                    if ($Opt.once) { break }
+                    Start-Sleep -Seconds $interval
+                }
+                break
+            }
+            $tty = -not [Console]::IsOutputRedirected -and -not $Opt.once -and -not [Console]::IsInputRedirected
+            while ($true) {
+                $M = & $fetch
+                $rows = if ($tty) { try { [Console]::WindowHeight } catch { 40 } } else { 40 }
+                $lines = @(Format-MonModel $M $(if ($rows -gt 30) { $rows - 22 } else { 8 }) $(if ($tty) { "   every ${interval}s, q quits" } else { '' }) | ForEach-Object { Remove-Ctl $_ })
+                if ($tty) { [Console]::Write("`e[H`e[2J"); [Console]::Write(($lines -join "`n") + "`n") } else { $lines }
+                if ($Opt.once) { break }
+                if ($tty) {
+                    $until = (Get-Date).AddSeconds($interval); $quit = $false
+                    while ((Get-Date) -lt $until) { if ([Console]::KeyAvailable) { $k = [Console]::ReadKey($true); if ($k.KeyChar -in 'q', 'Q') { $quit = $true; break } }; Start-Sleep -Milliseconds 100 }
+                    if ($quit) { break }
+                } else { Start-Sleep -Seconds $interval }
+            }
         }
         'ping' {
             if ($Opt.all) { & (Get-Process -Id $PID).Path -NoProfile -File $PSCommandPath peers; $rc = $LASTEXITCODE; break }
@@ -1408,12 +1573,15 @@ try {
             "Archived $n message(s)."
         }
         'watch' {
+            # --quiet (the plugin's monitor, in every session): nothing at all where there's nothing to watch: no peers,
+            # or "watch": {"auto": false} in the config
+            if ($Opt.quiet -and (-not $Peers.Count -or ($Cfg.watch -is [Collections.IDictionary] -and $Cfg.watch.auto -eq $false))) { break }
             Initialize-LocalBridge
             $start = Get-Date; $last = [datetime]::MinValue; $down = ''; $seen = @{}
             if ($Opt.new) { foreach ($f in Get-InboxFiles) { $seen[$f.BaseName] = 1 } }
             $foldLog = "$Bridge/folded.log"; $foldAt = if (Test-Path -LiteralPath $foldLog) { @([IO.File]::ReadAllLines($foldLog)).Count } else { 0 }
             $rejLog = "$Bridge/rejected.log"; $rejAt = if (Test-Path -LiteralPath $rejLog) { @([IO.File]::ReadAllLines($rejLog)).Count } else { 0 }
-            Say "watching $Bridge/inbox (and $(if ($Peer) { $Peer } else { 'every peer' })'s outbox every $($Opt.interval)s); one line per event"
+            if (-not $Opt.quiet) { Say "watching $Bridge/inbox (and $(if ($Peer) { $Peer } else { 'every peer' })'s outbox every $($Opt.interval)s); one line per event" }
             while ($true) {
                 if (((Get-Date) - $last).TotalSeconds -ge $Opt.interval) {
                     $last = Get-Date

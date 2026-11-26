@@ -9,6 +9,12 @@
 jd=$1
 . "$jd/job.env"
 echo $$ > "$jd/pid"
+# This machine's activity journal (the peer's journal functions, saved by job_start): the job's queue, steps and end
+[ ! -s "$jd/journal.sh" ] || . "$jd/journal.sh"
+# shellcheck disable=SC2034   # read by the journal's functions
+ABJ_MACHINE="$job_peer"
+jj() { if declare -F abj_job >/dev/null; then abj_job "$job_origin" "${job_project:-}" "$job_name" "$@" session "$job_session"; fi; return 0; }
+je() { if declare -F abj_add >/dev/null; then abj_add job "$@" origin "$job_origin" session "$job_session" project "${job_project:-}" job "$job_name"; fi; return 0; }
 if command -v caffeinate >/dev/null 2>&1; then caffeinate -i -w $$ >/dev/null 2>&1 & fi
 
 tag="[$job_peer job $job_name]"
@@ -84,7 +90,7 @@ if [[ ${job_max:-} =~ ^[1-9][0-9]*$ ]]; then
       if [ -n "$op" ] && ! kill -0 "$op" 2>/dev/null; then rm -rf "${sdir:?}/$i"; fi
     done
     [ -n "$slot" ] && break
-    [ -e "$jd/queued" ] || { touch "$jd/queued"; log "$tag queued: $job_max job(s) already run on $job_peer (max_jobs)"; }
+    [ -e "$jd/queued" ] || { touch "$jd/queued"; log "$tag queued: $job_max job(s) already run on $job_peer (max_jobs)"; jj queued steps "$nsteps"; je queued "$job_name" "waits for one of $job_max slots"; }
     [ -e "$jd/stopped" ] && exit 143
     sleep 5
   done
@@ -98,6 +104,7 @@ step_metrics() { # <step> <start epoch>: one "metrics" line for result.txt
 # "started" once it holds a slot (a queued job is not running yet)
 [ -z "${job_task:-}" ] || { tid="$(new_id)"; post "$tid" task "$job_peer job $job_name: started" "Job $job_name started on $job_peer ($nsteps step(s))." '{"event": "started", "pct": 0}' 0; push "$tid" & }
 start=$(date +%s); first=0; : > "$jd/result.txt"
+jj running steps "$nsteps" started "$start"; je started "$job_name" "$(paste -sd, - < "$jd/steps.txt")"
 while IFS= read -r s; do
   [ -n "$s" ] || continue
   if [ "$first" -ne 0 ] && [ "$job_fail_fast" = 1 ]; then
@@ -106,12 +113,14 @@ while IFS= read -r s; do
     echo "$line" >> "$jd/result.txt"; log "$tag $line"; continue
   fi
   sstart=$(date +%s); sample
+  jj running step "$s" steps "$nsteps" started "$start"
   "$job_shell" -l "$jd/step.sh" "$jd" "$jd/steps/$s.sh" < /dev/null 2>&1 | tee "$jd/steps/$s.log" >> "$jd/log.txt"
   code=${PIPESTATUS[0]}
   [ -e "$jd/stopped" ] && exit 143
   echo "$code" > "$jd/steps/$s.exit"
   line="step $s: exit $code$(awk -f "$jd/summary.awk" "$jd/steps/$s.log")"
   echo "$line" >> "$jd/result.txt"; log "$tag $line"
+  je step "$s" "${line#step "$s": }" exit "$code" dur_s "$(( $(date +%s) - sstart ))"
   step_metrics "$s" "$sstart" >> "$jd/result.txt"
   if [ "$code" -ne 0 ] && [ "$first" -eq 0 ]; then first=$code; fi
   si=$(( si + 1 ))
@@ -132,6 +141,8 @@ fi
 min=$(awk -v s=$(( $(date +%s) - start )) 'BEGIN { printf "%.1f", s / 60 }')
 log "$tag exit $first after $min min"
 echo "$first" > "$jd/exit"
+jj "$( [ "$first" -eq 0 ] && echo "done" || echo "failed" )" exit "$first" started "$start"
+je end "$job_name" "exit $first after $min min" exit "$first" dur_s "$(( $(date +%s) - start ))"
 [ "$job_bg" = 1 ] || [ -n "${job_task:-}" ] || exit "$first"
 
 # The done message for a background job (or, with a task, the task's last event)

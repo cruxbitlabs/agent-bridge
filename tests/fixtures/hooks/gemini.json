@@ -1,0 +1,1 @@
+{"session_id":"gm-1","cwd":"__CWD__","transcript_path":"/t","hook_event_name":"AfterTool","timestamp":"2026-11-25T10:00:00Z","tool_name":"write_file","tool_input":{"file_path":"__CWD__/src/app.ts","content":"secret stuff"},"tool_response":{}}

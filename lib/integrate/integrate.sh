@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
+# agent-bridge integrate: make agent-bridge usable from another agent CLI on this machine (macOS/Linux; the Windows
+# twin is integrate.ps1). The owner runs it: it changes that CLI's own files, and prints every one.
+#
+#   agent-bridge integrate <codex|antigravity|gemini|grok> [--dry-run]   set it up (again: it's idempotent)
+#   agent-bridge integrate <cli> --uninstall                             remove what it set up, nothing else
+#   agent-bridge integrate --status                                      what is set up, for every CLI
+#
+# For each CLI:
+# - the CLI on PATH: ~/.local/bin/agent-bridge, a link to this plugin's bin/agent-bridge;
+# - the agent-bridge skill (skills/agent-bridge), linked into the CLI's skills folder;
+# - one skill per slash command of the plugin (commands/*.md -> agent-bridge-<name>), only run when asked by name
+#   (legacy Gemini CLI: TOML commands in ~/.gemini/commands/agent-bridge/ instead, /agent-bridge:<name>);
+# - the activity hooks (lib/activity/hook.sh, for agent-bridge monitor), where the CLI's hook format is known:
+#   Codex (~/.codex/hooks.json; trust them in Codex's /hooks), Gemini CLI (~/.gemini/settings.json), Grok Build
+#   (~/.grok/hooks/agent-bridge.json; trust them with /hooks-trust). Antigravity's hook format isn't settled: none.
+# JSON files are merged (a backup of each, once, as <file>.agent-bridge.bak) and never replaced when they don't parse.
+set -eo pipefail
+here_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; plugin="$(cd "$here_dir/../.." && pwd)"
+jq="$(command -v jq || echo /usr/bin/jq)"; [ -x "$jq" ] || { echo "agent-bridge: jq is needed" >&2; exit 2; }
+die() { echo "agent-bridge: $*" >&2; exit 2; }
+shift || true   # "integrate"
+cli=""; mode=install
+while (( $# )); do case $1 in --dry-run) mode=dry ;; --uninstall) mode=uninstall ;; --status) mode=status ;; -*) die "integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status" ;; *) cli=$1 ;; esac; shift; done
+H="$HOME"
+skills_dir() { case $1 in codex) echo "$H/.agents/skills" ;; antigravity) echo "$H/.gemini/config/skills" ;; gemini) echo "$H/.gemini/skills" ;; grok) echo "$H/.grok/skills" ;; esac; }
+hook_file() { case $1 in codex) echo "$H/.codex/hooks.json" ;; gemini) echo "$H/.gemini/settings.json" ;; grok) echo "$H/.grok/hooks/agent-bridge.json" ;; esac; }
+MARK=".agent-bridge-integrate"   # in each folder this made, so --uninstall removes only those
+did() { if [ "$mode" = dry ]; then echo "would: $*"; else echo "$*"; fi; }
+run() { [ "$mode" = dry ] || "$@"; }
+backup_once() { [ -f "$1" ] && [ ! -f "$1.agent-bridge.bak" ] && run cp -p "$1" "$1.agent-bridge.bak"; true; }
+
+# The hook entries for a CLI, as {"hooks": {<event>: [...]}}: each calls this plugin's hook with --agent <cli>
+hook_cmd() { printf '"%s/bin/agent-bridge" hook %s --agent %s' "$plugin" "$1" "$2"; }
+hooks_json() {
+  local c=$1
+  case $c in
+    codex) "$jq" -n --arg t "$(hook_cmd tool codex)" '{hooks: {PostToolUse: [{matcher: "*", hooks: [{type: "command", command: $t}]}]}}' ;;
+    gemini) "$jq" -n --arg t "$(hook_cmd tool gemini)" --arg s "$(hook_cmd session-start gemini)" --arg e "$(hook_cmd session-end gemini)" \
+      '{hooks: {AfterTool: [{matcher: "*", hooks: [{type: "command", command: $t}]}], SessionStart: [{hooks: [{type: "command", command: $s}]}], SessionEnd: [{hooks: [{type: "command", command: $e}]}]}}' ;;
+    grok) "$jq" -n --arg t "$(hook_cmd tool grok)" --arg p "$(hook_cmd prompt grok)" --arg s "$(hook_cmd stop grok)" \
+      '{hooks: {PostToolUse: [{matcher: "*", hooks: [{type: "command", command: $t}]}], UserPromptSubmit: [{hooks: [{type: "command", command: $p}]}], Stop: [{hooks: [{type: "command", command: $s}]}]}}' ;;
+  esac
+}
+# Drop our entries from a hooks object (any command that runs an agent-bridge hook), keeping everything else
+STRIP_JQ='if (.hooks | type) == "object" then .hooks |= with_entries(.value |= (if type == "array" then map(if (.hooks | type) == "array" then .hooks |= map(select((.command // "") | test("agent-bridge\"? hook ") | not)) else . end) | map(select((.hooks | type) != "array" or (.hooks | length) > 0)) else . end)) | .hooks |= with_entries(select((.value | type) != "array" or (.value | length) > 0)) else . end'
+
+# One skill per slash command: the command's text, its $ARGUMENTS as the user's request
+command_skill() { # <commands/x.md> <out dir>
+  local f=$1 out=$2 n desc body
+  n="$(basename "$f" .md)"
+  desc="$(sed -n '2,/^---$/s/^description: //p' "$f" | head -1)"
+  body="$(awk 'NR == 1 && /^---$/ { fm = 1; next } fm && /^---$/ { fm = 0; next } !fm' "$f" \
+    | sed -e 's/`\$ARGUMENTS` (the user'"'"'s request[^)]*)/the user'"'"'s request (what they wrote after the command)/g' -e 's/`\$ARGUMENTS`/the user'"'"'s request (what they wrote after the command)/g' -e 's/\$ARGUMENTS/<the user'"'"'s request>/g')"
+  mkdir -p "$out/agent-bridge-$n"; : > "$out/agent-bridge-$n/$MARK"
+  { printf -- '---\nname: agent-bridge-%s\ndescription: %s (agent-bridge)\ndisable-model-invocation: true\n---\n\n' "$n" "$desc"
+    printf '%s\n' "$body"; } > "$out/agent-bridge-$n/SKILL.md"
+}
+gemini_toml() { # <commands/x.md> <out dir>: a legacy Gemini CLI command, /agent-bridge:<name>
+  local f=$1 out=$2 n desc body
+  n="$(basename "$f" .md)"
+  desc="$(sed -n '2,/^---$/s/^description: //p' "$f" | head -1)"
+  body="$(awk 'NR == 1 && /^---$/ { fm = 1; next } fm && /^---$/ { fm = 0; next } !fm' "$f" | sed -e 's/`\$ARGUMENTS`/`{{args}}`/g' -e 's/\$ARGUMENTS/{{args}}/g')"
+  mkdir -p "$out"
+  { printf 'description = %s\nprompt = """\n' "$("$jq" -Rn --arg d "$desc" '$d')"
+    printf '%s\n' "$body" | sed 's/"""/\\"\\"\\"/g'; printf '"""\n'; } > "$out/$n.toml"
+}
+
+status_of() {
+  local c=$1 sd hf
+  sd="$(skills_dir "$c")"; hf="$(hook_file "$c")"
+  printf '%-12s skill: %s  commands: %s  hooks: %s\n' "$c" \
+    "$( [ -e "$sd/agent-bridge" ] && echo "yes ($sd/agent-bridge$( [ -L "$sd/agent-bridge" ] && [ "$(readlink "$sd/agent-bridge")" != "$plugin/skills/agent-bridge" ] && echo ', points elsewhere: run integrate again'))" || echo no)" \
+    "$(n=0; for d in "$sd"/agent-bridge-*/; do [ -f "$d$MARK" ] && n=$((n + 1)); done; [ "$c" = gemini ] && [ -d "$H/.gemini/commands/agent-bridge" ] && n="$n + toml"; echo "$n")" \
+    "$( if [ -z "$hf" ]; then echo 'none (format not settled)'; elif [ -f "$hf" ] && grep -qF "$plugin/bin/agent-bridge" "$hf" 2>/dev/null; then echo "yes ($hf)"; elif [ -f "$hf" ] && grep -q 'agent-bridge.\{0,2\} hook ' "$hf" 2>/dev/null; then echo "yes, but for another copy of the plugin: run integrate again"; else echo no; fi)"
+}
+if [ "$mode" = status ]; then
+  echo "agent-bridge on PATH: $(command -v agent-bridge || echo "no (~/.local/bin/agent-bridge after integrate)")"
+  for c in codex antigravity gemini grok; do status_of "$c"; done; exit 0
+fi
+case $cli in codex|antigravity|gemini|grok) ;; *) die "integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status" ;; esac
+sd="$(skills_dir "$cli")"; hf="$(hook_file "$cli")"
+
+if [ "$mode" = uninstall ]; then
+  [ -L "$sd/agent-bridge" ] && { did "remove $sd/agent-bridge"; run rm -f "$sd/agent-bridge"; }
+  for d in "$sd"/agent-bridge-*/; do [ -f "$d$MARK" ] && { did "remove ${d%/}"; run rm -rf "${d%/}"; }; done
+  [ "$cli" != gemini ] || [ ! -d "$H/.gemini/commands/agent-bridge" ] || { did "remove $H/.gemini/commands/agent-bridge"; run rm -rf "$H/.gemini/commands/agent-bridge"; }
+  if [ -n "$hf" ] && [ -f "$hf" ]; then
+    if [ "$cli" = grok ]; then did "remove $hf"; run rm -f "$hf"
+    elif "$jq" -e . "$hf" >/dev/null 2>&1; then did "remove agent-bridge's hooks from $hf"; [ "$mode" = dry ] || { "$jq" "$STRIP_JQ" "$hf" > "$hf.tmp-$$" && cat "$hf.tmp-$$" > "$hf" && rm -f "$hf.tmp-$$"; }; fi
+  fi
+  echo "(~/.local/bin/agent-bridge stays: other CLIs may use it; remove it by hand when none does)"
+  exit 0
+fi
+
+# 1. On PATH
+lb="$H/.local/bin"
+if [ "$(readlink "$lb/agent-bridge" 2>/dev/null)" != "$plugin/bin/agent-bridge" ]; then
+  [ ! -e "$lb/agent-bridge" ] || [ -L "$lb/agent-bridge" ] || die "$lb/agent-bridge exists and isn't a link: move it away first"
+  did "link $lb/agent-bridge -> $plugin/bin/agent-bridge"; run mkdir -p "$lb"; run ln -sfn "$plugin/bin/agent-bridge" "$lb/agent-bridge"
+fi
+case ":$PATH:" in *":$lb:"*) ;; *) echo "note: $lb isn't on your PATH: add it in your shell's profile (export PATH=\"\$HOME/.local/bin:\$PATH\")" ;; esac
+# 2. The skill
+if [ "$(readlink "$sd/agent-bridge" 2>/dev/null)" != "$plugin/skills/agent-bridge" ]; then
+  [ ! -e "$sd/agent-bridge" ] || [ -L "$sd/agent-bridge" ] || die "$sd/agent-bridge exists and isn't a link: move it away first"
+  did "link $sd/agent-bridge -> $plugin/skills/agent-bridge"; run mkdir -p "$sd"; run ln -sfn "$plugin/skills/agent-bridge" "$sd/agent-bridge"
+fi
+# 3. The slash commands
+if [ "$cli" = gemini ]; then
+  did "write $H/.gemini/commands/agent-bridge/*.toml (/agent-bridge:<name>)"
+  [ "$mode" = dry ] || { rm -rf "$H/.gemini/commands/agent-bridge"; for f in "$plugin"/commands/*.md; do gemini_toml "$f" "$H/.gemini/commands/agent-bridge"; done; }
+else
+  did "write $sd/agent-bridge-<command>/SKILL.md for $(cd "$plugin/commands" && ls *.md | sed 's/\.md$//' | paste -sd, -)"
+  [ "$mode" = dry ] || { for d in "$sd"/agent-bridge-*/; do [ -f "$d$MARK" ] && rm -rf "${d%/}"; done; for f in "$plugin"/commands/*.md; do command_skill "$f" "$sd"; done; }
+fi
+# 4. The activity hooks
+if [ -z "$hf" ]; then echo "hooks: none for $cli (its hook format isn't settled yet); agent-bridge monitor shows what it does on peers, not its tool calls"
+else
+  new="$(hooks_json "$cli")"
+  if [ -f "$hf" ]; then
+    "$jq" -e 'type == "object"' "$hf" >/dev/null 2>&1 || die "$hf isn't a JSON object: not touching it (fix it, or add the hooks by hand: $(printf '%s' "$new" | "$jq" -c .))"
+    backup_once "$hf"
+  fi
+  did "add agent-bridge's activity hooks to $hf"
+  if [ "$mode" != dry ]; then
+    mkdir -p "$(dirname "$hf")"
+    { [ -f "$hf" ] && cat "$hf" || echo '{}'; } | "$jq" --argjson n "$new" "$STRIP_JQ | .hooks = ((.hooks // {}) as \$h | \$n.hooks | to_entries | reduce .[] as \$e (\$h; .[\$e.key] = ((.[\$e.key] // []) + \$e.value)))" > "$hf.tmp-$$"
+    cat "$hf.tmp-$$" > "$hf" && rm -f "$hf.tmp-$$"   # (through a symlink a dotfiles manager made, not over it)
+  fi
+  case $cli in codex) echo "next: trust them in Codex (/hooks)" ;; grok) echo "next: trust them in Grok (/hooks-trust)" ;; esac
+fi
+[ "$cli" != codex ] || echo "note: Codex's default sandbox has no network: let agent-bridge run outside it when Codex asks (or allow network in its config); that's the owner's choice"
+echo "Done: start $cli in a project and ask it to run \`agent-bridge peers\`."

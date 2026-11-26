@@ -24,10 +24,12 @@ $Repo = ($AB_REPO -replace '\\', '/').TrimEnd('/')
 $Bridge = "$Repo/.claude/agent-bridge"
 $Pfx = $AB_ORIGIN
 $Name = $AB_NAME
+$script:AbjMachine = $AB_PEER   # this machine, in its activity journal (lib/activity/journal.ps1 comes ahead of this file)
+$ProjName = if ($Repo) { Split-Path -Leaf $Repo } else { '' }
 $Pwsh = (Get-Process -Id $PID).Path
 $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
 
-function Fail([string]$Message, [int]$Code = 2) { [Console]::Error.WriteLine("peer ${AB_PEER}: $Message"); exit $Code }
+function Fail([string]$Message, [int]$Code = 2) { [Console]::Error.WriteLine("peer ${AB_PEER}: $Message"); $script:AbExit = $Code; exit $Code }
 function Get-Unb64([string]$s) { if (-not $s) { return '' }; [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)) }
 function Initialize-Bridge {
     foreach ($d in 'jobs', 'inbox', 'read', 'archive', 'outbox', 'sent', 'status', 'bundles') {
@@ -259,7 +261,7 @@ function Op-JobStart {
     $job = [ordered]@{ name = $Name; origin = $Pfx; peer = $AB_PEER; wt = $wt; build = (Get-BuildDir $Name); bridge = $Bridge
         bg = ($AB_BG -eq '1'); session = $AB_SESSION; reply_to = $AB_REPLY_TO; fail_fast = ($AB_FAIL_FAST -eq '1'); task = $AB_TASK; max_jobs = $AB_MAX_JOBS
         back_ssh = $AB_BACK_SSH; back_recv = $AB_BACK_RECV; steps = @($steps | ForEach-Object Id); env = $envMap
-        cargo_target = ($AB_CARGO_TARGET -ne '0'); jobs = $AB_JOBS; started = (Get-Date -Format o)
+        cargo_target = ($AB_CARGO_TARGET -ne '0'); jobs = $AB_JOBS; started = (Get-Date -Format o); project = $ProjName
         expect = @((Get-Unb64 $AB_EXPECT_B64) -split "`n" | Where-Object { $_ }) }
     [IO.File]::WriteAllText("$jd/job.json", ($job | ConvertTo-Json -Depth 4))
     [IO.File]::WriteAllText("$jd/origin", $Pfx)
@@ -267,6 +269,7 @@ function Op-JobStart {
     [IO.File]::WriteAllText("$jd/runner.ps1", (Get-Unb64 $AB_F_RUNNER))
     [IO.File]::WriteAllText("$jd/step.ps1", (Get-Unb64 $AB_F_STEP))
     [IO.File]::WriteAllText("$jd/summary.ps1", (Get-Unb64 $AB_F_SUMMARY))
+    [IO.File]::WriteAllText("$jd/journal.ps1", (Get-Unb64 $AB_F_JOURNAL))   # the runner writes the job's progress into this machine's journal
     [IO.File]::WriteAllText("$jd/log.txt", '')
     [IO.File]::WriteAllText("$jd/started", (Get-Date -Format o))
     $procId = Start-Detached "`"$Pwsh`" -NoProfile -NonInteractive -File `"$jdWin\runner.ps1`"" $jdWin
@@ -515,6 +518,7 @@ function Op-Stop {
     if (Test-JobProcess $jd) { taskkill /PID $jp /T /F 2>&1 | Out-Null }
     [IO.File]::WriteAllText("$jd/exit", '143')
     [IO.File]::AppendAllText("$jd/log.txt", "[$AB_PEER job $Name] stopped by agent-bridge stop at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`n")
+    if (Get-Command Set-AbjJob -ErrorAction SilentlyContinue) { Set-AbjJob $Pfx $ProjName $Name 'stopped' @{ exit = 143 } }
     # A stopped job that works for a task: its task fails (exit 143), so the creator's task wait ends
     try {
         $job = [IO.File]::ReadAllText("$jd/job.json") | ConvertFrom-Json
@@ -660,6 +664,12 @@ function Op-Confirm {
 }
 
 # The link answers: who and what this machine is, and how busy, cheaply (no repo needed)
+# What this machine's monitor shows, for another machine's `agent-bridge monitor` (no repo needed): the machine, then
+# journal.ps1's snapshot: its agent sessions, the machines using it, its jobs, and the events after AB_SINCE
+function Op-Activity {
+    'MACHINE ' + ((Get-MachineLine) -join ' ')
+    if (Get-Command Get-AbjSnapshot -ErrorAction SilentlyContinue) { Get-AbjSnapshot ([long]$(if ("$AB_SINCE" -match '^\d+$') { $AB_SINCE } else { 0 })) } else { "NOW $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" }
+}
 function Op-Ping {
     $load = try { (Get-CimInstance Win32_Processor -ErrorAction Stop | Measure-Object -Property LoadPercentage -Average).Average } catch { $null }
     $cores = [Environment]::ProcessorCount
@@ -703,13 +713,36 @@ function Op-LocateRepo {
     $global:LASTEXITCODE = 0
 }
 
+# What another machine does here goes into this machine's activity journal, for the owner's monitor here: who, which
+# project, which operation, a short detail and how it ended (one event when it ends; the exit code when the
+# operation returns or fails, not when it exits by itself). Looking around (ping, status, logs, the mailbox...) only
+# marks that machine as connected.
+function Get-OpDetail([string]$Op) {
+    switch ($Op) {
+        'run' { Get-AbjShort (Get-Unb64 $AB_USER_B64) 120 }
+        'job_start' { $j = try { [IO.File]::ReadAllText("$(Get-JobDir $Name)/job.json") | ConvertFrom-Json } catch { $null }; "$(@($j.steps) -join ',')$(if ($AB_BG -eq '1') { ' (background)' })" }
+        'sync' { if ($AB_SHA) { $AB_SHA.Substring(0, [Math]::Min(12, $AB_SHA.Length)) } }
+        'checkout_update' { "$AB_BRANCH at $(if ($AB_SHA) { $AB_SHA.Substring(0, [Math]::Min(12, $AB_SHA.Length)) })" }
+        'remove' { $AB_NAMES }
+        'sweep' { if ($AB_APPLY -eq '1') { 'applied' } else { 'dry run' } }
+    }
+}
 function Invoke-AbOp([string]$Op) {
     $map = @{ check = 'Op-Check'; doctor = 'Op-Doctor'; status = 'Op-Status'; sync_prep = 'Op-SyncPrep'; sync = 'Op-Sync'
         checkout_prep = 'Op-CheckoutPrep'; checkout_update = 'Op-CheckoutUpdate'
         job_start = 'Op-JobStart'; logs = 'Op-Logs'; wait = 'Op-Wait'; stop = 'Op-Stop'; ls = 'Op-Ls'; fetch_prep = 'Op-FetchPrep'
         rm_bundles = 'Op-RmBundles'; remove = 'Op-Remove'; locate = 'Op-Locate'; result = 'Op-Result'; clean_scan = 'Op-CleanScan'; sweep = 'Op-Sweep'; run = 'Op-Run'
-        exchange = 'Op-Exchange'; confirm = 'Op-Confirm'; ping = 'Op-Ping'; locate_repo = 'Op-LocateRepo' }
+        exchange = 'Op-Exchange'; confirm = 'Op-Confirm'; ping = 'Op-Ping'; locate_repo = 'Op-LocateRepo'; activity = 'Op-Activity' }
     if (-not $map.ContainsKey($Op)) { Fail "unknown operation '$Op' (client and peer versions differ?)" }
-    & $map[$Op]
+    $journal = [bool](Get-Command Add-AbjEvent -ErrorAction SilentlyContinue) -and $Pfx -ne $AB_PEER   # (a machine's own monitor reading itself: nothing)
+    $quiet = $Op -in 'ping', 'exchange', 'confirm', 'status', 'activity', 'logs', 'wait', 'ls', 'result', 'locate', 'clean_scan', 'rm_bundles', 'sync_prep', 'checkout_prep', 'fetch_prep', 'check', 'doctor', 'locate_repo'
+    if ($journal) { Set-AbjPresence $Pfx $AB_SESSION $Op $ProjName }
+    $t0 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $script:AbExit = $null
+    try { & $map[$Op]; $script:AbExit = [int]$LASTEXITCODE }
+    finally {
+        if ($journal -and -not $quiet) {
+            Add-AbjEvent 'peer' 'op' $Op ([string](Get-OpDetail $Op)) @{ origin = $Pfx; session = $AB_SESSION; project = $ProjName; job = $Name; exit = $script:AbExit; dur_s = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $t0) }
+        }
+    }
     exit ([int]$LASTEXITCODE)
 }

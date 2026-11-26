@@ -1,0 +1,1 @@
+{"session_id":"cl-1","transcript_path":"/x.jsonl","cwd":"__CWD__","permission_mode":"default","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"cargo test --token=ghp_ABCDEFGHIJKLMNOPQRSTUVWX123\necho second line","description":"run tests"},"tool_use_id":"t1"}

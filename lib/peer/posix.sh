@@ -29,6 +29,8 @@ bridge="$repo/.claude/agent-bridge"
 pfx="$AB_ORIGIN"
 name="${AB_NAME:-}"
 os="$(uname -s)"
+# shellcheck disable=SC2034   # read by the journal's functions (lib/activity/journal.sh comes ahead of this file)
+ABJ_MACHINE="${AB_PEER:-?}"   # this machine, in its activity journal
 
 # The login shell's PATH (cargo, node and the rest), without running its interactive startup files
 ab_login_shell() {
@@ -157,7 +159,7 @@ ab_machine_line() {
       END { printf "ram_total=%.1f ram_free=%.1f fp=%d swap=%.1f", t / 1048576, a / 1048576, (t ? 100 * a / t : 0), (st - sf) / 1048576 }' /proc/meminfo)"
     hn="$(hostname -s 2>/dev/null || hostname)"
   fi
-  disk="$(df -Pk "$repo" | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
+  disk="$(df -Pk "${repo:-$HOME}" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
   for n in $(ab_job_names); do [ "$(ab_state "$n")" = running ] && running=$((running + 1)); done
   for f in "$bridge"/outbox/*/*.json; do out=$((out + 1)); done
   local rustc; rustc="$(ab_count rustc)"
@@ -184,7 +186,8 @@ ab_machine_line() {
     read -r gu gmu gmt <<< "$(nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | awk -F', *' '{ printf "%d %.1f %.1f", $1, $2 / 1024, $3 / 1024 }')"
     [ -n "$gu" ] || { gu=-; gmu=-; gmt=-; }
   fi
-  bfree="$(mkdir -p "$(bd_root)" 2>/dev/null; df -Pk "$(bd_root)" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
+  if [ -n "$repo" ] || [ -n "${AB_BUILD_ROOT:-}" ]; then bfree="$(mkdir -p "$(bd_root)" 2>/dev/null; df -Pk "$(bd_root)" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
+  else bfree=""; fi   # (no repo: activity, ping; nothing is made under /)
   if [ "${cpu:-0}" -ge 70 ] || [ "${fp:-100}" -lt 15 ]; then load=heavy; elif [ "${cpu:-0}" -ge 20 ] || [ "$rustc" -gt 0 ]; then load=busy; else load=idle; fi
   # The smoke test's fake peers are this machine: its own load and power must not decide what pick does there
   # (only an environment variable of a local run: nothing over SSH sets it)
@@ -263,7 +266,10 @@ op_job_start() {
     ab_q job_bridge "$bridge"; ab_q job_bg "$AB_BG"; ab_q job_session "$AB_SESSION"; ab_q job_reply_to "${AB_REPLY_TO:-}"
     ab_q job_fail_fast "$AB_FAIL_FAST"; ab_q job_shell "$(ab_login_shell)"; ab_q job_back_ssh "${AB_BACK_SSH:-}"
     ab_q job_back_recv "${AB_BACK_RECV:-}"; ab_q job_task "${AB_TASK:-}"; ab_q job_max "${AB_MAX_JOBS:-}"
+    ab_q job_project "${repo##*/}"
   } > "$jd/job.env"
+  # The runner writes the job's progress into this machine's activity journal with the same functions
+  declare -f abj_dir abj_str abj_redact abj_short abj_today abj_add abj_job > "$jd/journal.sh" 2>/dev/null || : > "$jd/journal.sh"
   {
     printf 'export AGENT_BRIDGE_JOB=%q AGENT_BRIDGE_BUILD_DIR=%q\n' "bridge-$pfx-$name" "$(bd_of "$name")"
     [ "${AB_CARGO_TARGET:-1}" = 1 ] && printf 'export CARGO_TARGET_DIR=%q\n' "$(bd_of "$name")"
@@ -526,6 +532,7 @@ op_stop() {
   kill -TERM $pids 2>/dev/null; sleep 2; kill -KILL $pids 2>/dev/null
   echo 143 > "$jd/exit"
   echo "[$AB_PEER job $name] stopped by agent-bridge stop at $(date '+%Y-%m-%d %H:%M:%S')" >> "$jd/log.txt"
+  if declare -F abj_job >/dev/null; then abj_job "$pfx" "${repo##*/}" "$name" stopped exit 143; fi
   ab_stop_event "$jd"
   echo "Stopped job '$name' and its processes."
 }
@@ -677,6 +684,14 @@ op_confirm() {
   return 0
 }
 
+# What this machine's monitor shows, for another machine's `agent-bridge monitor` (no repo needed): the machine (a
+# quick look, no CPU sampling), then journal.sh's snapshot: its agent sessions, the machines using it, its jobs, and
+# the events after AB_SINCE
+op_activity() {
+  printf 'MACHINE '; AB_QUICK=1 ab_machine_line
+  if declare -F abj_snapshot >/dev/null; then abj_snapshot "${AB_SINCE:-0}"; else echo "NOW $(date +%s)"; fi
+}
+
 # The link answers: who and what this machine is, and how busy, cheaply (no repo needed)
 op_ping() {
   local up=0 load cores
@@ -717,10 +732,35 @@ op_locate_repo() {
   return 0
 }
 
+# What another machine does here goes into this machine's activity journal, for the owner's monitor here: who, which
+# project, which operation, a short detail and how it ended (one event when it ends). Looking around (ping, status,
+# logs, the mailbox...) only marks that machine as connected.
+ab_op_detail() {
+  case $1 in
+    run) abj_short "$(ab_unb64 "${AB_USER_B64:-}")" 120 ;;
+    job_start) printf '%s%s' "$(paste -sd, - < "$(jd_of "$name")/steps.txt" 2>/dev/null)" "$( [ "${AB_BG:-0}" = 1 ] && echo ' (background)')" ;;
+    sync) printf '%s' "${AB_SHA:0:12}" ;;
+    checkout_update) printf '%s at %s' "${AB_BRANCH:-}" "${AB_SHA:0:12}" ;;
+    remove) printf '%s' "${AB_NAMES:-}" ;;
+    sweep) if [ "${AB_APPLY:-0}" = 1 ]; then echo applied; else echo "dry run"; fi ;;
+  esac
+}
+ab_op_end() {
+  local rc=$1
+  abj_add peer op "$AB_OP" "$(ab_op_detail "$AB_OP" 2>/dev/null)" origin "$pfx" session "${AB_SESSION:-}" project "${repo##*/}" \
+    job "$name" exit "$rc" dur_s "$(( $(date +%s) - AB_OP_T0 ))"
+}
 ab_op() {
   case $1 in
-    check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm|ping|locate_repo)
-      "op_$1" ;;
+    check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm|ping|locate_repo|activity) ;;
     *) ab_fail "unknown operation '$1' (client and peer versions differ?)" ;;
   esac
+  if declare -F abj_add >/dev/null && [ "$pfx" != "${AB_PEER:-}" ]; then   # (a machine's own monitor reading itself: nothing)
+    abj_presence "$pfx" "${AB_SESSION:-}" "$1" "${repo##*/}"
+    case $1 in
+      ping|exchange|confirm|status|activity|logs|wait|ls|result|locate|clean_scan|rm_bundles|sync_prep|checkout_prep|fetch_prep|check|doctor|locate_repo) ;;
+      *) AB_OP=$1; AB_OP_T0=$(date +%s); trap 'ab_op_end $?' EXIT ;;
+    esac
+  fi
+  "op_$1"
 }
