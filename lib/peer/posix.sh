@@ -30,6 +30,8 @@ bridge="$repo/.claude/agent-bridge"   # job logs, bundles in transit, build fold
 # isn't there, so nothing is read or made)
 mail="$(git -C "$repo" rev-parse --git-common-dir 2>/dev/null)"
 case $mail in "") mail="$repo/.git/agent-bridge-mail" ;; /*) mail="${mail%/}/agent-bridge-mail" ;; *) mail="$repo/${mail%/}/agent-bridge-mail" ;; esac
+# Mail that isn't about a project (the client's --machine): this machine's own mailbox, in the user's state folder
+[ -z "${AB_MACHINE:-}" ] || mail="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/mail"
 pfx="$AB_ORIGIN"
 name="${AB_NAME:-}"
 os="$(uname -s)"
@@ -68,6 +70,10 @@ ab_mail_move_old() {
   return 0
 }
 ab_init() {
+  if [ -n "${AB_MACHINE:-}" ]; then
+    mkdir -p "$mail/"inbox "$mail/"read "$mail/"archive "$mail/"outbox "$mail/"sent "$mail/"status || ab_fail "can't create $mail"
+    return 0
+  fi
   mkdir -p "$bridge/jobs" "$bridge/bundles" || ab_fail "can't create $bridge"
   if [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; then
     mkdir -p "$mail/"inbox "$mail/"read "$mail/"archive "$mail/"outbox "$mail/"sent "$mail/"status || ab_fail "can't create $mail"
@@ -705,11 +711,11 @@ ab_live() {
   declare -F abj_dir >/dev/null || return 0
   local f now; now=$(date +%s); echo LIVELIST
   for f in "$(abj_dir)"/sessions/*.json; do
-    awk -v now="$now" -v p="${repo##*/}" '
+    awk -v now="$now" -v p="$( [ -n "${AB_MACHINE:-}" ] || printf '%s' "${repo##*/}")" -v all="${AB_MACHINE:-}" '
       function val(k,   r) { if (match($0, "\"" k "\":\"[^\"]*\"")) return substr($0, RSTART + length(k) + 4, RLENGTH - length(k) - 5); return "" }
       { if ($0 ~ /"state":"ended"/) next
         u = 0; if (match($0, /"updated":[0-9]+/)) u = substr($0, RSTART + 10, RLENGTH - 10) + 0
-        if (now - u >= 86400 || val("project") != p) next
+        if (now - u >= 86400 || (all == "" && val("project") != p)) next   # (the machine's mailbox: every project's sessions)
         n = val("name"); if (n == "") n = val("branch"); i = val("session")
         if (n !~ /^[A-Za-z0-9._\/-]+$/) n = "-"
         if (i !~ /^[A-Za-z0-9._-]+$/) next
@@ -719,7 +725,7 @@ ab_live() {
 }
 op_exchange() {
   # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
-  if ! { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; }; then echo NOREPO; return 0; fi
+  if [ -z "${AB_MACHINE:-}" ] && ! { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; }; then echo NOREPO; return 0; fi
   ab_init
   ab_live
   local id b64 out="$mail/outbox/$pfx" f b
@@ -825,7 +831,7 @@ ab_op() {
     check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm|ping|locate_repo|activity) ;;
     *) ab_fail "unknown operation '$1' (client and peer versions differ?)" ;;
   esac
-  case $1 in ping|locate_repo|activity|doctor) ;; *) ! ab_tracked || ab_fail "$AB_TRACKED" ;; esac   # (doctor says it as a FAIL line)
+  case $1 in ping|locate_repo|activity|doctor) ;; *) [ -n "${AB_MACHINE:-}" ] || ! ab_tracked || ab_fail "$AB_TRACKED" ;; esac   # (doctor says it as a FAIL line)
   if declare -F abj_add >/dev/null && [ "$pfx" != "${AB_PEER:-}" ]; then   # (a machine's own monitor reading itself: nothing)
     abj_presence "$pfx" "${AB_SESSION:-}" "$1" "${repo##*/}"
     case $1 in

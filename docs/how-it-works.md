@@ -79,7 +79,7 @@ host name, addresses and public keys. Pairing itself is commit-then-reveal over 
 | `skills/agent-bridge/` | The skill: how an agent uses agent-bridge, its rules, and references loaded when needed. |
 | `commands/` | The `/agent-bridge:*` slash commands, each a short guide for the agent. |
 | `hooks/hooks.json` | Claude Code hooks for the activity journal (asynchronous), and one at a session's start that says how many unread messages wait. |
-| `monitors/monitors.json` | Claude Code's monitor: `watch --new --quiet`, which delivers messages into the session. |
+| `monitors/monitors.json` | Claude Code's monitors: `watch --new --quiet`, which delivers the project's messages into the session, and the same with `--machine` for mail that isn't about a project. |
 
 ## Compared with Claude Code's Remote Control
 
@@ -96,7 +96,7 @@ November 2026):
 | Path | Anthropic's servers; the transcript is stored there while connected | Machine to machine over SSH; nothing leaves the LAN |
 | Who can use it | Pro, Max, Ultra, Team, Enterprise; not API keys, Bedrock, Vertex, Foundry, ZDR or HIPAA | Anyone: it doesn't touch the model provider |
 | Whose sessions | Your own account's, Claude Code only | Any paired machines, a teammate's included (`pair --messages-only`: messages and tasks, no shell); Claude Code, Codex, Gemini, Grok |
-| Addressing | A live session by name, listed as busy, idle or offline | A session by name or id, or `any`, within one project; `sessions` lists who is live (working, waiting for approval, idle), for every agent CLI |
+| Addressing | A live session by name, listed as busy, idle or offline | A session by name or id, or `any`, within one project or machine to machine (`--machine`); `sessions` lists who is live (working, waiting for approval, idle), for every agent CLI |
 | Receiver offline | Queued until that machine reconnects | Kept on disk in the outbox; goes with the next exchange |
 | Content | Plain text | Text, a JSON object, attachments with checksums, threads, priority, a due time |
 | Receipts | None documented across machines | Queued, delivered or refused; shown to a session; read |

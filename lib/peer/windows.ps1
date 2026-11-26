@@ -26,6 +26,8 @@ $Bridge = "$Repo/.claude/agent-bridge"   # job logs, bundles in transit, build f
 # isn't there, so nothing is read or made)
 $Mail = "$Repo/.git/agent-bridge-mail"
 if ($AB_REPO) { $gd = "$(git -C $Repo rev-parse --git-common-dir 2>$null)" -replace '\\', '/'; if ($gd) { if (-not [IO.Path]::IsPathRooted($gd)) { $gd = "$Repo/$gd" }; $Mail = ([IO.Path]::GetFullPath($gd).TrimEnd('\', '/') -replace '\\', '/') + '/agent-bridge-mail' } }
+# Mail that isn't about a project (the client's --machine): this machine's own mailbox, in the user's state folder
+if ($AB_MACHINE) { $Mail = ((Join-Path $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }) 'mail') -replace '\\', '/') }
 $Pfx = $AB_ORIGIN
 $Name = $AB_NAME
 $script:AbjMachine = $AB_PEER   # this machine, in its activity journal (lib/activity/journal.ps1 comes ahead of this file)
@@ -56,6 +58,7 @@ function Move-OldMail {
     foreach ($f in 'folded.log', 'rejected.log', 'refused.log') { $o = Join-Path $Bridge $f; if (Test-Path -LiteralPath $o) { [IO.File]::AppendAllText((Join-Path $Mail $f), [IO.File]::ReadAllText($o)); [IO.File]::Move($o, (Join-Path $Mail ".old-$f"), $true) } }
 }
 function Initialize-Bridge {
+    if ($AB_MACHINE) { foreach ($d in 'inbox', 'read', 'archive', 'outbox', 'sent', 'status') { if (-not (Test-Path -LiteralPath (Join-Path $Mail $d))) { [void](New-Item -ItemType Directory -Force (Join-Path $Mail $d)) } }; return }
     foreach ($d in 'jobs', 'bundles') { if (-not (Test-Path -LiteralPath "$Bridge/$d")) { [void](New-Item -ItemType Directory -Force "$Bridge/$d") } }
     if (Test-Path -LiteralPath "$Repo/.git") {
         foreach ($d in 'inbox', 'read', 'archive', 'outbox', 'sent', 'status') { if (-not (Test-Path -LiteralPath (Join-Path $Mail $d))) { [void](New-Item -ItemType Directory -Force (Join-Path $Mail $d)) } }
@@ -685,7 +688,7 @@ function Get-LiveLines {
     'LIVELIST'; $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path (Get-AbjDir) 'sessions') -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
         $s = try { [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json } catch { $null }
-        if ($null -eq $s -or $s.state -ceq 'ended' -or [string]$s.project -cne $ProjName) { continue }
+        if ($null -eq $s -or $s.state -ceq 'ended' -or (-not $AB_MACHINE -and [string]$s.project -cne $ProjName)) { continue }   # (the machine's mailbox: every project's sessions)
         $u = 0L; if (-not [long]::TryParse([string]$s.updated, [ref]$u) -or ($now - $u) -ge 86400) { continue }
         $n = if ($s.name) { [string]$s.name } else { [string]$s.branch }; if ($n -cnotmatch '\A[A-Za-z0-9._/-]+\z') { $n = '-' }
         if ([string]$s.session -cnotmatch '\A[A-Za-z0-9._-]+\z') { continue }
@@ -695,7 +698,7 @@ function Get-LiveLines {
 }
 function Op-Exchange {
     # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
-    if (-not (Test-Repo)) { 'NOREPO'; return }
+    if (-not $AB_MACHINE -and -not (Test-Repo)) { 'NOREPO'; return }
     Initialize-Bridge
     Get-LiveLines
     foreach ($line in ((Get-Unb64 $AB_INCOMING) -split "`n")) {
@@ -803,7 +806,7 @@ function Invoke-AbOp([string]$Op) {
         rm_bundles = 'Op-RmBundles'; remove = 'Op-Remove'; locate = 'Op-Locate'; result = 'Op-Result'; clean_scan = 'Op-CleanScan'; sweep = 'Op-Sweep'; run = 'Op-Run'
         exchange = 'Op-Exchange'; confirm = 'Op-Confirm'; ping = 'Op-Ping'; locate_repo = 'Op-LocateRepo'; activity = 'Op-Activity' }
     if (-not $map.ContainsKey($Op)) { Fail "unknown operation '$Op' (client and peer versions differ?)" }
-    if ($Op -notin 'ping', 'locate_repo', 'activity', 'doctor' -and (Test-Tracked)) { Fail $TrackedMsg }   # (doctor says it as a FAIL line)
+    if ($Op -notin 'ping', 'locate_repo', 'activity', 'doctor' -and -not $AB_MACHINE -and (Test-Tracked)) { Fail $TrackedMsg }   # (doctor says it as a FAIL line)
     $journal = [bool](Get-Command Add-AbjEvent -ErrorAction SilentlyContinue) -and $Pfx -ne $AB_PEER   # (a machine's own monitor reading itself: nothing)
     $quiet = $Op -in 'ping', 'exchange', 'confirm', 'status', 'activity', 'logs', 'wait', 'ls', 'result', 'locate', 'clean_scan', 'rm_bundles', 'sync_prep', 'checkout_prep', 'fetch_prep', 'check', 'doctor', 'locate_repo'
     if ($journal) { Set-AbjPresence $Pfx $AB_SESSION $Op $ProjName }

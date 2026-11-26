@@ -123,6 +123,9 @@ Windows machine sees what the Mac's agent did there, and the other way round.
 
 ## Messages
 
+(For something that isn't about this project, or when the peer has no clone of it: add `--machine` to `msg` or
+`task new`. It goes to the other machine's own mailbox, which every session there is shown.)
+
 One JSON file per message in the mailbox on each machine; writes are atomic; `msg` delivers at once, and
 if the peer is unreachable (or has no clone of the project yet) the message waits in the outbox (exit 75) until the next `msg`, `exchange`, `watch` or
 `wait-reply`, or until the other side pulls it. A message the other side won't take is not sent (exit 2, and a

@@ -88,6 +88,8 @@
 #   Options for msg and reply (protocol agent-bridge/2): --priority low|normal|high|urgent, --due <ISO time>,
 #   --data '<JSON object>', --attach <file> (256 KB in all; read <id> --out <dir> saves them), --thread <id>;
 #   msg --all sends one copy to every peer. Reading a request sends a read receipt. inbox --thread <id>.
+#   --machine (msg, task new, inbox, watch, exchange, archive): the machine's own mailbox, for mail that isn't about a
+#   project; outside a repository these commands use it by themselves, and read, reply and task find an id in it.
 # Tasks (a tracker on top of messages: every change is an event both machines fold the same way)
 #   task new "<title>" [--to <session>] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B]
 #            [--priority P] [--due ISO]           a task for the peer's agent; prints its id
@@ -192,6 +194,11 @@ case "${1:-}" in integrate|install-cli) rm -rf "$tmpd"; exec bash "$plugin/lib/i
 case " $* " in *" watch "*) case " $* " in *" --quiet "*) [ -n "$jq" ] && [ -x "$jq" ] || exit 0 ;; esac ;; esac
 [ -n "$jq" ] && [ -x "$jq" ] || die "jq is needed (macOS 15+ ships /usr/bin/jq; on Linux install it with your package manager)"
 
+# --machine: this machine's own mailbox, for mail that isn't about a project (in the user's state folder; every
+# session's monitor watches it too). Outside a repository the mail commands use it by themselves.
+machine=""; case " $* " in *" --machine "*) machine=1 ;; esac
+MBOX="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/mail"
+use_machine() { machine=1; mail="$MBOX"; bridge="$MBOX/.bridge"; LOAD_NO_REPO=1; }
 if here="$(git rev-parse --show-toplevel 2>/dev/null)"; then
   gcd="$(git -C "$here" rev-parse --git-common-dir)"; case $gcd in /*) ;; *) gcd="$here/$gcd" ;; esac
   main="$(cd "$gcd/.." && pwd)"                     # the main checkout, whichever worktree you're in
@@ -199,9 +206,11 @@ if here="$(git rev-parse --show-toplevel 2>/dev/null)"; then
   mail="${gcd%/}/agent-bridge-mail"      # the mailbox: in the clone's own git folder, where no repository can put a file
 else   # ping, peers, monitor and config work anywhere; everything else is about a project
   case " ${1:-} ${2:-} " in *" ping "*|*" peers "*|*" monitor "*|*" sessions "*|*" wait-idle "*|*" activity "*|*" config "*) here=""; main=""; bridge=""; mail="" ;;
-    *" watch "*) case " $* " in *" --quiet "*) exit 0 ;; esac; die "run agent-bridge inside the project's git repo" ;;   # (a plugin monitor in a folder that isn't one)
+    *" watch "*) [ -n "$machine" ] || case " $* " in *" --quiet "*) exit 0 ;; esac; machine=1; here=""; main="" ;;   # (the project's monitor in a folder that isn't a repository: nothing to watch)
+    *" msg "*|*" reply "*|*" wait-reply "*|*" inbox "*|*" read "*|*" archive "*|*" exchange "*|*" task "*) machine=1; here=""; main="" ;;
     *) die "run agent-bridge inside the project's git repo" ;; esac
 fi
+[ -z "$machine" ] || use_machine
 user_cfg="${AGENT_BRIDGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/peers.json}"
 # What a file in the repository may set: a cloned repo is not trusted with this machine's link (ssh aliases, repos,
 # its own name, the way back), only with what a project shares. <repo>/.agent-bridge.local.json counts as yours only
@@ -594,6 +603,7 @@ printf "%s\t%s\t%s\t%s\n" "$(date +%s)" "$id" "$from" "$why" >> "$bridge/rejecte
 serve_op() {
   local t=$1 op=$2 inc="" ids="" ref="" since=0
   shift 2
+  [ -z "$machine" ] || [ "$op" = ping ] || die "the machine's mailbox isn't carried over a messages-only link ($peer): write to its agents in a project you both have"
   case $op in ping|exchange|confirm|activity) ;;
     *) die "$peer takes only messages from this machine (\"link\": \"messages\" in its entry): messages, tasks, sessions and ping work over this link, '${cmd:-$op}' doesn't" ;; esac
   while (( $# >= 2 )); do case $1 in AB_INCOMING) inc="$2" ;; AB_IDS) ids="$2" ;; AB_REFUSED) ref="$2" ;; AB_SINCE) since="$2" ;; esac; shift 2; done
@@ -618,7 +628,7 @@ peer_op() {
   set -- AB_REPO "$p_repo" AB_ORIGIN "$self" AB_PEER "$peer" AB_NAME "${name:-}" AB_SESSION "$session" AB_SHELL "$p_shell" \
     AB_BUILD_ROOT "$p_build" AB_JOBS "$p_jobs" AB_MAX_JOBS "$(peer_cfg '$x.max_jobs')" AB_CARGO_TARGET "$p_cargo_target" AB_FETCH "$p_fetch" \
     AB_ENV_B64 "$(printf '%s' "$p_env" | b64)" AB_BACK_SSH "$p_back" AB_BACK_RECV "$( [ -z "$p_back" ] || back_recv)" \
-    AB_FORCE "${opt_force:+1}" "$@"
+    AB_FORCE "${opt_force:+1}" AB_MACHINE "$machine" "$@"
   while (( $# >= 2 )); do
     if [ "$p_os" = windows ]; then pre+="\$$1 = $(q_ps "$2")"$'\n'; else pre+="$1=$(q_sh "$2")"$'\n'; fi
     shift 2
@@ -643,7 +653,7 @@ kv_of() { sed -n "s/^$1=//p" "$2" | head -1; }   # KEY=value lines in a peer's a
 # The mailbox is made on each machine by agent-bridge, never brought in by a repository: files git tracks under it could
 # be planted messages, tasks or counters, and a cloned repository isn't trusted with them (checked once per run)
 BRIDGE_TRACKED="this repository tracks files under .claude/agent-bridge/ (git ls-files .claude/agent-bridge lists them). A mailbox is made on each machine, never brought in by a repository, so agent-bridge doesn't use this one. Look at those files; to use a mailbox here, the repository must stop tracking that folder"
-bridge_tracked() { [ -n "${main:-}" ] && [ -n "$(git -C "$main" ls-files -- .claude/agent-bridge 2>/dev/null | head -1)" ]; }
+bridge_tracked() { [ -z "$machine" ] && [ -n "${main:-}" ] && [ -n "$(git -C "$main" ls-files -- .claude/agent-bridge 2>/dev/null | head -1)" ]; }
 bridge_checked=""
 # The mailbox was in .claude/agent-bridge/ before 0.5: what is there is brought over, folder by folder, whenever some is
 # found (another machine's command may have made the new one first). Never from a repository: init_bridge stops before
@@ -689,7 +699,7 @@ my_id="$(printf '%s' "${CLAUDE_CODE_SESSION_ID:-}" | tr -c 'A-Za-z0-9._-' '-' | 
 live_sessions() {
   local files=( "${XDG_STATE_HOME:-$HOME/.local/state}"/agent-bridge/activity/sessions/*.json )
   (( ${#files[@]} )) || return 0
-  "$jq" -r --arg p "${main##*/}" --argjson now "$(date +%s)" 'select(type == "object" and .state != "ended" and ($now - ((.updated | numbers) // 0)) < 86400 and (.project // "") == $p)
+  "$jq" -r --arg p "$( [ -n "$machine" ] || printf '%s' "${main##*/}")" --arg all "$machine" --argjson now "$(date +%s)" 'select(type == "object" and .state != "ended" and ($now - ((.updated | numbers) // 0)) < 86400 and ($all != "" or (.project // "") == $p))
     | "\((.name // .branch // "-") | if . == "" then "-" else . end) \(.session // "-")"' "${files[@]}" 2>/dev/null || true
 }
 # for_this_session <message file>: 0 when this session should be shown it: it is for "any", for this session's name
@@ -851,7 +861,8 @@ exchange_all() { # with the chosen peer, or every peer; "<peer>: <reason>" lines
       continue
     fi
     peer="$p"; LOAD_NO_REPO=1 load_peer
-    if [ -z "$p_repo" ]; then echo "$p" >> "$1.nobox"; continue; fi
+    if [ -z "$p_repo" ] && [ -z "$machine" ]; then echo "$p" >> "$1.nobox"; continue; fi
+    [ -z "$machine" ] || [ "$p_link" != messages ] || continue   # (a messages-only link carries a project's mail only)
     x=0; exchange 2> "$tmpd/ex.err" || x=$?
     if (( x == 0 || x == 3 )); then
       all+="$EX_GOT"; printf '%s\n' "$(date +%s)" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"
@@ -1266,6 +1277,7 @@ while (( $# )); do
     --quiet) opt_quiet=1; shift ;;
     --events) opt_events=1; shift ;;
     --since) need "$@"; opt_since="$2"; shift 2 ;;
+    --machine) shift ;;   # (seen at the start)
     --) shift; while (( $# )); do POS+=("$1"); shift; done ;;
     -?|--*) die "unknown option $1 (agent-bridge help)" ;;
     *) POS+=("$1"); shift ;;
@@ -1397,6 +1409,18 @@ ping_line() {
   skew=$(( $(date +%s) - 10#${e:-$(date +%s)} )); skew=${skew#-}
   echo "$peer up rtt_ms=$(( t1 - t0 )) os=$(kv_word OS "$tmpd/ping") host=$(kv_word HOST "$tmpd/ping") load1=$(kv_word LOAD1 "$tmpd/ping") cores=$(kv_word CORES "$tmpd/ping") uptime_h=$(( 10#${up:-0} / 3600 )) clock_skew_s=$skew"
 }
+
+# A message or task that is in the machine's mailbox and not in this project's: the command is about that one
+box_has() { [ -e "$1/inbox/$2.json" ] || [ -e "$1/archive/$2.json" ] || [ -e "$1/sent/$2.json" ] || [ -e "$1/tasks/$2.events" ] || [ -e "$1/held/$2.json" ]; }
+if [ -z "$machine" ] && [ -n "${mail:-}" ]; then
+  case $cmd in read|reply|wait-reply|archive|task)
+    for a in ${POS[@]+"${POS[@]}"}; do
+      [[ $a =~ ^[0-9]{8}T[0-9]{6}-[A-Za-z0-9-]+$ ]] || continue
+      if ! box_has "$mail" "$a" && box_has "$MBOX" "$a"; then use_machine; fi
+      break
+    done ;;
+  esac
+fi
 
 case "$cmd" in
   pick)

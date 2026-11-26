@@ -1204,6 +1204,50 @@ FAKE
 link_flow link-bash sh sh
 if [ -n "$have_pwsh" ]; then link_flow link-mixed sh ps; link_flow link-pwsh ps sh; fi
 
+echo "== 9e. the machine's own mailbox: mail that isn't about a project"
+# Each machine has its state folder here, and a stand-in ssh that runs what is sent with the other machine's.
+mach_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
+  local L=$1 CA=$2 CB=$3 D="$T/mm-$1" ba bb x m1 r1 tid
+  mkdir -p "$D/bin" "$D/sa" "$D/sb" "$D/nowhere" "$D/cache"
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+  ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m "one $L" && git push -q origin HEAD:main ); git clone -q -b main "$D/o.git" "$D/peer" 2>/dev/null
+  ba="$D/sa/agent-bridge/mail"; bb="$D/sb/agent-bridge/mail"
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s"}}}' "$os" > "$D/a.json"
+  printf '{"self":"beta","peers":{"alpha":{"ssh":"a","os":"%s"}}}' "$os" > "$D/b.json"
+  cat > "$D/bin/ssh" <<FAKE
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = -G ] && { echo "hostname 192.0.2.66"; echo "user smoke"; exit 0; }; done
+n=\$#; host="\${@:n-1:1}"; rcmd="\${@:n:1}"
+case \$host in a) export XDG_STATE_HOME="$D/sa" ;; b) export XDG_STATE_HOME="$D/sb" ;; *) exit 255 ;; esac
+cd "$D/nowhere" && exec bash -c "\$rcmd"
+FAKE
+  chmod +x "$D/bin/ssh"
+  cl() { if [ "$1" = ps ]; then pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" "${@:2}"; else "$AB" "${@:2}"; fi; }
+  # <folder> <command...>: alpha, or beta, in that folder
+  A() { local d=$1; shift; ( cd "$d" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$D/bin:$PATH" XDG_CACHE_HOME="$D/cache" XDG_STATE_HOME="$D/sa" AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead && cl "$CA" "$@" < /dev/null ) 2>&1; }
+  B() { local d=$1; shift; ( cd "$d" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$D/bin:$PATH" XDG_CACHE_HOME="$D/cache" XDG_STATE_HOME="$D/sb" AGENT_BRIDGE_CONFIG="$D/b.json" AGENT_BRIDGE_SESSION=worker && cl "$CB" "$@" < /dev/null ) 2>&1; }
+  m1="$(A "$D/here" beta msg any --request "not about a project" --machine | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  check "$L: msg --machine is delivered into the other machine's own mailbox" test -n "$m1" -a -f "$bb/inbox/$m1.json"
+  check "$L: and not into any project's" test ! -e "$D/peer/.git/agent-bridge-mail/inbox/$m1.json"
+  expect_out "$L: outside a repository, inbox is the machine's mailbox" "not about a project" B "$D/nowhere" inbox
+  x="$(B "$D/peer" inbox)"; case $x in *"not about a project"*) bad "$L: a project's inbox lists the machine's mail" ;; *) ok "$L: a project's inbox doesn't list it" ;; esac
+  expect_out "$L: inbox --machine does, from inside a project" "not about a project" B "$D/peer" inbox --machine
+  expect_out "$L: read <id> finds it in the machine's mailbox from inside a project" "not about a project" B "$D/peer" read "$m1"
+  B "$D/peer" reply "$m1" "heard, from a project folder" > /dev/null
+  expect_out "$L: reply <id> answers through the same mailbox" "heard, from a project folder" A "$D/nowhere" inbox
+  check "$L: the answer is in alpha's machine mailbox" sh -c "grep -lqs 'heard, from a project folder' '$ba'/inbox/*.json"
+  x="$(cd "$D/nowhere" && printf '{"cwd":"%s"}' "$D/nowhere" | XDG_STATE_HOME="$D/sa" AGENT_BRIDGE_CONFIG="$D/a.json" cl "$CA" hook mail --agent claude 2>&1)"
+  case $x in *"unread message(s) from other machines' agents wait in this machine's own mailbox"*) ok "$L: the session-start line counts the machine's mail" ;; *) bad "$L: hook mail printed: $x" ;; esac
+  tid="$(A "$D/nowhere" beta task new "tidy the build cache" -d "Done means: under 10 GB." | tail -1)"
+  B "$D/peer" task accept "$tid" "on it" > /dev/null
+  expect_out "$L: a task goes through it, and its state comes back" "accepted" A "$D/here" task show "$tid"
+  r1="$(A "$D/here" beta msg any "the next one" --machine | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  expect_out "$L: watch --machine shows what arrives there" "msg id=$r1" B "$D/peer" watch --machine --timeout 6
+  x="$(B "$D/nowhere" watch --new --quiet --timeout 3)"; if [ -z "$x" ]; then ok "$L: the project's monitor in a folder that isn't a repository stays silent"; else bad "$L: it printed: $x"; fi
+}
+mach_flow machine-bash sh sh
+if [ -n "$have_pwsh" ]; then mach_flow machine-mixed sh ps; mach_flow machine-pwsh ps ps; fi
+
 echo "== 10. monitoring and delegation"
 deleg_flow() { # <label> <client: sh|ps>
   local L=$1 D="$T/dl-$1" C

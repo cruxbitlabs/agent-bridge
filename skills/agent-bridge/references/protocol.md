@@ -6,6 +6,10 @@ the owner's approval.
 
 ## Where messages live
 
+(There is a second mailbox of the same shape on each machine, not tied to a project: `~/.local/state/agent-bridge/mail/`,
+on Windows `%LOCALAPPDATA%\agent-bridge\mail\`. The client's `--machine` uses it, and outside a repository the mail
+commands do by themselves; the peer side is told with `AB_MACHINE=1`.)
+
 Each machine has one mailbox per clone of the project, in the clone's own git folder (`<git common dir>/agent-bridge-mail/`,
 usually `.git/agent-bridge-mail/`; before 0.5 it was `<main checkout>/.claude/agent-bridge/`, which now holds only the
 job logs, bundles and build folders):

@@ -12,6 +12,7 @@ In Claude Code, `/agent-bridge:handoff` hands a piece of work to the agent on an
 - [Messages](#messages)
 - [Tasks](#tasks)
 - [Sessions: who is there, and whose mail it is](#sessions-who-is-there-and-whose-mail-it-is)
+- [Mail that isn't about a project](#mail-that-isnt-about-a-project)
 - [Live delivery](#live-delivery)
 - [Saying what you're doing: status](#saying-what-youre-doing-status)
 - [Where it's kept](#where-its-kept)
@@ -136,8 +137,8 @@ list comes from the activity journal's hooks ([Monitor](monitor.md)), so a sessi
   session is idle or has ended (0), says once when it is waiting for its owner's approval, and exits 1 when no such
   session is live, 124 at the timeout. Without a peer it watches a session on this machine. Claude Code and Grok
   say when they go idle; a CLI that doesn't is taken as idle after it has done nothing for half a minute.
-- **At a session's start,** Claude Code is told in one line how many unread messages wait in the project's mailbox
-  (the count, never their text), so mail that came while no session was open isn't missed.
+- **At a session's start,** Claude Code is told in one line how many unread messages wait in the project's mailbox,
+  and in the machine's own (the count, never their text), so mail that came while no session was open isn't missed.
 
 ### Who may write to your agents
 
@@ -159,6 +160,28 @@ A machine you don't want running anything here can still be one your agents talk
 
 Releasing is yours to do: an agent never runs `inbox --release`. This is your own client's rule on your own
 machine; it doesn't stop a machine you paired from writing files here (see [Security](security.md)).
+
+## Mail that isn't about a project
+
+A project's mailbox needs a clone of that project on both machines. For anything else ("is the build machine free
+tonight?", a task about the machine itself) each machine also has a mailbox of its own:
+
+```
+agent-bridge buildbox msg any --request "Is the GPU free tonight?" --machine
+agent-bridge buildbox task new "Clear the old build caches" --machine
+agent-bridge inbox --machine          # what waits in this machine's own mailbox
+```
+
+- `--machine` on `msg`, `task new`, `inbox`, `watch`, `exchange` and `archive` means that mailbox. **Outside a
+  repository** these commands use it by themselves.
+- A command that names a message or a task (`read <id>`, `reply <id>`, `wait-reply <id>`, `task accept <id>`...)
+  finds it there by itself, from any folder.
+- Every Claude Code session on the machine is shown what arrives there (a second monitor,
+  `watch --new --quiet --machine`): mail for its name or id, for `any`, or for a session that isn't live. `any`
+  here means any session on that machine, whatever project it is in.
+- It is kept in the user's state folder, `~/.local/state/agent-bridge/mail/` (on Windows
+  `%LOCALAPPDATA%\agent-bridge\mail\`), and isn't carried over a [messages-only](pairing.md#a-machine-that-may-only-talk)
+  link: such a machine reaches a project's mailbox only.
 
 ## Live delivery
 

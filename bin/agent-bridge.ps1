@@ -55,6 +55,8 @@
     Options for msg and reply: --subject S, --job J, --branch B, --reply-to ID, --kind note|request|reply|status|done,
     --priority low|normal|high|urgent, --due ISO, --data '<JSON object>', --attach <file> (256 KB in all), --thread <id>;
     msg --all sends one copy to every peer; read <id> --out <dir> saves attachments; reading a request sends a receipt.
+    --machine (msg, task new, inbox, watch, exchange, archive): the machine's own mailbox, for mail that isn't about a
+    project; outside a repository these commands use it by themselves, and read, reply and task find an id in it.
   Tasks (a tracker on top of messages; both machines fold the events the same way)
     task new "<title>" [--to <session>] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B] [--priority P] [--due ISO]
     task accept|decline|start|block|done|fail|cancel|note <task> ["<text>"] [--exit N]; task progress <task> <0-100> ["<text>"]
@@ -140,11 +142,18 @@ if ($Command -in 'discover', 'pair', 'unpair', 'advertise', 'fleet', 'lookup') {
 }
 [void](New-Item -ItemType Directory -Force $Tmp)   # bundles and logs pass through it: the user's only
 if (-not $OnWindows) { & chmod 700 $Tmp 2>$null }
+# --machine: this machine's own mailbox, for mail that isn't about a project (in the user's state folder; every
+# session's monitor watches it too). Outside a repository the mail commands use it by themselves.
+$Machine = [bool]($args -ccontains '--machine')
+$MBox = ((Join-Path $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }) 'mail') -replace '\\', '/')
+function Use-MachineBox { $script:Machine = $true; $script:Mail = $MBox; $script:Bridge = "$MBox/.bridge"; $script:LoadNoRepo = $true }
 $Here = "$(git rev-parse --show-toplevel 2>$null)"
 if ($LASTEXITCODE -or -not $Here) {   # ping and peers work anywhere; everything else is about a project
-    if (-not @(@($args | Select-Object -First 2) | Where-Object { $_ -in 'ping', 'peers', 'monitor', 'sessions', 'wait-idle', 'activity', 'config' }).Count) {
-        if (@($args | Select-Object -First 2) -contains 'watch' -and $args -contains '--quiet') { exit 0 }   # (a plugin monitor in a folder that isn't a repo)
-        Say 'run agent-bridge inside the project''s git repo'; exit 2
+    $first2 = @($args | Select-Object -First 2)
+    if (-not @($first2 | Where-Object { $_ -in 'ping', 'peers', 'monitor', 'sessions', 'wait-idle', 'activity', 'config' }).Count) {
+        if ($first2 -contains 'watch') { if (-not $Machine -and $args -contains '--quiet') { exit 0 }; $Machine = $true }   # (the project's monitor in a folder that isn't a repository: nothing to watch)
+        elseif (@($first2 | Where-Object { $_ -in 'msg', 'reply', 'wait-reply', 'inbox', 'read', 'archive', 'exchange', 'task' }).Count) { $Machine = $true }
+        else { Say 'run agent-bridge inside the project''s git repo'; exit 2 }
     }
     $Here = ''; $Main = ''; $Bridge = ''; $Mail = ''
 } else {
@@ -242,6 +251,7 @@ function Get-PeerMap([string]$n) {
     $link = [string]$x.link
     if ($link -cnotin '', 'messages') { Stop-Usage "peer '$n': `"link`" is `"messages`" or absent (has '$link')" }
     if ($link -ceq 'messages' -and -not $repo) { $repo = '(its own clone)' }
+    if ($script:Machine -and -not $repo) { $repo = '(the machine mailbox)' }   # (no clone is needed for mail that isn't about a project)
     $envMap = Merge-Map $(if ($Cfg.env) { $Cfg.env } else { [ordered]@{} }) $(if ($x.env) { $x.env } else { [ordered]@{} })
     $presets = Merge-Map $(if ($Cfg.presets) { $Cfg.presets } else { [ordered]@{} }) $(if ($x.presets) { $x.presets } else { [ordered]@{} })
     $hostName = [string]$x.name
@@ -284,6 +294,7 @@ function Select-Peer {
     if (-not $P.Repo -and -not $script:LoadNoRepo) { Find-PeerRepo }
 }
 $script:LoadNoRepo = $false
+if ($Machine) { Use-MachineBox }
 function Get-RootCommit { "$(git -C $Here rev-list --max-parents=0 HEAD 2>$null | Select-Object -Last 1)" }
 # The peer has no "repo" for this project: look for its clone there (the same first commit) and keep what's found.
 # -NoStop: return the reason instead of stopping ($null when found), for doctor, which reports it and goes on.
@@ -521,7 +532,7 @@ function Get-LiveSessions {
     $d = Join-Path (Join-Path $jb 'activity') 'sessions'; $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $proj = if ($Main) { Split-Path -Leaf $Main } else { '' }
     foreach ($f in @(Get-ChildItem -LiteralPath $d -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
         $s = try { [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json } catch { $null }
-        if ($null -eq $s -or $s.state -ceq 'ended' -or [string]$s.project -cne $proj) { continue }
+        if ($null -eq $s -or $s.state -ceq 'ended' -or (-not $Machine -and [string]$s.project -cne $proj)) { continue }
         $u = 0L; if (-not [long]::TryParse([string]$s.updated, [ref]$u) -or ($now - $u) -ge 86400) { continue }
         [pscustomobject]@{ name = $(if ($s.name) { [string]$s.name } elseif ($s.branch) { [string]$s.branch } else { '-' }); id = [string]$s.session }
     }
@@ -605,6 +616,7 @@ printf "%s\t%s\t%s\t%s\n" "$(date +%s)" "$id" "$from" "$why" >> "$bridge/rejecte
 # Run one operation of lib/peer/<os> on the peer
 # A peer that takes only messages from this machine: a request for its own `agent-bridge serve`, not a script
 function Invoke-ServeOp([string]$Op, [System.Collections.IDictionary]$Vars, [int]$Timeout, [switch]$Capture, [switch]$Quiet) {
+    if ($Machine -and $Op -cne 'ping') { Stop-Usage "the machine's mailbox isn't carried over a messages-only link ($Peer): write to its agents in a project you both have" }
     if ($Op -cnotin 'ping', 'exchange', 'confirm', 'activity') { Stop-Usage "$Peer takes only messages from this machine (`"link`": `"messages`" in its entry): messages, tasks, sessions and ping work over this link, '$(if ($Command) { $Command } else { $Op })' doesn't" }
     $ids = (([string]$Vars['AB_IDS']) -replace ' +', ' ').Trim(); $ref = (([string]$Vars['AB_REFUSED']) -replace ' +', ' ').Trim()
     $since = if ($Vars.Contains('AB_SINCE') -and [string]$Vars['AB_SINCE']) { [string]$Vars['AB_SINCE'] } else { '0' }
@@ -627,7 +639,7 @@ function Save-PeerLink {   # this peer's "link": "messages" into the user config
 }
 function Invoke-PeerOp([string]$Op, [System.Collections.Specialized.OrderedDictionary]$Vars = [ordered]@{}, [int]$Timeout = 90, [switch]$Capture, [switch]$Quiet) {
     if ($P.Link -ceq 'messages') { return Invoke-ServeOp $Op $Vars $Timeout -Capture:$Capture -Quiet:$Quiet }
-    $all = [ordered]@{ AB_REPO = $P.Repo; AB_ORIGIN = $Self; AB_PEER = $Peer; AB_NAME = $script:Name; AB_SESSION = $Session; AB_SHELL = $P.Shell
+    $all = [ordered]@{ AB_REPO = $(if ($Machine) { '' } else { $P.Repo }); AB_MACHINE = $(if ($Machine) { '1' } else { '' }); AB_ORIGIN = $Self; AB_PEER = $Peer; AB_NAME = $script:Name; AB_SESSION = $Session; AB_SHELL = $P.Shell
         AB_BUILD_ROOT = $P.Build; AB_JOBS = $P.Jobs; AB_MAX_JOBS = $(if ($Peers[$Peer].max_jobs) { [string]$Peers[$Peer].max_jobs } else { '' }); AB_CARGO_TARGET = $P.CargoTarget; AB_FETCH = $P.Fetch; AB_ENV_B64 = (B64 $P.Env)
         AB_BACK_SSH = $P.Back; AB_BACK_RECV = $(if ($P.Back) { Get-BackRecv } else { '' }); AB_FORCE = $(if ($Opt.force) { '1' } else { '' }) }
     foreach ($k in $Vars.Keys) { $all[$k] = [string]$Vars[$k] }
@@ -647,7 +659,7 @@ function Get-JobFiles {
 # The mailbox is made on each machine by agent-bridge, never brought in by a repository: files git tracks under it could
 # be planted messages, tasks or counters, and a cloned repository isn't trusted with them (checked once per run)
 $BridgeTracked = "this repository tracks files under .claude/agent-bridge/ (git ls-files .claude/agent-bridge lists them). A mailbox is made on each machine, never brought in by a repository, so agent-bridge doesn't use this one. Look at those files; to use a mailbox here, the repository must stop tracking that folder"
-function Test-BridgeTracked { if (-not $Main) { return $false }; [bool]@(git -C $Main ls-files -- .claude/agent-bridge 2>$null | Select-Object -First 1).Count }
+function Test-BridgeTracked { if ($Machine -or -not $Main) { return $false }; [bool]@(git -C $Main ls-files -- .claude/agent-bridge 2>$null | Select-Object -First 1).Count }
 $script:BridgeChecked = $false
 # The mailbox was in .claude/agent-bridge/ before 0.5: what is there is brought over, file by file, whenever some is
 # found (another machine's command may have made the new one first). Never from a repository: Initialize-LocalBridge
@@ -828,7 +840,8 @@ function Invoke-ExchangeAll([int]$Throttle = 0) { # with the chosen peer, or eve
             if ($l.Count -and (Test-Num $l[0]) -and ($now - [long]$l[0]) -lt $Throttle) { if ($l.Count -gt 1 -and $l[1]) { $down += $l[1] }; if (Test-Path -LiteralPath "$Mail/.nobox-$n") { $script:ExNoBox += $n }; continue }
         }
         $script:Peer = $n; $script:P = Get-PeerMap $n
-        if (-not $P.Repo) { $script:ExNoBox += $n; continue }
+        if (-not $P.Repo -and -not $Machine) { $script:ExNoBox += $n; continue }
+        if ($Machine -and $P.Link -ceq 'messages') { continue }   # (a messages-only link carries a project's mail only)
         $x = Invoke-Exchange -Quiet
         $line = ''
         if ($x.Code -eq 3) { $script:ExNoBox += $n; [IO.File]::WriteAllText("$Mail/.nobox-$n", '') }   # (for the watches that skip this peer for a while)
@@ -1277,7 +1290,7 @@ $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' 
     '--exit' = 'exit'; '--parent' = 'parent'; '--after' = 'after'; '--state' = 'state'; '-d' = 'details'; '--details' = 'details'
     '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since' }
 $flags = @{ '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
-    '--unread' = 'unread'; '--held' = 'held'; '--release' = 'release'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun'; '--quick' = 'quick'; '--events' = 'events'; '--quiet' = 'quiet' }
+    '--machine' = 'machine'; '--unread' = 'unread'; '--held' = 'held'; '--release' = 'release'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun'; '--quick' = 'quick'; '--events' = 'events'; '--quiet' = 'quiet' }
 $rc = 0
 try {
     for ($i = 0; $i -lt $ArgList.Count; $i++) {
@@ -1348,6 +1361,12 @@ try {
         if (($e -and -not (Test-Num $e)) -or ($up -and -not (Test-Num $up))) { return "$Peer down its answer isn't one agent-bridge asks for (EPOCH and UPTIME_S must be numbers)" }
         $skew = if ($e) { [Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$e) } else { 0 }
         "$Peer up rtt_ms=$($t1 - $t0) os=$(Get-KVWord OS $r.Out) host=$(Get-KVWord HOST $r.Out) load1=$(Get-KVWord LOAD1 $r.Out) cores=$(Get-KVWord CORES $r.Out) uptime_h=$(if ($up) { [long][Math]::Floor([long]$up / 3600) } else { 0 }) clock_skew_s=$skew"
+    }
+    # A message or task that is in the machine's mailbox and not in this project's: the command is about that one
+    if (-not $Machine -and $Mail -and $Command -in 'read', 'reply', 'wait-reply', 'archive', 'task') {
+        $boxHas = { param($b, $i) foreach ($x in "inbox/$i.json", "archive/$i.json", "sent/$i.json", "tasks/$i.events", "held/$i.json") { if (Test-Path -LiteralPath "$b/$x") { return $true } }; $false }
+        $first = @($Pos | Where-Object { $_ -cmatch '\A[0-9]{8}T[0-9]{6}-[A-Za-z0-9-]+\z' }) | Select-Object -First 1
+        if ($first -and -not (& $boxHas $Mail $first) -and (& $boxHas $MBox $first)) { Use-MachineBox }
     }
     switch ($Command) {
         'pick' {
