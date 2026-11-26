@@ -606,16 +606,16 @@ cat <<'OUT'
 lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
 	inet 127.0.0.1 netmask 0xff000000
 en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
-	inet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255
+	inet 192.0.2.5 netmask 0xffffff00 broadcast 192.0.2.255
 utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
 	inet 100.101.102.103 --> 100.101.102.103 netmask 0xffffffff
 docker0: flags=4099<UP,BROADCAST,MULTICAST>  mtu 1500
         inet 172.17.0.1  netmask 255.255.0.0  broadcast 172.17.255.255
 OUT
 STUB
-grep -v -e '^en0' -e '192.168.1.5' "$T/fakeif/ifconfig" > "$T/fakeif-vpn/ifconfig"; chmod +x "$T/fakeif/ifconfig" "$T/fakeif-vpn/ifconfig"
+grep -v -e '^en0' -e '192.0.2.5' "$T/fakeif/ifconfig" > "$T/fakeif-vpn/ifconfig"; chmod +x "$T/fakeif/ifconfig" "$T/fakeif-vpn/ifconfig"
 ipsof() { env PATH="$1:$PATH" AGENT_BRIDGE_SELF=alpha AGENT_BRIDGE_DISCOVERY=off bash "$root/lib/pair/pair.sh" pair --check --no-accept | sed -n 's/^ok    this machine: .*, \([0-9.,]*\))$/\1/p'; }
-check "pairing announces the LAN interface only (no VPN tunnel, no docker bridge)" test "$(ipsof "$T/fakeif")" = 192.168.1.5
+check "pairing announces the LAN interface only (no VPN tunnel, no docker bridge)" test "$(ipsof "$T/fakeif")" = 192.0.2.5
 check "and a machine with nothing else still announces those" test "$(ipsof "$T/fakeif-vpn")" = 100.101.102.103,172.17.0.1
 # pair --check: what a machine still needs, read-only (nothing announced, nothing written)
 for c in sh ${have_pwsh:+ps}; do
