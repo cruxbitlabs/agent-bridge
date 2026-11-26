@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Cruxbit Labs
+#Requires -Version 7.4
 
 <#
 .SYNOPSIS
@@ -532,7 +533,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     $hk = '-'
     if ($accept) {
         if (-not (Test-Path -LiteralPath $HostKeyFile)) {
-            Stop-Failed "no SSH host key here ($HostKeyFile): set up the SSH server first, in an elevated PowerShell: & '$(Join-Path $Root 'setup/enable-ssh-windows.ps1')' -SourceIPs <your LAN network, e.g. 192.0.2.0/24> (no key needed yet); or pair with --no-accept (this machine then only connects out)"
+            Stop-Failed "no SSH host key here ($HostKeyFile): set up the SSH server first, in an elevated PowerShell 7: & '$(Join-Path $Root 'setup/enable-ssh-windows.ps1')' (it lets nobody in yet: pairing adds each peer); or pair with --no-accept (this machine then only connects out)"
         }
         $hk = ((Get-Content -LiteralPath $HostKeyFile -TotalCount 1) -split ' ')[1]
         if (-not (Test-Key $hk)) { Stop-Failed "$HostKeyFile isn't an ssh-ed25519 public key" }

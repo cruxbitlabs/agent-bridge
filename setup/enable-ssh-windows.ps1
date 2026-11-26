@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Cruxbit Labs
+#Requires -Version 7.4
 
 <#
 .SYNOPSIS
@@ -16,7 +17,14 @@
 
   Run again with new -SourceIPs, it replaces the key's line (an old from= is never kept) and the firewall rule's
   addresses. Nothing else here is changed. With -Add, the firewall rule keeps the addresses it already has and adds
-  these (agent-bridge pair uses it, one peer and one key at a time).
+  these (agent-bridge pair uses it, one peer and one key at a time); a key tagged "agent-bridge <peer> to <this>"
+  replaces that peer's earlier line, whatever its key.
+
+  Without -SourceIPs (and -PubKey) it only sets up and hardens the server and lets nobody in yet: what
+  agent-bridge pair needs before it starts (the host key). A failed run on a machine that had no SSH server leaves
+  that server stopped.
+
+  It needs PowerShell 7.4 or later (pwsh), not Windows PowerShell 5.1.
 
   -SourceIPs takes addresses (192.0.2.10) or networks (192.0.2.0/24): a network lets a client that moves between
   Wi-Fi, a cable and new DHCP leases keep working. Which addresses to allow is the owner's decision, never an agent's.
@@ -28,9 +36,11 @@
   pwsh -ExecutionPolicy Bypass -File .\enable-ssh-windows.ps1 -SourceIPs 192.0.2.10,192.0.2.11 -PubKey 'ssh-ed25519 AAAA... agent-bridge'
 .EXAMPLE
   pwsh -ExecutionPolicy Bypass -File .\enable-ssh-windows.ps1 -SourceIPs 192.0.2.0/24 -PubKey 'ssh-ed25519 AAAA... agent-bridge'
+.EXAMPLE
+  pwsh -ExecutionPolicy Bypass -File .\enable-ssh-windows.ps1     # the server only, before agent-bridge pair
 #>
 param(
-    [Parameter(Mandatory)][string[]]$SourceIPs,
+    [string[]]$SourceIPs = @(),
     [ValidatePattern('^((ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+( .*)?)?$')][string]$PubKey = '',
     [string]$User = $env:USERNAME,
     [int]$Port = 22,
@@ -46,11 +56,18 @@ foreach ($ip in $SourceIPs) {
     $okBits = ($null -eq $bits) -or ($bits -match '^\d{1,3}$' -and [int]$bits -le $(if ($a -match ':') { 128 } else { 32 }))
     if (-not [Net.IPAddress]::TryParse($a, [ref]$null) -or -not $okBits -or ($a -match '^[\d.]+$' -and ($a -split '\.').Count -ne 4)) { throw "Not an IP address or network (address/prefix): $ip" }
 }
+if ($PubKey -and -not $SourceIPs) { throw 'A -PubKey needs -SourceIPs: the addresses it may be used from.' }
 $keyBody = if ($PubKey) { ($PubKey -split ' ')[1] } else { '' }
+$keyTag = if ($PubKey) { (($PubKey -split ' ', 3) + '')[2] } else { '' }   # "agent-bridge <peer> to <this machine>" from pairing
 
-# 1. OpenSSH Server
+# 1. OpenSSH Server. On a machine that had none, the installer's firewall rule (any address) goes off before sshd
+#    first starts with its default settings (passwords on), and a failure below stops it again.
+$svc = Get-Service sshd -ErrorAction SilentlyContinue
+$fresh = -not $svc; $wasRunning = $svc -and $svc.Status -eq 'Running'; $startType = if ($svc) { $svc.StartType } else { 'Manual' }
 $cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*'
 if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name $cap.Name | Out-Null }
+if ($fresh) { Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule }
+try {
 Set-Service sshd -StartupType Automatic
 Start-Service sshd   # creates the default sshd_config on first start
 
@@ -105,7 +122,11 @@ if ($isAdmin) { $keys = "$env:ProgramData\ssh\administrators_authorized_keys" }
 else { $home2 = (Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\$User" } | Select-Object -First 1).LocalPath
     if (-not $home2) { $home2 = $HOME }; New-Item -ItemType Directory -Force "$home2\.ssh" | Out-Null; $keys = "$home2\.ssh\authorized_keys" }
 $existing = @(if (Test-Path $keys) { Get-Content $keys } else { @() })
-$kept = @($existing | Where-Object { $_ -and $_ -notmatch [regex]::Escape($keyBody) })
+if ($keyTag -cmatch '^agent-bridge [a-z0-9-]+ to [a-z0-9-]+$') {
+    # From pairing: that peer's earlier line goes (a reinstalled peer has a new key), and an agent-bridge line for this
+    # key under another name; a line for the same key that agent-bridge didn't write (the owner's own) stays as it is
+    $kept = @($existing | Where-Object { $_ -and -not $_.EndsWith(" $keyTag") -and -not ($_.Contains($keyBody) -and $_ -cmatch ' agent-bridge [a-z0-9-]+ to [a-z0-9-]+$') })
+} else { $kept = @($existing | Where-Object { $_ -and $_ -notmatch [regex]::Escape($keyBody) }) }
 $replaced = $existing.Count - $kept.Count - @($existing | Where-Object { -not $_ }).Count
 Set-Content -Path $keys -Value (@($kept) + $line) -Encoding ascii
 # By SID: the group names are translated on non-English Windows
@@ -116,16 +137,20 @@ if ($isAdmin) {
 }
 
 # 4. Firewall: the SSH port from the source addresses only. The installer's own rule allows any address: turn it off.
+#    The rule is changed in place, so no moment passes without it (or with it admitting more).
 Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
 $remote = @($SourceIPs)
 $old = Get-NetFirewallRule -Name 'agent-bridge-ssh' -ErrorAction SilentlyContinue
-if ($Add -and $old) {   # keep the addresses it already admits
+if ($old -and ($Add -or -not $SourceIPs)) {   # keep the addresses it already admits
     $had = @(($old | Get-NetFirewallAddressFilter).RemoteAddress | Where-Object { $_ -and $_ -ne 'Any' })
     $remote = @($had + $SourceIPs | Select-Object -Unique)
 }
-if ($old) { $old | Remove-NetFirewallRule }
-New-NetFirewallRule -Name 'agent-bridge-ssh' -DisplayName 'SSH for agent-bridge (listed addresses only)' -Direction Inbound `
-    -Protocol TCP -LocalPort $Port -RemoteAddress $remote -Action Allow -Profile Private, Domain | Out-Null
+if ($old -and $remote) {
+    Set-NetFirewallRule -Name 'agent-bridge-ssh' -Direction Inbound -Protocol TCP -LocalPort $Port -RemoteAddress $remote -Action Allow -Profile Private, Domain -Enabled True
+} elseif ($remote) {
+    New-NetFirewallRule -Name 'agent-bridge-ssh' -DisplayName 'SSH for agent-bridge (listed addresses only)' -Direction Inbound `
+        -Protocol TCP -LocalPort $Port -RemoteAddress $remote -Action Allow -Profile Private, Domain | Out-Null
+}
 # mDNS for agent-bridge's own responder (pair, advertise): UDP 5353 into PowerShell 7, from the local subnet only
 $pw = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
 if ($pw) {
@@ -140,13 +165,19 @@ if ($pwsh) { New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell 
 else { Write-Warning 'PowerShell 7 (pwsh) is not installed: install it (winget install Microsoft.PowerShell) and run this again.' }
 
 Restart-Service sshd
+} catch {
+    # Leave a server this run brought up the way it found it: stopped, and not started at boot
+    if (-not $wasRunning) { Stop-Service sshd -ErrorAction SilentlyContinue }
+    if ($fresh -or -not $wasRunning) { Set-Service sshd -StartupType $startType -ErrorAction SilentlyContinue }
+    throw
+}
 
 # 6. What the other machine needs. The owner compares the HOST KEY line before it is pinned there.
 Write-Host "`nUSER: $User"
 Write-Host ("ADDRESSES: " + ((Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }).IPAddress -join ', '))
 Write-Host "PORT: $Port"
 if ($PubKey) { Write-Host "KEY: allowed from $($SourceIPs -join ', ') in $keys$(if ($replaced -gt 0) { " (replaced the key's old line)" })" }
-Write-Host "FIREWALL: port $Port from $($remote -join ', ') (Private and Domain networks; a network marked Public stays closed)"
+Write-Host $(if ($remote) { "FIREWALL: port $Port from $($remote -join ', ') (Private and Domain networks; a network marked Public stays closed)" } else { "FIREWALL: port $Port admits nobody yet (agent-bridge pair adds each peer's addresses)" })
 Write-Host "HOST KEY:"
 ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub"
 Write-Host "sshd: $((Get-Service sshd).Status), default shell: $(if ($pwsh) { $pwsh } else { 'unchanged' })"

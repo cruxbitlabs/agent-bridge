@@ -62,6 +62,8 @@ check "hooks.json runs the activity hook for every event, in the background" jq 
 for f in "$root"/skills/*/SKILL.md "$root"/commands/*.md; do check "frontmatter ${f#"$root"/}" grep -q '^description: ' "$f"; done
 # A command a slash command runs must match its pre-approved rule: the peer goes in --peer, after the command
 check "slash commands name the peer with --peer, after the command" sh -c "! grep -n '\$ARGUMENTS [a-z]' '$root'/commands/*.md"
+check "enable-ssh-windows.ps1 refuses Windows PowerShell 5.1 (#Requires 7.4)" grep -qx '#Requires -Version 7.4' "$root/setup/enable-ssh-windows.ps1"
+check "enable-ssh-windows.ps1 turns the installer's any-address rule off before sshd first starts" awk '/Disable-NetFirewallRule/ && !d { d = NR } /^Start-Service sshd/ && !t { t = NR } END { exit !(d && t && d < t) }' "$root/setup/enable-ssh-windows.ps1"
 check "help: pair --confirm takes no code (bash)" sh -c "! '$AB' help | grep -q 'confirm <code>'"
 [ -z "$have_pwsh" ] || check "help: pair --confirm takes no code (PowerShell)" sh -c "! pwsh -NoProfile -File '$root/bin/agent-bridge.ps1' help | grep -q 'confirm <code>'"
 if command -v claude >/dev/null 2>&1; then check "claude plugin validate" claude plugin validate "$root"; fi
