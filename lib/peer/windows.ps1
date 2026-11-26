@@ -40,6 +40,10 @@ function Initialize-Bridge {
     }
 }
 function Test-Repo { (Test-Path -LiteralPath "$Repo/.git") }
+# The mailbox and the job folders beside it are made here by agent-bridge, never brought in by the repository: a clone
+# that tracks files under .claude/agent-bridge could carry planted messages, counters or job results
+function Test-Tracked { if (-not $AB_REPO) { return $false }; [bool]@(git -C $Repo ls-files -- .claude/agent-bridge 2>$null | Select-Object -First 1).Count }
+$TrackedMsg = "the repository at $Repo tracks files under .claude/agent-bridge/ (git ls-files .claude/agent-bridge lists them). A mailbox is made on each machine, never brought in by a repository, so agent-bridge doesn't use this one. Look at those files; to use a mailbox here, the repository must stop tracking that folder"
 function Assert-Repo { if (-not (Test-Repo)) { Fail "no git repo at $Repo (the peer's `"repo`" in the agent-bridge config)" } }
 function Get-Wt([string]$n) { "$Repo/.claude/worktrees/bridge-$Pfx-$n" }
 function Get-Br([string]$n) { "bridge/$Pfx/$n" }   # the base branch: what the client last synced
@@ -313,6 +317,7 @@ function Op-Doctor {
         if ($AB_ROOT_COMMIT) { git -C $Repo cat-file -e "$AB_ROOT_COMMIT^{commit}" 2>$null; if ($LASTEXITCODE) { Say FAIL "the repo at $Repo doesn't have this project's first commit: it's another project, or a shallow clone" } }
         git -C $Repo check-ignore -q ".claude/worktrees/bridge-$Pfx-x" 2>$null
         if ($LASTEXITCODE) { Say warn "$Repo doesn't ignore .claude/worktrees/: the owner's 'git status' there lists job worktrees as untracked (add it to .gitignore or .git/info/exclude)" }
+        if (Test-Tracked) { Say FAIL $TrackedMsg }
         $ac = "$(git -C $Repo config core.autocrlf)"
         if ($ac -eq 'true') { Say warn "core.autocrlf=true here: files check out with CRLF; a test that compares committed files byte for byte needs '-text' in .gitattributes" }
     } else { Say FAIL "no git repo at $Repo (the peer's `"repo`" in the agent-bridge config)" }
@@ -742,6 +747,7 @@ function Invoke-AbOp([string]$Op) {
         rm_bundles = 'Op-RmBundles'; remove = 'Op-Remove'; locate = 'Op-Locate'; result = 'Op-Result'; clean_scan = 'Op-CleanScan'; sweep = 'Op-Sweep'; run = 'Op-Run'
         exchange = 'Op-Exchange'; confirm = 'Op-Confirm'; ping = 'Op-Ping'; locate_repo = 'Op-LocateRepo'; activity = 'Op-Activity' }
     if (-not $map.ContainsKey($Op)) { Fail "unknown operation '$Op' (client and peer versions differ?)" }
+    if ($Op -notin 'ping', 'locate_repo', 'activity', 'doctor' -and (Test-Tracked)) { Fail $TrackedMsg }   # (doctor says it as a FAIL line)
     $journal = [bool](Get-Command Add-AbjEvent -ErrorAction SilentlyContinue) -and $Pfx -ne $AB_PEER   # (a machine's own monitor reading itself: nothing)
     $quiet = $Op -in 'ping', 'exchange', 'confirm', 'status', 'activity', 'logs', 'wait', 'ls', 'result', 'locate', 'clean_scan', 'rm_bundles', 'sync_prep', 'checkout_prep', 'fetch_prep', 'check', 'doctor', 'locate_repo'
     if ($journal) { Set-AbjPresence $Pfx $AB_SESSION $Op $ProjName }

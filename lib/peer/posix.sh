@@ -41,6 +41,10 @@ ab_login_shell() {
 lp="$("$(ab_login_shell)" -lc 'printf %s "$PATH"' < /dev/null 2>/dev/null)" && [ -n "$lp" ] && PATH="$lp"
 export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
 
+# The mailbox and the job folders beside it are made here by agent-bridge, never brought in by the repository: a clone
+# that tracks files under .claude/agent-bridge could carry planted messages, counters or job results
+ab_tracked() { [ -n "${AB_REPO:-}" ] && [ -n "$(git -C "$repo" ls-files -- .claude/agent-bridge 2>/dev/null | head -1)" ]; }
+AB_TRACKED="the repository at $repo tracks files under .claude/agent-bridge/ (git ls-files .claude/agent-bridge lists them). A mailbox is made on each machine, never brought in by a repository, so agent-bridge doesn't use this one. Look at those files; to use a mailbox here, the repository must stop tracking that folder"
 ab_init() {
   mkdir -p "$bridge/jobs" "$bridge/inbox" "$bridge/read" "$bridge/archive" "$bridge/outbox" "$bridge/sent" \
     "$bridge/status" "$bridge/bundles" || ab_fail "can't create $bridge"
@@ -334,6 +338,7 @@ op_doctor() {
     fi
     git -C "$repo" check-ignore -q ".claude/worktrees/bridge-$pfx-x" 2>/dev/null \
       || say warn "$repo doesn't ignore .claude/worktrees/: the owner's 'git status' there lists job worktrees as untracked (add it to .gitignore or .git/info/exclude)"
+    ! ab_tracked || say FAIL "$AB_TRACKED"
   else
     say FAIL "no git repo at $repo (the peer's \"repo\" in the agent-bridge config)"
   fi
@@ -761,6 +766,7 @@ ab_op() {
     check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm|ping|locate_repo|activity) ;;
     *) ab_fail "unknown operation '$1' (client and peer versions differ?)" ;;
   esac
+  case $1 in ping|locate_repo|activity|doctor) ;; *) ! ab_tracked || ab_fail "$AB_TRACKED" ;; esac   # (doctor says it as a FAIL line)
   if declare -F abj_add >/dev/null && [ "$pfx" != "${AB_PEER:-}" ]; then   # (a machine's own monitor reading itself: nothing)
     abj_presence "$pfx" "${AB_SESSION:-}" "$1" "${repo##*/}"
     case $1 in

@@ -503,7 +503,13 @@ function Get-JobFiles {
 }
 
 # --- Messages on this machine ---
+# The mailbox is made on each machine by agent-bridge, never brought in by a repository: files git tracks under it could
+# be planted messages, tasks or counters, and a cloned repository isn't trusted with them (checked once per run)
+$BridgeTracked = "this repository tracks files under .claude/agent-bridge/ (git ls-files .claude/agent-bridge lists them). A mailbox is made on each machine, never brought in by a repository, so agent-bridge doesn't use this one. Look at those files; to use a mailbox here, the repository must stop tracking that folder"
+function Test-BridgeTracked { if (-not $Main) { return $false }; [bool]@(git -C $Main ls-files -- .claude/agent-bridge 2>$null | Select-Object -First 1).Count }
+$script:BridgeChecked = $false
 function Initialize-LocalBridge {
+    if (-not $script:BridgeChecked) { if (Test-BridgeTracked) { Stop-Usage $BridgeTracked }; $script:BridgeChecked = $true }
     foreach ($d in 'jobs', 'inbox', 'read', 'archive', 'outbox', 'sent', 'status', 'bundles', 'metrics') {
         if (-not (Test-Path -LiteralPath "$Bridge/$d")) { [void](New-Item -ItemType Directory -Force "$Bridge/$d") }
     }
@@ -1233,9 +1239,12 @@ try {
                     elseif ($ep) { "FAIL  $Peer's answer isn't one agent-bridge asks for (its clock isn't a number)"; $fails++ }
                 } else { "FAIL  ssh login or the peer side failed: $($r.Reason)"; $fails++ }
             } else { "FAIL  port $port on $hn doesn't answer: $Peer is asleep or off, off the LAN, or its firewall drops this machine's address ($(Get-MyIPs)). Skipped the peer's checks."; $fails++ }
-            Initialize-LocalBridge
-            $n = @(Get-ChildItem -LiteralPath "$Bridge/outbox/$Peer" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
-            if ($n) { "warn  $n message(s) for $Peer wait in this machine's outbox (agent-bridge $Peer exchange)" } else { "ok    outbox for $Peer empty" }
+            if (Test-BridgeTracked) { "FAIL  $BridgeTracked"; $fails++ }
+            else {
+                Initialize-LocalBridge
+                $n = @(Get-ChildItem -LiteralPath "$Bridge/outbox/$Peer" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
+                if ($n) { "warn  $n message(s) for $Peer wait in this machine's outbox (agent-bridge $Peer exchange)" } else { "ok    outbox for $Peer empty" }
+            }
             if ($fails) { "$fails problem(s) found."; $rc = 1 } else { 'All checks passed.' }
         }
         'status' {
@@ -1607,6 +1616,7 @@ try {
             # --quiet (the plugin's monitor, in every session): nothing at all where there's nothing to watch: no peers,
             # or "watch": {"auto": false} in the config
             if ($Opt.quiet -and (-not $Peers.Count -or ($Cfg.watch -is [Collections.IDictionary] -and $Cfg.watch.auto -eq $false))) { break }
+            if ($Opt.quiet -and (Test-BridgeTracked)) { "agent-bridge: $BridgeTracked"; break }   # one line for the session, then nothing
             Initialize-LocalBridge
             $start = Get-Date; $last = [datetime]::MinValue; $down = ''; $seen = @{}
             if ($Opt.new) { foreach ($f in Get-InboxFiles) { $seen[$f.BaseName] = 1 } }

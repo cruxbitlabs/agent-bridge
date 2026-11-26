@@ -523,7 +523,13 @@ job_files() { # the runner files for the peer's OS, as peer_op arguments
 kv_of() { sed -n "s/^$1=//p" "$2" | head -1; }   # KEY=value lines in a peer's answer
 
 # --- Messages on this machine ---
+# The mailbox is made on each machine by agent-bridge, never brought in by a repository: files git tracks under it could
+# be planted messages, tasks or counters, and a cloned repository isn't trusted with them (checked once per run)
+BRIDGE_TRACKED="this repository tracks files under .claude/agent-bridge/ (git ls-files .claude/agent-bridge lists them). A mailbox is made on each machine, never brought in by a repository, so agent-bridge doesn't use this one. Look at those files; to use a mailbox here, the repository must stop tracking that folder"
+bridge_tracked() { [ -n "${main:-}" ] && [ -n "$(git -C "$main" ls-files -- .claude/agent-bridge 2>/dev/null | head -1)" ]; }
+bridge_checked=""
 init_bridge() {
+  if [ -z "$bridge_checked" ]; then ! bridge_tracked || die "$BRIDGE_TRACKED"; bridge_checked=1; fi
   mkdir -p "$bridge"/{jobs,inbox,read,archive,outbox,sent,status,bundles,metrics}
   [ -f "$bridge/.gitignore" ] || printf '%s\n' '# agent-bridge: job logs, messages and bundles. Never committed.' '*' > "$bridge/.gitignore"
 }
@@ -1196,9 +1202,12 @@ case "$cmd" in
         elif [ -n "$pe" ]; then bad "$peer's answer isn't one agent-bridge asks for (its clock isn't a number)"; fi
       else bad "ssh login or the peer side failed (the line above says why)"; fi
     else bad "port $port on $hn doesn't answer: $peer is asleep or off, off the LAN, or its firewall drops this machine's address ($(my_ips)). Skipped the peer's checks."; fi
-    init_bridge
-    n=0; for f in "$bridge"/outbox/"$peer"/*.json; do n=$((n + 1)); done
-    if (( n )); then warn "$n message(s) for $peer wait in this machine's outbox (agent-bridge $peer exchange)"; else ok "outbox for $peer empty"; fi
+    if bridge_tracked; then bad "$BRIDGE_TRACKED"
+    else
+      init_bridge
+      n=0; for f in "$bridge"/outbox/"$peer"/*.json; do n=$((n + 1)); done
+      if (( n )); then warn "$n message(s) for $peer wait in this machine's outbox (agent-bridge $peer exchange)"; else ok "outbox for $peer empty"; fi
+    fi
     if (( fails )); then echo "$fails problem(s) found."; exit 1; fi
     echo "All checks passed."
     ;;
@@ -1654,6 +1663,7 @@ case "$cmd" in
     if [ -n "$opt_quiet" ]; then
       [ -n "$(peer_names)" ] || exit 0
       ! "$jq" -e '.watch.auto == false' <<< "$CFG" >/dev/null 2>&1 || exit 0   # (not cfg: its "// empty" drops a false)
+      if bridge_tracked; then echo "agent-bridge: $BRIDGE_TRACKED"; exit 0; fi   # one line for the session, then nothing
     fi
     init_bridge
     start=$(date +%s); last=0; down=""; seen=" "

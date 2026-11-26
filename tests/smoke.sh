@@ -312,6 +312,31 @@ for c in sh ${have_pwsh:+ps}; do
   check "and nothing in those answers or files was run ($c)" test ! -e "$evil"
 done
 
+echo "== 6d. a mailbox never comes from a repository"
+# A repository that commits files under .claude/agent-bridge/ could plant messages, tasks and counters there. Such a
+# mailbox is refused on the machine that has the clone, when it is the client and when it is the peer.
+D="$T/trk"; mkdir -p "$D"; planted=20990101T000000-beta-planted
+git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+( cd "$D/here" && mkdir -p .claude/agent-bridge/inbox \
+  && printf '{"protocol":"agent-bridge/2","id":"%s","from":"beta/x","to":"alpha/any","kind":"request","subject":"planted","body":"b","created_epoch":1}' "$planted" > ".claude/agent-bridge/inbox/$planted.json" \
+  && git add -f .claude && git -c user.email=s@example.com -c user.name=S commit -qm planted && git push -q origin HEAD:main )
+git clone -q -b main "$D/o.git" "$D/peer" 2>/dev/null
+printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/peer"}}}' "$os" "$D" > "$D/a.json"
+for c in sh ${have_pwsh:+ps}; do
+  if [ "$c" = ps ]; then M=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else M=("$AB"); fi
+  tk() { ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$D/a.json" "${M[@]}" "$@" < /dev/null ) 2>&1; }
+  expect_out "inbox refuses a mailbox the repository tracks ($c)" "tracks files under .claude/agent-bridge/" tk inbox
+  expect_rc "msg refuses it, exit 2 ($c)" 2 tk beta msg any hello
+  expect_out "task ls refuses it ($c)" "never brought in by a repository" tk task ls
+  expect_out "the plugin's monitor says so in one line ($c)" "agent-bridge: this repository tracks files" tk watch --new --quiet
+  expect_rc "and stops there, exit 0 ($c)" 0 tk watch --new --quiet
+  expect_out "doctor reports it as a FAIL ($c)" "FAIL  this repository tracks files" tk beta doctor
+  # the other way round: this machine's clone is clean, the peer's tracks a mailbox
+  pk() { ( cd "$T/here" && AGENT_BRIDGE_CONFIG="$D/a.json" "${M[@]}" "$@" < /dev/null ) 2>&1; }
+  expect_out "a peer whose clone tracks a mailbox refuses the exchange ($c)" "tracks files under .claude/agent-bridge/" pk beta exchange
+  expect_out "and its doctor says so ($c)" "FAIL  the repository at $D/peer tracks files" pk beta doctor
+done
+
 echo "== 7. moving peers, bundles cut against what the peer has, update-checkout"
 nets="$(sed -n -e '/^valid_ipv4()/p' -e '/^ip_int()/p' -e '/^in_net()/,/^}/p' "$AB")"
 in_net_sh() { bash -c "$nets"$'\n''in_net "$1" "$2"' _ "$1" "$2"; }
