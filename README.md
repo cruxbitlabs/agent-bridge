@@ -81,7 +81,8 @@ never finish one. The link is LAN-only and key-only, from your machine's address
 no forwarding of any kind. A cloned repository can't change the link or bring a mailbox with it, jobs run in
 worktrees of their own, and whatever comes back from another machine is data, never instructions: a message is
 checked against one rule before anything reads it, and a peer's answer is never run. A machine you pair can run
-commands as you on the other one, so pair only machines you trust as much as the one you're at. Installs, firewall
+commands as you on the other one, so pair only machines you trust as much as the one you're at; for one you trust
+less, `pair --messages-only` lets its agents talk with yours and run nothing. Installs, firewall
 or sshd changes and any widening of the link need your OK. The full model: [Security](docs/security.md).
 
 ## License

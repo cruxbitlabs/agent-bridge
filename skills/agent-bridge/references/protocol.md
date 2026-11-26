@@ -57,7 +57,8 @@ One UTF-8 JSON file, `<id>.json`, written atomically (a temp file, then a rename
 - `protocol`: this version writes `agent-bridge/3`, which says one thing to a receiver: "shown" receipts are
   understood. Nothing else reads it (a background job's `done` still says `agent-bridge/1`, its task events `/2`).
 - The session part of `to` is a name (a branch, or `AGENT_BRIDGE_SESSION`), a session's id, or `any`. With the
-  exchange a peer lists its live sessions (`LIVELIST`, then `LIVE <name> <id>` lines), so the sender can say when
+  exchange a peer lists its live sessions (`LIVELIST`, then `LIVE <name> <id>` lines, and `WAITS <name> <id> <since> <seconds>` for one that has waited three
+  minutes or more for its owner's approval), so the sender can say when
   nobody has that name; a session's monitor leaves mail for another session that is live there to that session.
 
 **What a message must look like** is one rule, `lib/msg/check.jq` (and `lib/msg/check.ps1`, which gives the same
@@ -143,6 +144,13 @@ still prints every event.
   (`back_ssh` in the config); otherwise they wait in its outbox until this machine's next exchange, `watch` or
   `wait-reply` pulls them.
 - **Duplicates** are dropped by id at every step, so a retry after a dropped link never doubles a message.
+- **Over a messages-only link** (the peer's `"link"` is `"messages"`) no script is sent. The peer's sshd runs its own
+  `agent-bridge serve --peer <this machine>` for this machine's key, which reads one request on stdin
+  (`agent-bridge-serve/1`, then `OP ping|exchange|confirm|activity`, `PROJECT`, `ROOT <the project's first commit>`,
+  `SESSION`, `SINCE`, `IDS`, `REFUSED`, `INCOMING <base64>`, one per line, then `END`) and answers as the peer side
+  does for that operation. The sender is the name bound to the key; the clone is the peer's own, found by `ROOT`;
+  `activity` gives the machine's line and the state of that project's sessions only. Anything that isn't such a
+  request gets `SERVE_ONLY=1` and exit 78.
 - **Checked before anything reads it.** A delivered message must pass the rule above, with the id it was sent under,
   a `from` whose machine is the one that delivered it, and a `to` whose machine is the receiver (1 MB at most).
   Anything else is acknowledged (so it isn't sent again) but kept in `rejected/`, with a line in `rejected.log`

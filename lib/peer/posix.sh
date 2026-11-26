@@ -712,7 +712,9 @@ ab_live() {
         if (now - u >= 86400 || val("project") != p) next
         n = val("name"); if (n == "") n = val("branch"); i = val("session")
         if (n !~ /^[A-Za-z0-9._\/-]+$/) n = "-"
-        if (i ~ /^[A-Za-z0-9._-]+$/) print "LIVE " n " " i }' "$f" 2>/dev/null
+        if (i !~ /^[A-Za-z0-9._-]+$/) next
+        print "LIVE " n " " i
+        if ($0 ~ /"state":"waiting"/ && now - u >= 180) print "WAITS " n " " i " " u " " (now - u) }' "$f" 2>/dev/null
   done
 }
 op_exchange() {

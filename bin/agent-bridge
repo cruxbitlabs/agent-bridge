@@ -9,7 +9,10 @@
 #
 # Finding and pairing machines (these work outside a repo too)
 #   discover [--seconds N] [--json]           machines running agent-bridge on the LAN (pairing now, or advertising)
-#   pair [<peer>] [--network CIDR] [--no-accept] [--timeout S]   pair with a machine that runs `pair` at the same time: both show the
+#   pair [<peer>] [--network CIDR] [--no-accept] [--messages-only] [--timeout S]
+#                                             (--messages-only: the other machine may talk here and run nothing;
+#                                             pair <peer> --limit messages|full changes that later)
+#                                             pair with a machine that runs `pair` at the same time: both show the
 #                                             same 6-digit code; once the owner confirms it on each, keys, host-key
 #                                             pin, ssh config and peers.json are written on both, both directions
 #   pair --check                              what this machine still needs before it can pair (read-only)
@@ -182,6 +185,8 @@ fi
 # an agent CLI's hook (into the activity journal)
 case "${1:-}" in discover|pair|unpair|advertise|fleet|lookup) rm -rf "$tmpd"; exec bash "$plugin/lib/pair/pair.sh" "$@" ;; esac
 [ "${1:-}" != hook ] || { shift; rm -rf "$tmpd"; exec bash "$plugin/lib/activity/hook.sh" "$@"; }
+# (what sshd runs for a machine paired messages-only: this machine's own code, never a script that machine sent)
+[ "${1:-}" != serve ] || { shift; rm -rf "$tmpd"; exec bash "$plugin/lib/peer/serve.sh" "$@"; }
 case "${1:-}" in integrate|install-cli) rm -rf "$tmpd"; exec bash "$plugin/lib/integrate/integrate.sh" "$@" ;; esac   # PATH, other agent CLIs
 # The plugin's monitor (watch --quiet) runs in every session: without jq there's nothing it can watch, so it stays silent
 case " $* " in *" watch "*) case " $* " in *" --quiet "*) [ -n "$jq" ] && [ -x "$jq" ] || exit 0 ;; esac ;; esac
@@ -277,6 +282,11 @@ load_peer() {
   valid_alias "$p_ssh" || die "peer '$peer': \"ssh\" is a Host alias from ~/.ssh/config (letters, digits, . _ -): '$p_ssh'"
   case $p_os in windows|macos|linux) ;; *) die "peer '$peer' needs \"os\": windows, macos or linux (has '$p_os')" ;; esac
   p_repo="$("$jq" -r --arg p "$peer" --arg proj "$project" '(.peers[$p]) as $x | ($x.repos[$proj] // $x.repo // empty) | gsub("\\{project\\}"; $proj)' <<< "$CFG")"
+  # "link": "messages": that machine takes only messages from this one (its key there runs `agent-bridge serve`), and
+  # finds its clone of the project itself
+  p_link="$(peer_cfg '$x.link')"
+  case $p_link in ""|messages) ;; *) die "peer '$peer': \"link\" is \"messages\" or absent (has '$p_link')" ;; esac
+  [ "$p_link" != messages ] || p_repo="${p_repo:-(its own clone)}"
   [ -n "$p_repo" ] || [ -n "${LOAD_NO_REPO:-}" ] || need_repo_later=1
   p_build="$(peer_cfg '$x.build_dir')"; p_jobs="$(peer_cfg '$x.jobs // $x.cargo_jobs')"; p_back="$(peer_cfg '$x.back_ssh')"; p_shell="$(peer_cfg '$x.shell')"
   [ -z "$p_back" ] || valid_alias "$p_back" || die "peer '$peer': \"back_ssh\" is the peer's Host alias for this machine (letters, digits, . _ -): '$p_back'"
@@ -579,9 +589,32 @@ printf "%s\t%s\t%s\t%s\n" "$(date +%s)" "$id" "$from" "$why" >> "$bridge/rejecte
 }
 
 # peer_op <timeout> <operation> [<VAR> <value>]...: run one operation of lib/peer/<os> on the peer
+# A peer that takes only messages from this machine: a request for its own `agent-bridge serve`, not a script.
+# serve_op <timeout> <operation> [<VAR> <value>]...
+serve_op() {
+  local t=$1 op=$2 inc="" ids="" ref="" since=0
+  shift 2
+  case $op in ping|exchange|confirm|activity) ;;
+    *) die "$peer takes only messages from this machine (\"link\": \"messages\" in its entry): messages, tasks, sessions and ping work over this link, '${cmd:-$op}' doesn't" ;; esac
+  while (( $# >= 2 )); do case $1 in AB_INCOMING) inc="$2" ;; AB_IDS) ids="$2" ;; AB_REFUSED) ref="$2" ;; AB_SINCE) since="$2" ;; esac; shift 2; done
+  { printf 'agent-bridge-serve/1\nOP %s\nPROJECT %s\nROOT %s\nSESSION %s\nSINCE %s\n' "$op" "${project:-}" "$( [ -z "${here:-}" ] || root_commit)" "${session:-}" "$since"
+    printf 'IDS %s\nREFUSED %s\nINCOMING %s\nEND\n' "$(printf '%s' "$ids" | tr -s ' ' | sed 's/^ //')" "$(printf '%s' "$ref" | tr -s ' ' | sed 's/^ //')" "$inc"; } > "$tmpd/payload"
+  ssh_call "$t" "$tmpd/payload" "agent-bridge serve"
+}
+save_link() { # this peer's "link": "messages" into the user config (ping found that its key there is a messages-only one)
+  local c='{}' t="$user_cfg.tmp-$$"
+  [ -f "$user_cfg" ] && c="$(cat "$user_cfg")"
+  [ -s "$user_cfg" ] && [ ! -f "$user_cfg.agent-bridge.bak" ] && cp -p "$user_cfg" "$user_cfg.agent-bridge.bak"
+  if "$jq" -e --arg p "$peer" '.peers[$p] | type == "object"' <<< "$c" >/dev/null 2>&1 \
+     && "$jq" --arg p "$peer" '.peers[$p].link = "messages"' <<< "$c" > "$t" 2>/dev/null && chmod 600 "$t" && mv -f "$t" "$user_cfg"; then
+    say "$peer takes only messages from this machine: noted as \"link\": \"messages\" for it in $user_cfg"
+  else rm -f "$t"; say "$peer takes only messages from this machine (set \"link\": \"messages\" for it in your config: $user_cfg couldn't be changed)"; fi
+  CFG="$("$jq" --arg p "$peer" '.peers[$p].link = "messages"' <<< "$CFG")"; p_link=messages
+}
 peer_op() {
   local t=$1 op=$2 pre="" lib
   shift 2
+  if [ "${p_link:-}" = messages ]; then serve_op "$t" "$op" "$@"; return; fi
   set -- AB_REPO "$p_repo" AB_ORIGIN "$self" AB_PEER "$peer" AB_NAME "${name:-}" AB_SESSION "$session" AB_SHELL "$p_shell" \
     AB_BUILD_ROOT "$p_build" AB_JOBS "$p_jobs" AB_MAX_JOBS "$(peer_cfg '$x.max_jobs')" AB_CARGO_TARGET "$p_cargo_target" AB_FETCH "$p_fetch" \
     AB_ENV_B64 "$(printf '%s' "$p_env" | b64)" AB_BACK_SSH "$p_back" AB_BACK_RECV "$( [ -z "$p_back" ] || back_recv)" \
@@ -765,7 +798,7 @@ refuse_out() { # <id> <by> <why>: out of the outbox into refused/, with a line i
 }
 exchange() {
   init_bridge
-  local incoming="" f id line got="" bad="" t
+  local incoming="" f id line got="" bad="" t waits=""
   EX_GOT=""; EX_REFUSED=""; EX_NOREPO=""; EX_LIVE=""
   mkdir -p "$mail/outbox/$peer"
   for f in "$mail/outbox/$peer"/*.json; do id="${f##*/}"; id="${id%.json}"; incoming+="$id"$'\t'"$(b64 "$f")"$'\n'; done
@@ -776,6 +809,8 @@ exchange() {
       NOREPO) EX_NOREPO=1 ;;
       LIVELIST) EX_LIVE="-"$'\n' ;;
       "LIVE "*) [[ ${line#LIVE } =~ ^[A-Za-z0-9._/-]+\ [A-Za-z0-9._-]+$ ]] && EX_LIVE+="${line#LIVE }"$'\n' ;;
+      # (a session there that has waited for its owner: "<name> <id> <since, its clock> <seconds>"; watch says so once)
+      "WAITS "*) [[ ${line#WAITS } =~ ^[A-Za-z0-9._/-]+\ [A-Za-z0-9._-]+\ [0-9]{1,12}\ [0-9]{1,9}$ ]] && waits+="${line#WAITS }"$'\n' ;;
       "REJECTED "*) line="${line#REJECTED }"; id="${line%% *}"
         [[ $id =~ ^[A-Za-z0-9-]+$ ]] && refuse_out "$id" "$peer" "$(printf '%s' "${line#* }" | safe_text | tr -d '\t' | cut -c1-200)" ;;
       "ACK "*) id="${line#ACK }"; [[ $id =~ ^[A-Za-z0-9-]+$ ]] || continue
@@ -794,7 +829,10 @@ exchange() {
     esac
   done < "$tmpd/ex.out"
   EX_GOT="$got"
-  if [ -n "$EX_NOREPO" ]; then say "$peer has no clone of '$project' at $p_repo: nothing can be delivered there yet"; return 3; fi
+  if [ -n "$EX_LIVE" ] && { [ -n "$waits" ] || [ -s "$mail/.waits-$peer" ]; }; then   # (for every watch here, also the ones that skip this exchange)
+    printf '%s' "$waits" > "$mail/.waits-$peer.tmp-$$" && mv -f "$mail/.waits-$peer.tmp-$$" "$mail/.waits-$peer"
+  fi
+  if [ -n "$EX_NOREPO" ]; then say "$peer has no clone of '$project'$( [ "${p_link:-}" = messages ] || printf ' at %s' "$p_repo"): nothing can be delivered there yet"; return 3; fi
   if [ -n "$got" ]; then peer_op 60 confirm AB_IDS "$got" AB_REFUSED "$bad" > /dev/null 2>&1 || true; fi
   return 0
 }
@@ -837,6 +875,23 @@ link_changes() { # <file of "<peer>: <reason>" lines>
     printf '%s' "$now" | grep -qxF "$n" || echo "link up: $n"
   done <<< "$LINK_DOWN"
   LINK_DOWN="$now"
+}
+# Sessions on other machines that wait for their owner's approval (what the last exchange with each peer listed): one
+# line each, once for each time a session starts to wait
+WAITED=""
+wait_changes() {
+  local f p n i since secs
+  for f in "$mail"/.waits-*; do
+    [ -s "$f" ] || continue
+    case $f in *.tmp-*) continue ;; esac
+    p="${f##*/.waits-}"
+    while read -r n i since secs; do
+      is_num "$since" && is_num "$secs" || continue
+      case $'\n'"$WAITED" in *$'\n'"$p $i $since"$'\n'*) continue ;; esac
+      WAITED+="$p $i $since"$'\n'
+      echo "waiting: $p/$n (id $i) has waited $(( 10#$secs / 60 ))m for its owner's approval at that machine"
+    done < "$f"
+  done
 }
 post_msg() { # kind to text reply_to; exit 75 when it's queued
   post_msg_rc "$@" || exit $?
@@ -1325,8 +1380,14 @@ ping_line() {
   local t0 t1 rc=0 e up skew
   t0="$(now_ms)"
   peer_op 25 ping > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
-  t1="$(now_ms)"
   [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
+  # Its key there is a messages-only one (it answered a script with SERVE_ONLY=1): noted, and asked again its way
+  if (( rc == 78 )) && [ "${p_link:-}" != messages ] && [ "$(kv_of SERVE_ONLY "$tmpd/ping")" = 1 ]; then
+    save_link; rc=0; t0="$(now_ms)"
+    peer_op 25 ping > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
+    [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
+  fi
+  t1="$(now_ms)"
   if (( rc )) || [ "$(kv_of PONG "$tmpd/ping")" != 1 ]; then
     echo "$peer down $(grep -v '^$' "$tmpd/ping.err" | tail -1 | sed -e 's/^agent-bridge: //' -e 's/^ssh [^ ]* failed: //')"; return 1
   fi
@@ -1545,10 +1606,10 @@ case "$cmd" in
       proj='{}'
       if [ -z "$opt_all" ] && [ -n "$main" ]; then
         proj="$("$jq" -n --arg m "$self" --arg p "${main##*/}" '{($m): $p}')"; saved="$peer"
-        for p in $all; do peer="$p"; LOAD_NO_REPO=1 load_peer; r="${p_repo%/}"; r="${r##*[/\\]}"; [ -z "$r" ] || proj="$("$jq" --arg m "$p" --arg p "$r" '. + {($m): $p}' <<< "$proj")"; done
+        for p in $all; do peer="$p"; LOAD_NO_REPO=1 load_peer; r="${p_repo%/}"; r="${r##*[/\\]}"; [ "$p_link" != messages ] || r="*"; [ -z "$r" ] || proj="$("$jq" --arg m "$p" --arg p "$r" '. + {($m): $p}' <<< "$proj")"; done
         peer="$saved"
       fi
-      "$jq" --argjson proj "$proj" '[.sessions[] | select(.state != "ended" and (($proj | length) == 0 or (.project // "") == ($proj[.machine] // "")))]' "$tmpd/mon.model" > "$tmpd/sessions.json"
+      "$jq" --argjson proj "$proj" '[.sessions[] | select(.state != "ended" and (($proj | length) == 0 or ($proj[.machine] // "") == "*" or (.project // "") == ($proj[.machine] // "")))]' "$tmpd/mon.model" > "$tmpd/sessions.json"
       if [ -n "$opt_json" ]; then cat "$tmpd/sessions.json"; exit 0; fi
       if [ "$("$jq" length "$tmpd/sessions.json")" = 0 ]; then echo "No live agent sessions$( [ -n "$opt_all" ] || [ -z "$main" ] || echo " in ${main##*/}") (they show up once the agent-bridge hooks run in them)."
       else "$jq" -r --argjson now "$(date +%s)" 'def age: if . < 60 then "\(.)s" elif . < 3600 then "\(. / 60 | floor)m" elif . < 86400 then "\(. / 3600 | floor)h" else "\(. / 86400 | floor)d" end;
@@ -2011,6 +2072,7 @@ case "$cmd" in
         [ -n "${AGENT_BRIDGE_SESSION:-}" ] || [ -z "$own" ] || { b="$(git -C "$here" branch --show-current 2>/dev/null || true)"; [ -z "$b" ] || session="$(printf '%s' "$b" | tr -c 'A-Za-z0-9._/-' '-')"; }
         EX_THROTTLE=$(( opt_interval > 2 ? opt_interval - 1 : 1 )) exchange_all "$tmpd/down" || true
         link_changes "$tmpd/down"
+        wait_changes
         # A peer with no clone of this project has no mailbox to reach: said once, and never by the plugin's monitor
         nb="$(paste -sd' ' - < "$tmpd/down.nobox")"
         if [ -z "$opt_quiet" ] && [ -n "$nb" ] && [ "$nb" != "$nobox" ]; then echo "no mailbox for '$project' on: $nb (no clone of it there yet)"; fi

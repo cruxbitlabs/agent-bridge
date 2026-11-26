@@ -141,11 +141,46 @@ Windows firewall rule). An address outside that list is refused: the link fails 
   what will actually be applied.
 - **Connect out only:** `agent-bridge pair --no-accept` pairs a machine that never accepts connections (it can use
   the other, not the other way round).
+- **For messages only:** `agent-bridge pair --messages-only` lets the other machine in to talk, and for nothing
+  else ([below](#a-machine-that-may-only-talk)).
 - **A peer reached over a VPN** (Tailscale, WireGuard): set `AGENT_BRIDGE_MY_IPS=100.64.0.5` on that machine, or pass
   `--network` on the other side.
 
 Each side records what the other accepts from it (`allowed_from` in its config), so `doctor` can tell you when your
 address has moved outside it.
+
+## A machine that may only talk
+
+An ordinary pairing gives the other machine a login as you, limited to its addresses: that is what jobs, `sync` and
+`run` need. For a machine you want your agents to talk with but not to run things here (a teammate's, a machine you
+trust less than your own), pair with `--messages-only` on **your** side:
+
+```
+agent-bridge install-cli            # once: the agent-bridge command at a path that stays (~/.local/bin)
+agent-bridge pair --messages-only   # while the other machine runs: agent-bridge pair
+```
+
+Its key is then let in with a forced command, `agent-bridge serve --peer <its name>`. Whatever that machine asks
+for, sshd runs that and nothing else: this machine's own installed code, which
+
+- takes messages and task events from it and hands it the ones waiting for it, checked by this machine's rule, with
+  the sender fixed by the key: it can't write as another machine;
+- tells it which agent sessions are live in that project and whether they work, wait or are idle. Not what they
+  do, not what they were asked, no jobs, no other project;
+- answers `ping`.
+
+No script it sends is run; no job, `sync`, `run`, `fetch` or `status`. Each side says what the other may do there:
+`--messages-only` on one side leaves the other side's choice as it is, and both sides can pass it.
+
+- **Which clones it reaches.** A message is for a project; this machine delivers it into its own clone of that
+  project, found by the project's first commit in the usual source folders. To say it yourself:
+  `"serve": {"repos": ["~/src/app"], "search": false}` in this machine's config offers only the clones listed.
+- **On the other machine** the first `agent-bridge <this machine> ping` (pairing runs one) notes
+  `"link": "messages"` for this machine in its config. From then on `msg`, `task`, `inbox`, `watch`, `sessions`,
+  `wait-idle` and `ping` work over the link, and anything else says that this peer takes only messages.
+- **Changing it later, without pairing again:** `agent-bridge pair <peer> --limit messages` and
+  `agent-bridge pair <peer> --limit full` rewrite that machine's line in `authorized_keys`.
+- Not offered on a Windows machine yet (a Windows machine can be the one that is let in for messages only).
 
 ## What pairing writes
 

@@ -50,11 +50,11 @@ export AGENT_BRIDGE_DISCOVERY=off   # never the real LAN; section 8 uses a folde
 command -v jq >/dev/null 2>&1 || { echo "jq is needed"; exit 2; }
 
 echo "== 1. syntax"
-for f in "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/lib/integrate/*.sh "$root"/setup/*.sh "$root"/tests/*.sh; do
+for f in "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/peer/serve.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/lib/integrate/*.sh "$root"/setup/*.sh "$root"/tests/*.sh; do
   check "bash -n ${f#"$root"/}" bash -n "$f"
 done
 if command -v shellcheck >/dev/null 2>&1; then
-  check "shellcheck (warnings)" shellcheck -s bash -S warning -e SC2154,SC2088 "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/lib/integrate/*.sh "$root"/setup/*.sh
+  check "shellcheck (warnings)" shellcheck -s bash -S warning -e SC2154,SC2088 "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/peer/serve.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/lib/integrate/*.sh "$root"/setup/*.sh
 else echo "skip  shellcheck (not installed)"; fi
 if [ -n "$have_pwsh" ]; then
   for f in "$root"/bin/*.ps1 "$root"/lib/peer/*.ps1 "$root"/lib/job/*.ps1 "$root"/lib/pair/*.ps1 "$root"/lib/discovery/*.ps1 "$root"/lib/activity/*.ps1 "$root"/lib/integrate/*.ps1 "$root"/lib/msg/*.ps1 "$root"/setup/*.ps1; do
@@ -554,6 +554,29 @@ pair_flow() { # <label> <client a> <client b> [wrong]
   check "$L: no pin, block, key or peer left" test -z "$(grep -l bridge-beta "$A/ssh/known_hosts" "$A/ssh/config" 2>/dev/null)" -a ! -e "$A/ssh/agent_bridge_beta_ed25519" -a "$(jq -c '.peers | keys' "$A/peers.json")" = '["keep"]'
   check "$L: the rest of the ssh config is intact" grep -q '^Host other$' "$A/ssh/config"
 }
+# pair --messages-only: the other machine's key is let in with a forced command, this machine's own serve
+mo_flow() { # <label> <client a> <client b: the one that lets a in for messages only>
+  local L=$1 A="$T/pair-$1/alpha" B="$T/pair-$1/beta" ca i want
+  side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20
+  expect_out "$L: --messages-only needs the command at a path that stays" "install-cli" as "$B" "$3" pair --messages-only --bg
+  mkdir -p "$B/.local/bin"; printf '#!/bin/sh\nexit 0\n' > "$B/.local/bin/agent-bridge"; chmod +x "$B/.local/bin/agent-bridge"
+  expect_out "$L: it can't go with --no-accept" "nothing here at all" as "$B" "$3" pair --messages-only --no-accept
+  as "$A" "$2" pair --bg > "$T/pair-$L.a" & as "$B" "$3" pair --messages-only --bg > "$T/pair-$L.b" &
+  wait
+  ca="$(net_code "$T/pair-$L/net")"
+  [[ $ca =~ ^[0-9]{6}$ ]] || { bad "$L: no code [$ca]"; sed 's/^/      /' "$T/pair-$L.a" "$T/pair-$L.b" | tail -12; return; }
+  owner_types "$ca" "$A" "$2" pair --confirm > /dev/null & owner_types "$ca" "$B" "$3" pair --confirm > /dev/null &
+  wait
+  for i in $(seq 1 20); do grep -q '^phase=done' "$A/cache/agent-bridge/pair/state" && grep -q '^phase=done' "$B/cache/agent-bridge/pair/state" && break; sleep 1; done
+  want="from=\"192.0.2.10\",restrict,command=\"'$B/.local/bin/agent-bridge' serve --peer alpha\" ssh-ed25519 $(awk '{ print $2 }' "$A/ssh/agent_bridge_beta_ed25519.pub") agent-bridge alpha to beta"
+  check "$L: beta lets alpha's key in with its own serve as the command" grep -qxF "$want" "$B/ssh/authorized_keys"
+  check "$L: alpha lets beta in as usual (each side says what the other may do there)" grep -q "^from=\"192.0.2.20\",restrict ssh-ed25519 " "$A/ssh/authorized_keys"
+  expect_out "$L: pair <peer> --limit full makes it a full key again" "a full one again" as "$B" "$3" pair alpha --limit full
+  check "$L: one line for alpha, without a command" test "$(grep -c 'agent-bridge alpha to beta$' "$B/ssh/authorized_keys")" = 1 -a "$(grep -c 'command=' "$B/ssh/authorized_keys")" = 0
+  expect_out "$L: and --limit messages limits it again" "runs only this machine's serve" as "$B" "$3" pair alpha --limit messages
+  check "$L: the same line as pairing wrote" grep -qxF "$want" "$B/ssh/authorized_keys"
+  expect_out "$L: --limit for a machine that isn't paired says so" "has no key here" as "$B" "$3" pair gamma --limit messages
+}
 # This machine's code reaches the owner in a window on its desktop; its text goes in on stdin, never on a command line
 mkdir -p "$T/codewin"
 cat > "$T/codewin/osascript" <<'STUB'
@@ -713,6 +736,8 @@ done
 pair_flow bash-bash sh sh
 pair_flow wrong-code sh sh wrong
 if [ -n "$have_pwsh" ]; then pair_flow bash-pwsh sh ps; pair_flow pwsh-pwsh ps ps; fi
+mo_flow messages-only-bash sh sh
+[ -z "$have_pwsh" ] || mo_flow messages-only-pwsh sh ps
 side "$T/netcheck/alpha" alpha 192.0.2.10
 for c in sh ${have_pwsh:+ps}; do
   for n in 0.0.0.0/0 8.8.8.0/24 10.0.0.0/8 203.0.0.0/16 198.51.7.0/24 192.0.0.0/24; do
@@ -1065,6 +1090,14 @@ sess_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   hook reviewer "$s2" stop
   expect_rc "$L: and returns 0 once it has stopped" 0 A beta wait-idle "$s2" --timeout 20
   expect_rc "$L: a session nobody has is exit 1" 1 A beta wait-idle nosuch --timeout 6
+  # A session there that has waited for its owner's approval for some minutes: every watch here says so, once
+  ( cd "$D/peer" && export AGENT_BRIDGE_CONFIG="$D/b.json" AGENT_BRIDGE_SESSION=reviewer; printf '{"session_id":"%s","cwd":"%s","notification_type":"permission_prompt","message":"Claude needs your permission to use Bash"}' "$s2" "$D/peer" | cl "$CB" hook notify --agent claude ) > /dev/null 2>&1
+  x="$(A watch --once --timeout 5 | grep '^waiting: ' || true)"
+  if [ -z "$x" ]; then ok "$L: a session that has only just begun to wait is not announced"; else bad "$L: announced at once: $x"; fi
+  for f in "$XDG_STATE_HOME/agent-bridge/activity/sessions/"*"$s2"*.json; do jq -c '.updated -= 380' "$f" > "$f.t" && mv -f "$f.t" "$f"; done
+  A exchange > /dev/null   # (the watch below may skip its first exchange: this one was a moment ago)
+  x="$(A watch --interval 2 --timeout 8 | grep '^waiting: ' || true)"
+  case $x in "waiting: beta/reviewer (id $s2) has waited 6m for its owner's approval at that machine") ok "$L: watch says a session there has waited for its owner, once" ;; *) bad "$L: the waiting line"; printf '%s\n' "$x" | sed 's/^/      /' | tail -4 ;; esac
   hook "" "$s1" session-end; hook reviewer "$s2" session-end
   # The receiver's say ("inbox" in its own config): hold a peer's messages for the owner, refuse them, or cap their rate
   local ha="$D/here/.git/agent-bridge-mail" mh mr
@@ -1090,6 +1123,86 @@ sess_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
 }
 sess_flow sessions-bash sh sh
 if [ -n "$have_pwsh" ]; then sess_flow sessions-mixed sh ps; sess_flow sessions-pwsh ps ps; fi
+
+echo "== 9d. a messages-only link: the other side's key runs this machine's own serve, never a script"
+# alpha is paired messages-only with beta: beta's sshd runs `agent-bridge serve --peer alpha` for alpha's key, whatever
+# alpha asks for. A stand-in ssh does that here (beta's clone is in its home's src/, found by the project's first
+# commit). beta can't reach alpha at all: its messages wait until alpha pulls them.
+link_flow() { # <label> <client a: sh|ps> <client b (the serving side): sh|ps>
+  local L=$1 CA=$2 CB=$3 D="$T/lk-$1" hbb x m1 r1 tid fid sv
+  mkdir -p "$D/bin" "$D/home/src" "$D/cache"
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+  ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m "one $L" && git push -q origin HEAD:main ); git clone -q -b main "$D/o.git" "$D/home/src/peer" 2>/dev/null
+  hbb="$D/home/src/peer/.git/agent-bridge-mail"
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s"}}}' "$os" > "$D/a.json"
+  printf '{"self":"beta","peers":{"alpha":{"ssh":"down","os":"%s","repo":"%s/here"}}}' "$os" "$D" > "$D/b.json"
+  if [ "$CB" = ps ]; then sv="pwsh -NoProfile -File '$root/bin/agent-bridge.ps1'"; else sv="'$AB'"; fi
+  cat > "$D/bin/ssh" <<FAKE
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = -G ] && { echo "hostname 192.0.2.66"; echo "user smoke"; exit 0; }; done
+n=\$#; host="\${@:n-1:1}"
+case \$host in
+  b) cd "$D/home" && HOME="$D/home" AGENT_BRIDGE_CONFIG="\${LK_CFG:-$D/b.json}" exec $sv serve --peer alpha ;;   # (the forced command: what was asked for is not looked at)
+  *) cat > /dev/null; echo "ssh: connect to host \$host port 22: Connection refused" >&2; exit 255 ;;
+esac
+FAKE
+  chmod +x "$D/bin/ssh"
+  cl() { if [ "$1" = ps ]; then pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" "${@:2}"; else "$AB" "${@:2}"; fi; }
+  A() { ( cd "$D/here" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$D/bin:$PATH" XDG_CACHE_HOME="$D/cache" AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead && cl "$CA" "$@" < /dev/null ) 2>&1; }
+  B() { ( cd "$D/home/src/peer" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$D/bin:$PATH" XDG_CACHE_HOME="$D/cache" AGENT_BRIDGE_CONFIG="$D/b.json" AGENT_BRIDGE_SESSION=worker && cl "$CB" "$@" < /dev/null ) 2>&1; }
+  An() { ( export LK_CFG="$D/b-nosearch.json"; A "$@" ); }; Al() { ( export LK_CFG="$D/b-listed.json"; A "$@" ); }   # beta with another config of its own
+  SV() { "$D/bin/ssh" -- b ignored 2>&1; }   # beta's sshd, for alpha's key: stdin is all that reaches serve
+  # The first ping finds out what the link is, and notes it
+  x="$(A beta ping)"
+  case $x in *"beta up "*) ok "$L: ping answers over a messages-only link" ;; *) bad "$L: ping"; printf '%s\n' "$x" | sed 's/^/      /' | tail -4 ;; esac
+  case $x in *"takes only messages from this machine"*) ok "$L: and says what the link is for" ;; *) bad "$L: nothing said about the link" ;; esac
+  check "$L: \"link\": \"messages\" is noted in the config" jq -e '.peers.beta.link == "messages"' "$D/a.json"
+  # Messages and tasks both ways: pushed there, and pulled from there
+  m1="$(A beta msg any --request "over the messages link" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  check "$L: a message is delivered into the clone found by the project's first commit" test -n "$m1" -a -f "$hbb/inbox/$m1.json"
+  check "$L: it says who sent it" jq -e '.from == "alpha/lead"' "$hbb/inbox/$m1.json"
+  expect_rc "$L: the other side's answer waits there (it can't connect: 75)" 75 B alpha msg any "the way back"
+  r1="$(ls "$hbb/outbox/alpha" | head -1)"; r1="${r1%.json}"
+  A exchange > /dev/null
+  expect_out "$L: and is pulled over the link" "the way back" A inbox
+  check "$L: confirmed, so it is 'sent' there" test -n "$r1" -a -f "$hbb/sent/$r1.json"
+  tid="$(A beta task new "port the loader" -d "Done means: tests pass." | tail -1)"
+  B task accept "$tid" "on it" > /dev/null; A exchange > /dev/null
+  expect_out "$L: a task goes there and its state comes back" "accepted" A task show "$tid"
+  # Who is there: the sessions of this project and their state, nothing of what they do or were asked
+  ( cd "$D/home/src/peer" && export AGENT_BRIDGE_CONFIG="$D/b.json"; unset AGENT_BRIDGE_SESSION
+    printf '{"session_id":"lk1-%s","cwd":"%s","prompt":"the secret plan"}' "$L" "$D/home/src/peer" | cl "$CB" hook session-start --agent claude
+    printf '{"session_id":"lk1-%s","cwd":"%s","prompt":"the secret plan"}' "$L" "$D/home/src/peer" | cl "$CB" hook prompt --agent claude ) > /dev/null 2>&1
+  expect_out "$L: sessions lists the sessions there" "beta/main  id=lk1-$L  claude  peer  working" A sessions
+  x="$(A beta activity)"
+  case $x in *"secret plan"*|*"EVENT "*|*"JOB "*) bad "$L: activity over a messages-only link tells what a session does"; printf '%s\n' "$x" | sed 's/^/      /' | cut -c1-160 | tail -4 ;; *) ok "$L: and nothing of what they do or were asked" ;; esac
+  ( cd "$D/home/src/peer" && export AGENT_BRIDGE_CONFIG="$D/b.json"; printf '{"session_id":"lk1-%s","cwd":"%s"}' "$L" "$D/home/src/peer" | cl "$CB" hook session-end --agent claude ) > /dev/null 2>&1
+  # Everything else is refused, here before anything is sent and there whatever is sent
+  expect_out "$L: run is refused on this side" "takes only messages" A beta run -c "echo hi"
+  expect_rc "$L: with exit 2" 2 A beta run -c "echo hi"
+  expect_out "$L: so is sync" "takes only messages" A beta sync t1
+  x="$(printf 'touch %s\n' "$D/ran" | base64 | SV)" && bad "$L: a script sent to serve exits 0" || ok "$L: a script sent to serve is refused"
+  case $x in *SERVE_ONLY=1*) ok "$L: with SERVE_ONLY=1" ;; *) bad "$L: no SERVE_ONLY line: $x" ;; esac
+  check "$L: and never run" test ! -e "$D/ran"
+  expect_out "$L: an operation serve doesn't offer is refused there" "isn't offered" sh -c "printf 'agent-bridge-serve/1\nOP run\nEND\n' | '$D/bin/ssh' -- b x"
+  expect_out "$L: a request cut short is refused" "cut short" sh -c "printf 'agent-bridge-serve/1\nOP ping\n' | '$D/bin/ssh' -- b x"
+  expect_out "$L: ROOT is a commit id, not a path" "ROOT is a commit id" sh -c "printf 'agent-bridge-serve/1\nOP exchange\nROOT ../../etc\nEND\n' | '$D/bin/ssh' -- b x"
+  expect_rc "$L: serve without --peer does nothing (2)" 2 cl "$CB" serve
+  # The sender is the key's machine, whatever a message claims
+  fid="20990101T000000-gamma-0badf00d"
+  jq -cn --arg id "$fid" '{protocol: "agent-bridge/2", id: $id, from: "gamma/x", to: "beta/any", kind: "note", subject: "forged", body: "not from gamma", created_epoch: 1}' > "$D/forged.json"
+  x="$(printf 'agent-bridge-serve/1\nOP exchange\nPROJECT here\nROOT %s\nINCOMING %s\nEND\n' "$(git -C "$D/here" rev-list --max-parents=0 HEAD)" "$(printf '%s\t%s\n' "$fid" "$(base64 < "$D/forged.json" | tr -d '\n')" | base64 | tr -d '\n')" | SV)"
+  case $x in *"REJECTED $fid"*) ok "$L: a message that claims another machine sent it is rejected" ;; *) bad "$L: the forged message"; printf '%s\n' "$x" | sed 's/^/      /' | tail -4 ;; esac
+  check "$L: and is not in the inbox" test ! -e "$hbb/inbox/$fid.json"
+  # Which clones a messages-only machine reaches is this machine's to say
+  jq '. + {serve: {search: false}}' "$D/b.json" > "$D/b-nosearch.json"; jq --arg r "$D/home/src/peer" '. + {serve: {search: false, repos: [$r]}}' "$D/b.json" > "$D/b-listed.json"
+  expect_rc "$L: with \"serve\": {\"search\": false} no clone is offered (the message waits: 75)" 75 An beta msg any "not yet"
+  check "$L: and nothing reached the clone" sh -c "! grep -rqs 'not yet' '$hbb/inbox'"
+  Al exchange > /dev/null
+  check "$L: a clone listed in \"serve\": {\"repos\"} is offered" grep -rqs 'not yet' "$hbb/inbox"
+}
+link_flow link-bash sh sh
+if [ -n "$have_pwsh" ]; then link_flow link-mixed sh ps; link_flow link-pwsh ps sh; fi
 
 echo "== 10. monitoring and delegation"
 deleg_flow() { # <label> <client: sh|ps>

@@ -9,7 +9,7 @@
 
 .DESCRIPTION
   discover [--seconds N] [--json]      machines running agent-bridge on the LAN, pairing now or advertising
-  pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg]
+  pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--timeout S] [--bg]
                                        pair with a machine running `pair` at the same time: both show the same
                                        6-digit code; the owner confirms it on each, and only then is anything written
   pair --status | --confirm | --cancel
@@ -291,11 +291,43 @@ function Remove-Config([string]$p) {
 function Test-Admin { $IsWindows -and ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
 
 # Let the peer in: its key with from=, and (Windows) the firewall rule and sshd hardening, via the setup script
+# The forced command of a messages-only key: the agent-bridge that install-cli keeps at a path that stays the same
+# across plugin updates (sshd hands it to the user's shell, so the path is quoted). Not on Windows yet: the key file and
+# the command line there go through the setup script, and no test runs that.
+$script:MessagesOnly = $false
+$ServeNeeds = "a messages-only key runs the agent-bridge command, which must be at a path that stays: run 'agent-bridge install-cli' first (it writes ~/.local/bin/agent-bridge)"
+$ServeNoWin = "a messages-only key isn't offered on a Windows machine yet (this machine can still be the one that is let in for messages only: run pair --messages-only on the other one)"
+function Get-ServeCmd([string]$p) {
+    $w = Join-Path (Join-Path (Join-Path $HOME '.local') 'bin') 'agent-bridge'
+    if ($IsWindows -or -not (Test-Path -LiteralPath $w) -or $w -match '[''"\\$`]') { return '' }
+    "'$w' serve --peer $p"
+}
+# pair <peer> --limit messages|full: what a paired machine's key may do here, changed without pairing again
+function Set-PeerLimit([string]$p, [string]$what) {
+    if (-not $p) { Stop-Usage 'pair <peer> --limit messages|full' }
+    if ($IsWindows) { Stop-Usage $ServeNoWin }
+    $tag = " $(Get-AkTag $p)"; $line = @(Read-Lines $AkFile | Where-Object { $_.EndsWith($tag) }) | Select-Object -Last 1
+    if (-not $line) { Stop-Usage "$p has no key here ($AkFile has no line tagged '$($tag.Trim())'): pair with it first" }
+    if ($line -cnotmatch '\Afrom="([^"]*)".* ssh-ed25519 ([A-Za-z0-9+/=]+) ') { Stop-Usage "the line for $p in $AkFile isn't one agent-bridge wrote: left as it is" }
+    $from = $Matches[1]; $key = $Matches[2]
+    if ($what -ceq 'messages') {
+        if (-not (Get-ServeCmd $p)) { Stop-Usage $ServeNeeds }
+        $script:MessagesOnly = $true; [void](Grant-Peer $p $key $from)
+        Out-Line "${p}'s key now runs only this machine's serve: it can exchange messages and tasks, see this project's sessions and ping. No jobs, sync or run."
+        Out-Line "On $p, 'agent-bridge $Self ping' notes that (`"link`": `"messages`")."
+    }
+    else {
+        $script:MessagesOnly = $false; [void](Grant-Peer $p $key $from)
+        Out-Line "${p}'s key is a full one again: jobs, sync and run work from there."
+        Out-Line "On $p, remove `"link`": `"messages`" from this machine's entry in its peers.json."
+    }
+}
 function Grant-Peer([string]$p, [string]$ck, [string]$from) {
     $line = "ssh-ed25519 $ck $(Get-AkTag $p)"
     if ($env:AGENT_BRIDGE_PAIR_SSHD -eq 'skip' -or -not $IsWindows) {
         Save-Backup $AkFile
         $opts = if ($IsWindows) { 'no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty' } else { 'restrict' }
+        if ($script:MessagesOnly) { $opts += ",command=`"$(Get-ServeCmd $p)`"" }
         # This peer's earlier line, and an agent-bridge line for the same key under another name, go; a line for that
         # key that agent-bridge didn't write (the owner's own) stays exactly as it is
         $keep = @(Read-Lines $AkFile | Where-Object { $_ -and -not ($_.Contains($ck) -and $_ -cmatch ' agent-bridge [a-z0-9-]+ to [a-z0-9-]+$') -and -not $_.EndsWith(" $(Get-AkTag $p)") })
@@ -512,7 +544,7 @@ function Get-CheckLines([bool]$Accept) {
 }
 
 function Invoke-Pair([string[]]$A) {
-    $peer = ''; $network = ''; $accept = $true; $timeout = 300; $bg = $false; $worker = $false; $fleet = $false; $fleetOnly = $false; $check = $false
+    $peer = ''; $network = ''; $accept = $true; $timeout = 300; $bg = $false; $worker = $false; $fleet = $false; $fleetOnly = $false; $check = $false; $limit = ''
     for ($i = 0; $i -lt $A.Count; $i++) {
         switch -CaseSensitive ($A[$i]) {
             '--status' {
@@ -540,17 +572,26 @@ function Invoke-Pair([string[]]$A) {
             '--cancel' { if (Test-WorkerAlive) { New-Item -ItemType File -Force (Join-Path $StateDir 'cancel') | Out-Null; Out-Line 'Cancelling.' } else { Out-Line 'No pairing is running.' }; return }
             '--network' { $network = [string]$A[++$i]; if (-not (Test-List { param($x) Test-LanCidr $x } $network)) { Stop-Usage "--network takes LAN networks or addresses (private ranges, /16 or narrower), comma-separated: '$network'" } }
             '--no-accept' { $accept = $false }
+            '--messages-only' { $script:MessagesOnly = $true }
+            '--limit' { $limit = [string]$A[++$i]; if ($limit -cnotin 'messages', 'full') { Stop-Usage '--limit takes messages or full' } }
             '--timeout' { $timeout = [int]$A[++$i] }
             '--bg' { $bg = $true }
             '--check' { $check = $true }
             '--worker' { $worker = $true }
             '--fleet' { $fleet = $true }
             '--fleet-only' { $fleetOnly = $true }
-            default { if ($A[$i].StartsWith('-') -or $peer) { Stop-Usage 'pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel' }; $peer = $A[$i] }
+            default { if ($A[$i].StartsWith('-') -or $peer) { Stop-Usage 'pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel | pair <peer> --limit messages|full' }; $peer = $A[$i] }
         }
     }
     if ($peer -and -not (Test-Name $peer)) { Stop-Usage "a peer name is lowercase letters, digits and dashes (up to 24): '$peer'" }
     if ($peer -eq $Self) { Stop-Usage "that's this machine's own name ($Self)" }
+    if ($limit) { Set-PeerLimit $peer $limit; return }
+    if ($script:MessagesOnly) {
+        if (-not $accept) { Stop-Usage '--messages-only says what the other machine may do here; with --no-accept it does nothing here at all' }
+        if ($fleet) { Stop-Usage '--messages-only is for a pairing with one machine, not for a fleet' }
+        if ($IsWindows) { Stop-Usage $ServeNoWin }
+        if (-not (Get-ServeCmd 'x')) { Stop-Usage $ServeNeeds }
+    }
     if ($check) { $c = Get-CheckLines $accept; $c.Lines | ForEach-Object { Out-Line $_ }; if ($c.Needs) { exit 1 }; return }
     New-Item -ItemType Directory -Force $StateDir | Out-Null
     if ($fleet) { Invoke-PairFleet $timeout; return }
@@ -780,7 +821,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         Set-Config $peer $t.os $t.host $t.ip $(if ($hk -ne '-') { "bridge-$Self" } else { '' }) $ips
         Out-Line "Pinned ${peer}'s host key as bridge-$peer, added 'Host bridge-$peer' to $ScFile, and $peer to $UserCfg."
     }
-    if ($hk -ne '-') { $sshdLine = Grant-Peer $peer $t.ck $from; Out-Line "Let ${peer}'s key in from $from."; Out-Line $sshdLine }
+    if ($hk -ne '-') { $sshdLine = Grant-Peer $peer $t.ck $from; Out-Line "Let ${peer}'s key in from $from$(if ($script:MessagesOnly) { ", for messages only (it runs this machine's serve: no jobs, sync or run)" })."; Out-Line $sshdLine }
     $script:Pubs += Start-Publish "${Self}_ok" $PT @('v=1', "name=$Self", "to=$peer", "af=$(if ($hk -eq '-') { '-' } else { $from })") $life
     $script:OkAt = [DateTime]::UtcNow
     Set-State 'applied' @("peer=$peer", "sshd=$sshdLine")

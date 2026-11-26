@@ -155,8 +155,11 @@ EOF
   notarizing, uploading, promoting or releasing.
 - **Pairing is the owner's.** Start `pair --bg` only when the owner asked to connect a machine, and finish it only
   with the code the owner reads off the other machine (`pair --confirm`). Never unpair, `advertise --install` or
-  `--uninstall`, `fleet accept on`, `pair --fleet`, or pass `--network` without the owner's OK: each changes who can
-  reach this machine or what it announces.
+  `--uninstall`, `fleet accept on`, `pair --fleet`, `pair <peer> --limit`, or pass `--network` without the owner's
+  OK: each changes who can reach this machine, what they may do here, or what it announces.
+- **A peer that takes only messages** (`"link": "messages"`; a command says "takes only messages from this
+  machine"): talk with its agents (`msg`, `task`, `sessions`, `wait-idle`), and don't try to run work there. Its
+  owner chose that; ask your owner, never work around it.
 - **Never touch the fleet key.** It is a secret: never run `fleet show`, never read `fleet.key`, never put the key in
   a message, a command line or your output, and never run `fleet init`, `join` or `leave` yourself. The owner does
   (`fleet join` asks for it at a prompt). `fleet status` is fine.

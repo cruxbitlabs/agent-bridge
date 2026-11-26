@@ -80,6 +80,7 @@ More in `examples/peers.example.json` and `examples/agent-bridge.example.json`.
 | Key | Meaning |
 |---|---|
 | `self` | This machine's name (see [Names](#names)). Default: the host name, lowercased. Pairing saves it. |
+| `serve` | For machines paired with this one [for messages only](pairing.md#a-machine-that-may-only-talk): `{"repos": ["<path>", ...]}` are the clones offered to them first, and `"search": false` offers no other (default: this machine's clone of the project is looked for in the usual source folders, by the project's first commit). |
 | `default_peer` | The peer when a command names none. With a single peer, it's that one. |
 | `project` | The project's name, for `{project}` in `repo` and the keys of `repos`. Default: the repo folder's name. |
 | `default_branch` | The remote's branch `update-checkout` brings a peer to. Default: `origin/HEAD`, else `main`, else `master`. |
@@ -114,6 +115,7 @@ More in `examples/peers.example.json` and `examples/agent-bridge.example.json`.
 | `presets` | Presets for this peer (winning over the top-level ones of the same name). |
 | `back_ssh` | The peer's own alias for this machine, so its background jobs push their done message at once, and `doctor` checks the way back. Without it, done messages wait until your next exchange. Pairing sets it. |
 | `allowed_from` | The addresses or networks the peer accepts this machine from (its `from=` and firewall rule), for `doctor`'s check. Pairing sets it. |
+| `link` | `"messages"`: this peer takes only messages from this machine (it paired with `--messages-only`). `ping` notes it by itself. Messages, tasks, `sessions`, `wait-idle` and `ping` work; jobs, `sync`, `run` and the rest say why they don't. `repo` isn't needed: the peer finds its own clone. |
 
 ## Names
 

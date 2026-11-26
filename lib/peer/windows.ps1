@@ -688,7 +688,9 @@ function Get-LiveLines {
         if ($null -eq $s -or $s.state -ceq 'ended' -or [string]$s.project -cne $ProjName) { continue }
         $u = 0L; if (-not [long]::TryParse([string]$s.updated, [ref]$u) -or ($now - $u) -ge 86400) { continue }
         $n = if ($s.name) { [string]$s.name } else { [string]$s.branch }; if ($n -cnotmatch '\A[A-Za-z0-9._/-]+\z') { $n = '-' }
-        if ([string]$s.session -cmatch '\A[A-Za-z0-9._-]+\z') { "LIVE $n $($s.session)" }
+        if ([string]$s.session -cnotmatch '\A[A-Za-z0-9._-]+\z') { continue }
+        "LIVE $n $($s.session)"
+        if ($s.state -ceq 'waiting' -and ($now - $u) -ge 180) { "WAITS $n $($s.session) $u $($now - $u)" }
     }
 }
 function Op-Exchange {

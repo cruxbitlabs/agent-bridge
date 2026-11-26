@@ -69,7 +69,7 @@ host name, addresses and public keys. Pairing itself is commit-then-reveal over 
 | Part | What it is |
 |---|---|
 | `bin/agent-bridge`, `bin/agent-bridge.ps1`, `bin/agent-bridge.cmd` | The client: every command. On Claude Code's PATH; `install-cli` puts a wrapper on yours. |
-| `lib/peer/` | The peer side, sent over SSH for each command. |
+| `lib/peer/` | The peer side, sent over SSH for each command; and `serve`, what a machine paired for messages only gets instead. |
 | `lib/job/` | The job runner, step runner and summary parsers (sent with a job). |
 | `lib/pair/`, `lib/discovery/` | Pairing, fleet keys, advertising, mDNS. |
 | `lib/activity/` | The activity journal and the hooks that feed it. |
@@ -95,7 +95,7 @@ November 2026):
 | Reach | Anywhere with internet | The LAN (a VPN by hand) |
 | Path | Anthropic's servers; the transcript is stored there while connected | Machine to machine over SSH; nothing leaves the LAN |
 | Who can use it | Pro, Max, Ultra, Team, Enterprise; not API keys, Bedrock, Vertex, Foundry, ZDR or HIPAA | Anyone: it doesn't touch the model provider |
-| Whose sessions | Your own account's, Claude Code only | Any paired machines; Claude Code, Codex, Gemini, Grok |
+| Whose sessions | Your own account's, Claude Code only | Any paired machines, a teammate's included (`pair --messages-only`: messages and tasks, no shell); Claude Code, Codex, Gemini, Grok |
 | Addressing | A live session by name, listed as busy, idle or offline | A session by name or id, or `any`, within one project; `sessions` lists who is live (working, waiting for approval, idle), for every agent CLI |
 | Receiver offline | Queued until that machine reconnects | Kept on disk in the outbox; goes with the next exchange |
 | Content | Plain text | Text, a JSON object, attachments with checksums, threads, priority, a due time |

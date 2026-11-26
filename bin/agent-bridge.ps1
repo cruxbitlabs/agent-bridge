@@ -13,7 +13,10 @@
 
   Finding and pairing machines (these work outside a repo too)
     discover [--seconds N] [--json]           machines running agent-bridge on the LAN (pairing now, or advertising)
-    pair [<peer>] [--network CIDR] [--no-accept]   pair with a machine that runs `pair` at the same time: both show the
+    pair [<peer>] [--network CIDR] [--no-accept] [--messages-only]
+                                              (--messages-only: the other machine may talk here and run nothing;
+                                              pair <peer> --limit messages|full changes that later)
+                                              pair with a machine that runs `pair` at the same time: both show the
                                               same 6-digit code; once the owner confirms it on each, keys, host-key
                                               pin, ssh config and peers.json are written on both, both directions
     pair --check                              what this machine still needs before it can pair (read-only)
@@ -130,6 +133,8 @@ if ($Command -eq 'is-job') {
 }
 if ($Command -in 'integrate', 'install-cli') { & "$Plugin/lib/integrate/integrate.ps1" @args; exit $LASTEXITCODE }   # PATH, other agent CLIs
 if ($Command -eq 'hook') { $hookArgs = @($args | Select-Object -Skip 1); & "$Plugin/lib/activity/hook.ps1" @hookArgs; exit 0 }   # an agent CLI's hook: into the activity journal
+# (what sshd runs for a machine paired messages-only: this machine's own code, never a script that machine sent)
+if ($Command -eq 'serve') { $serveArgs = @($args | Select-Object -Skip 1); & "$Plugin/lib/peer/serve.ps1" @serveArgs; exit $LASTEXITCODE }
 if ($Command -in 'discover', 'pair', 'unpair', 'advertise', 'fleet', 'lookup') {   # machine-wide, no repo needed
     & (Get-Process -Id $PID).Path -NoProfile -File "$Plugin/lib/pair/pair.ps1" @args; exit $LASTEXITCODE
 }
@@ -232,6 +237,11 @@ function Get-PeerMap([string]$n) {
     if ($os -notin 'windows', 'macos', 'linux') { Stop-Usage "peer '$n' needs `"os`": windows, macos or linux (has '$os')" }
     $repo = if ($x.repos -and $x.repos.Contains($Project)) { [string]$x.repos[$Project] } elseif ($x.repo) { [string]$x.repo } else { '' }
     $repo = $repo.Replace('{project}', $Project)   # empty: found on the peer the first time it's needed (Find-PeerRepo)
+    # "link": "messages": that machine takes only messages from this one (its key there runs `agent-bridge serve`), and
+    # finds its clone of the project itself
+    $link = [string]$x.link
+    if ($link -cnotin '', 'messages') { Stop-Usage "peer '$n': `"link`" is `"messages`" or absent (has '$link')" }
+    if ($link -ceq 'messages' -and -not $repo) { $repo = '(its own clone)' }
     $envMap = Merge-Map $(if ($Cfg.env) { $Cfg.env } else { [ordered]@{} }) $(if ($x.env) { $x.env } else { [ordered]@{} })
     $presets = Merge-Map $(if ($Cfg.presets) { $Cfg.presets } else { [ordered]@{} }) $(if ($x.presets) { $x.presets } else { [ordered]@{} })
     $hostName = [string]$x.name
@@ -239,7 +249,7 @@ function Get-PeerMap([string]$n) {
     $addrs = @(@($x.addresses) | Where-Object { $_ } | ForEach-Object { [string]$_ })
     foreach ($a in $addrs) { if (-not (Test-IP $a)) { Stop-Usage "peer '$n': `"addresses`" holds IP addresses only: '$a'" } }
     $jobs = if ($null -ne $x.jobs) { [string]$x.jobs } else { [string]$x.cargo_jobs }
-    [pscustomobject]@{ Name = $n; Ssh = $ssh; Os = $os; Repo = $repo; Build = [string]$x.build_dir; Jobs = $jobs
+    [pscustomobject]@{ Name = $n; Ssh = $ssh; Os = $os; Repo = $repo; Link = $link; Build = [string]$x.build_dir; Jobs = $jobs
         HostName = $hostName; Addrs = $addrs; AddrCache = (Join-Path $CacheDir "$n.addr"); CurAddr = ''; Tried = @(); DiscDone = $false; Disc = @()
         Back = [string]$x.back_ssh; Shell = [string]$x.shell; Allowed = (@($x.allowed_from) | Where-Object { $_ }) -join ','
         CargoTarget = $(if ($x.cargo_target_dir -eq $false) { '0' } else { '1' }); Fetch = $(if ($x.fetch_origin -eq $false) { '0' } else { '1' })
@@ -593,7 +603,30 @@ printf "%s\t%s\t%s\t%s\n" "$(date +%s)" "$id" "$from" "$why" >> "$bridge/rejecte
     "bash -c 'f=`$(mktemp) && echo $(B64 $s) | base64 --decode > `$f && bash `$f; c=`$?; rm -f `$f; exit `$c'"
 }
 # Run one operation of lib/peer/<os> on the peer
+# A peer that takes only messages from this machine: a request for its own `agent-bridge serve`, not a script
+function Invoke-ServeOp([string]$Op, [System.Collections.IDictionary]$Vars, [int]$Timeout, [switch]$Capture, [switch]$Quiet) {
+    if ($Op -cnotin 'ping', 'exchange', 'confirm', 'activity') { Stop-Usage "$Peer takes only messages from this machine (`"link`": `"messages`" in its entry): messages, tasks, sessions and ping work over this link, '$(if ($Command) { $Command } else { $Op })' doesn't" }
+    $ids = (([string]$Vars['AB_IDS']) -replace ' +', ' ').Trim(); $ref = (([string]$Vars['AB_REFUSED']) -replace ' +', ' ').Trim()
+    $since = if ($Vars.Contains('AB_SINCE') -and [string]$Vars['AB_SINCE']) { [string]$Vars['AB_SINCE'] } else { '0' }
+    $req = "agent-bridge-serve/1`nOP $Op`nPROJECT $Project`nROOT $(if ($Here) { Get-RootCommit })`nSESSION $Session`nSINCE $since`nIDS $ids`nREFUSED $ref`nINCOMING $([string]$Vars['AB_INCOMING'])`nEND`n"
+    Invoke-Ssh 'agent-bridge serve' $req $Timeout -Capture:$Capture -Quiet:$Quiet
+}
+function Save-PeerLink {   # this peer's "link": "messages" into the user config (ping found that its key there is a messages-only one)
+    $done = $false
+    try {
+        $c = if (Test-Path -LiteralPath $UserCfg) { Read-Json $UserCfg } else { $null }
+        if ($c -and $c.peers -and $c.peers.Contains($Peer)) {
+            $c.peers[$Peer].link = 'messages'
+            $t = "$UserCfg.tmp-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+            [IO.File]::WriteAllText($t, ($c | ConvertTo-Json -Depth 20)); Move-Item -Force $t $UserCfg; $done = $true
+        }
+    } catch { }
+    if ($done) { Say "$Peer takes only messages from this machine: noted as `"link`": `"messages`" for it in $UserCfg" }
+    else { Say "$Peer takes only messages from this machine (set `"link`": `"messages`" for it in your config: $UserCfg couldn't be changed)" }
+    $script:P.Link = 'messages'; if ($Peers.Contains($Peer)) { $Peers[$Peer].link = 'messages' }
+}
 function Invoke-PeerOp([string]$Op, [System.Collections.Specialized.OrderedDictionary]$Vars = [ordered]@{}, [int]$Timeout = 90, [switch]$Capture, [switch]$Quiet) {
+    if ($P.Link -ceq 'messages') { return Invoke-ServeOp $Op $Vars $Timeout -Capture:$Capture -Quiet:$Quiet }
     $all = [ordered]@{ AB_REPO = $P.Repo; AB_ORIGIN = $Self; AB_PEER = $Peer; AB_NAME = $script:Name; AB_SESSION = $Session; AB_SHELL = $P.Shell
         AB_BUILD_ROOT = $P.Build; AB_JOBS = $P.Jobs; AB_MAX_JOBS = $(if ($Peers[$Peer].max_jobs) { [string]$Peers[$Peer].max_jobs } else { '' }); AB_CARGO_TARGET = $P.CargoTarget; AB_FETCH = $P.Fetch; AB_ENV_B64 = (B64 $P.Env)
         AB_BACK_SSH = $P.Back; AB_BACK_RECV = $(if ($P.Back) { Get-BackRecv } else { '' }); AB_FORCE = $(if ($Opt.force) { '1' } else { '' }) }
@@ -737,11 +770,13 @@ function Invoke-Exchange([switch]$Quiet) {
     $lines = foreach ($f in @(Get-ChildItem -LiteralPath $ob -Filter '*.json' -File -ErrorAction SilentlyContinue)) { "$($f.BaseName)`t" + (B64File $f.FullName) }
     $r = Invoke-PeerOp exchange ([ordered]@{ AB_INCOMING = (B64 ((@($lines) -join "`n") + "`n")); AB_MSG_DEFS = $MsgDefs }) 60 -Capture -Quiet:$Quiet
     if ($r.Code) { return $r }
-    $got = @(); $bad = @()
+    $got = @(); $bad = @(); $waits = $null
     foreach ($line in ($r.Out -split "`n")) {
         $line = $line.TrimEnd()
         if ($line -ceq 'NOREPO') { $script:ExNoRepo = $true }
-        elseif ($line -ceq 'LIVELIST') { $script:ExLive = @() }
+        elseif ($line -ceq 'LIVELIST') { $script:ExLive = @(); $waits = @() }
+        # (a session there that has waited for its owner: "<name> <id> <since, its clock> <seconds>"; watch says so once)
+        elseif ($line -cmatch '\AWAITS ([A-Za-z0-9._/-]+ [A-Za-z0-9._-]+ [0-9]{1,12} [0-9]{1,9})\z') { $waits = @($waits) + $Matches[1] }
         elseif ($line -cmatch '\ALIVE ([A-Za-z0-9._/-]+) ([A-Za-z0-9._-]+)\z') { $script:ExLive = @($script:ExLive) + [pscustomobject]@{ name = $Matches[1]; id = $Matches[2] } }
         elseif ($line -match '^REJECTED ([A-Za-z0-9-]+) (.*)$') { $rid = $Matches[1]; $rwhy = $Matches[2]; Save-Refused $rid $Peer $rwhy }
         elseif ($line -match '^ACK ([A-Za-z0-9-]+)$') { $id = $Matches[1]; if (Test-Path -LiteralPath "$ob/$id.json") { [IO.File]::Move("$ob/$id.json", "$Mail/sent/$id.json", $true) } }
@@ -766,8 +801,12 @@ function Invoke-Exchange([switch]$Quiet) {
         }
     }
     $script:ExGot = $got
+    if ($null -ne $waits) {   # (for every watch here, also the ones that skip this exchange)
+        $wf = "$Mail/.waits-$Peer"
+        if (@($waits).Count -or ((Test-Path -LiteralPath $wf) -and (Get-Item -LiteralPath $wf -Force).Length)) { Write-Atomic $wf ((@($waits) -join "`n") + $(if (@($waits).Count) { "`n" } else { '' })) }
+    }
     if ($script:ExNoRepo) {
-        $r.Code = 3; $r | Add-Member -NotePropertyName Reason -NotePropertyValue "$Peer has no clone of '$Project' at $($P.Repo): nothing can be delivered there yet" -Force
+        $r.Code = 3; $r | Add-Member -NotePropertyName Reason -NotePropertyValue "$Peer has no clone of '$Project'$(if ($P.Link -cne 'messages') { " at $($P.Repo)" }): nothing can be delivered there yet" -Force
         return $r
     }
     if ($got) { try { [void](Invoke-PeerOp confirm ([ordered]@{ AB_IDS = ($got -join ' '); AB_REFUSED = ($bad -join ' ') }) 60 -Capture -Quiet) } catch { } }
@@ -804,6 +843,21 @@ function Invoke-ExchangeAll([int]$Throttle = 0) { # with the chosen peer, or eve
 }
 # The link, peer by peer: "link down: <peer>: <why>" when one stops answering and "link up: <peer>" when it answers again
 $script:LinkDown = [ordered]@{}
+# Sessions on other machines that wait for their owner's approval (what the last exchange with each peer listed): one
+# line each, once for each time a session starts to wait
+$script:Waited = @{}
+function Get-WaitChanges {
+    foreach ($f in @(Get-ChildItem -LiteralPath $Mail -Force -File -Filter '.waits-*' -ErrorAction SilentlyContinue)) {
+        if ($f.Name -match '\.tmp-' -or -not $f.Length) { continue }
+        $p = $f.Name.Substring(7)
+        foreach ($l in @(try { [IO.File]::ReadAllLines($f.FullName) } catch { @() })) {
+            if ($l -cnotmatch '\A([A-Za-z0-9._/-]+) ([A-Za-z0-9._-]+) ([0-9]{1,12}) ([0-9]{1,9})\z') { continue }
+            $k = "$p $($Matches[2]) $($Matches[3])"; if ($script:Waited.ContainsKey($k)) { continue }
+            $script:Waited[$k] = $true
+            "waiting: $p/$($Matches[1]) (id $($Matches[2])) has waited $([Math]::Floor([long]$Matches[4] / 60))m for its owner's approval at that machine"
+        }
+    }
+}
 function Get-LinkChanges([string[]]$Down) {
     $now = [ordered]@{}; foreach ($l in $Down) { if ($l) { $now[($l -split ':', 2)[0]] = $l } }
     foreach ($n in $now.Keys) { if (-not $script:LinkDown.Contains($n)) { "link down: $($now[$n])" } }
@@ -1285,6 +1339,8 @@ try {
     function Get-PingLine {
         $t0 = Get-NowMs
         $r = Invoke-PeerOp ping -Timeout 25 -Capture -Quiet
+        # Its key there is a messages-only one (it answered a script with SERVE_ONLY=1): noted, and asked again its way
+        if ($r.Code -eq 78 -and $P.Link -cne 'messages' -and (Get-KV SERVE_ONLY $r.Out) -eq '1') { Save-PeerLink; $t0 = Get-NowMs; $r = Invoke-PeerOp ping -Timeout 25 -Capture -Quiet }
         $t1 = Get-NowMs
         if ($r.Code -or (Get-KV PONG $r.Out) -ne '1') { $why = if ($r.Reason) { $r.Reason -replace '^ssh [^ ]+ failed: ', '' } else { "the peer side failed (exit $($r.Code))" }; return "$Peer down $why" }
         # The answer is data: its numbers are checked before they're used as numbers, its words before they're printed
@@ -1350,8 +1406,8 @@ try {
                 # column (or the id) is what msg and task new --to take.
                 # (a project is its clone's folder on each machine: this one's here, the peer's "repo" there)
                 $M = & $fetch; $proj = if ($Opt.all -or -not $Main) { '' } else { Split-Path -Leaf $Main }; $projOf = @{}
-                if ($proj) { $projOf[$Self] = $proj; foreach ($n in $names) { $r = ([string](Get-PeerMap $n).Repo).TrimEnd('/', '\'); if ($r) { $projOf[$n] = ($r -split '[/\\]')[-1] } } }
-                $ss = @($M.sessions | Where-Object { $_.state -cne 'ended' -and (-not $proj -or [string]$_.project -ceq [string]$projOf[[string]$_.machine]) })
+                if ($proj) { $projOf[$Self] = $proj; foreach ($n in $names) { $pm = Get-PeerMap $n; $r = ([string]$pm.Repo).TrimEnd('/', '\'); if ($pm.Link -ceq 'messages') { $projOf[$n] = '*' } elseif ($r) { $projOf[$n] = ($r -split '[/\\]')[-1] } } }   # (a messages-only peer lists this project's sessions only)
+                $ss = @($M.sessions | Where-Object { $_.state -cne 'ended' -and (-not $proj -or [string]$projOf[[string]$_.machine] -ceq '*' -or [string]$_.project -ceq [string]$projOf[[string]$_.machine]) })
                 if ($Opt.json) { ConvertTo-Json -InputObject $ss -Depth 6; break }
                 if (-not $ss.Count) { "No live agent sessions$(if ($proj) { " in $proj" }) (they show up once the agent-bridge hooks run in them)." }
                 $nowS = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -1941,6 +1997,7 @@ try {
                     # (the session's name is its branch unless AGENT_BRIDGE_SESSION says otherwise: it may have changed)
                     if ($mine -and -not $env:AGENT_BRIDGE_SESSION) { $b = "$(git -C $Here branch --show-current 2>$null)"; if ($b) { $script:Session = $b -replace '[^A-Za-z0-9._/-]', '-' } }
                     Get-LinkChanges (Invoke-ExchangeAll -Throttle ([Math]::Max(1, [int]$Opt.interval - 1)))
+                    Get-WaitChanges
                     # A peer with no clone of this project has no mailbox to reach: said once, and never by the plugin's monitor
                     $nb = $script:ExNoBox -join ' '
                     if (-not $Opt.quiet -and $nb -and $nb -ne $nobox) { "no mailbox for '$Project' on: $nb (no clone of it there yet)" }

@@ -14,8 +14,9 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | Command | What it does |
 |---|---|
 | `pair --check` | What this machine still needs before it can pair, one `ok`/`warn`/`needs the owner:` line each. Read-only. Exit 1 when the owner must act. |
-| `pair [<peer>] [--network CIDR] [--no-accept] [--timeout S]` | Pair with a machine running `pair` at the same time ([Pairing](pairing.md)). |
+| `pair [<peer>] [--network CIDR] [--no-accept] [--messages-only] [--timeout S]` | Pair with a machine running `pair` at the same time ([Pairing](pairing.md)). |
 | `pair --bg [<peer>] [options]`, `pair --status`, `pair --confirm`, `pair --cancel` | The same from an agent session: start it in the background, see where it is, have the owner confirm (a dialog or this terminal asks them for the other machine's code; it takes none), or stop it. |
+| `pair <peer> --limit messages\|full` | What a paired machine's key may do here, changed without pairing again: `messages` makes it a [messages-only](pairing.md#a-machine-that-may-only-talk) one, `full` an ordinary one. |
 | `pair --fleet` | Pair with every fleet member that accepts joins and isn't paired here yet. |
 | `unpair <peer> [--yes]` | Remove what pairing wrote on this machine for `<peer>`. |
 | `fleet init \| join \| show \| status \| leave` | The fleet key: machines that hold it pair without the code. |
@@ -62,7 +63,7 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `read <id> [--out <dir>]` | Show a message, mark it read (a request sends a read receipt); `--out` saves its attachments. For one you sent: how far it got (queued, delivered, shown to a session, read). |
 | `archive [<id>…] [--all]`, `archive --prune <days>` | File away read messages. `--prune`: remove for good what was filed, sent, rejected or refused more than `<days>` ago (30 or more); tasks keep their logs. |
 | `exchange` | Deliver queued messages both ways now. |
-| `watch [--once] [--new] [--interval S] [--timeout S] [--quiet] [--mine\|--all]` | One line per new message, task event or link change (`link down: <peer>: <why>`, `link up: <peer>`), and per message rejected here or refused there. `--once`: stop at the first event. `--quiet` (the plugin's monitor): silent where there is nothing to watch, and only this session's own mail (as `--mine`; `--all` shows everything). |
+| `watch [--once] [--new] [--interval S] [--timeout S] [--quiet] [--mine\|--all]` | One line per new message, task event or link change (`link down: <peer>: <why>`, `link up: <peer>`), per session on another machine that waits for its owner's approval (`waiting: ...`), and per message rejected here or refused there. `--once`: stop at the first event. `--quiet` (the plugin's monitor): silent where there is nothing to watch, and only this session's own mail (as `--mine`; `--all` shows everything). |
 | `task new "<title>" [--to S] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B] [--priority P] [--due ISO]` | A task for the peer's agent; prints its id. |
 | `task accept\|decline\|start\|block\|done\|fail\|cancel\|note <task> ["<text>"] [--exit N]` | Move a task along (the assignee's machine), or cancel it (the creator's). |
 | `task progress <task> <0-100> ["<text>"]`, `task reassign <task> --to S` | Report progress; hand it to another session. |

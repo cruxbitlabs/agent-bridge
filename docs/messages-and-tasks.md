@@ -154,6 +154,9 @@ By default everything a paired machine's agents send arrives. In your own config
 - `max_per_minute`: a peer that sends more than that within a minute has the rest held, so two agents answering
   each other can't run away.
 
+A machine you don't want running anything here can still be one your agents talk with: pair it
+[for messages only](pairing.md#a-machine-that-may-only-talk).
+
 Releasing is yours to do: an agent never runs `inbox --release`. This is your own client's rule on your own
 machine; it doesn't stop a machine you paired from writing files here (see [Security](security.md)).
 
@@ -161,7 +164,10 @@ machine; it doesn't stop a machine you paired from writing files here (see [Secu
 
 In Claude Code, the plugin's monitor runs `agent-bridge watch --new --quiet` in every session: each new message,
 task event and done notice from another machine shows up in the session as it arrives, and so does a link going
-down or coming back, peer by peer (`link down: buildbox: <reason>`, `link up: buildbox`). It exchanges every 15
+down or coming back, peer by peer (`link down: buildbox: <reason>`, `link up: buildbox`), and a session on another
+machine that has waited three minutes or more for its owner's approval
+(`waiting: buildbox/reviewer (id 9b20...) has waited 6m for its owner's approval at that machine`, once each time it
+starts to wait: nobody can answer it from here, but whoever handed it work knows why nothing comes). It exchanges every 15
 seconds; between exchanges it only looks at the inbox folder. A file in the inbox that isn't a message is set aside
 with one `rejected id=... reason="..."` line; a peer that has no clone of the project is not reported as down.
 

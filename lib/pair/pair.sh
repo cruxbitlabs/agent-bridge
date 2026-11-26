@@ -6,7 +6,7 @@
 #
 #   discover [--seconds N] [--json]           machines running agent-bridge on the LAN: those pairing now and those
 #                                             advertising (advertise --install), with whether they're paired here
-#   pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S]
+#   pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--timeout S]
 #                                             pair with a machine that runs `pair` at the same time: both screens
 #                                             show the same 6-digit code; the owner confirms it on each, and only
 #                                             then is anything written (see below)
@@ -36,7 +36,9 @@
 #   4. code = SHA-256 over both sides' fields and nonces, as 6 digits. The owner compares the two screens;
 #   5. after the owner's yes, each side writes only its own files: the peer's host key pinned under bridge-<peer>
 #      in known_hosts, a "Host bridge-<peer>" block in ~/.ssh/config, the peer in peers.json, and (unless
-#      --no-accept) the peer's client key in authorized_keys as from="<its addresses or --network>",restrict; the
+#      --no-accept) the peer's client key in authorized_keys as from="<its addresses or --network>",restrict (with
+#      --messages-only also command="<agent-bridge> serve --peer <peer>": that key then runs this machine's own
+#      serve, which exchanges messages and nothing else; `pair <peer> --limit messages|full` changes it later); the
 #      sshd allow list gets the peer's addresses through setup/enable-ssh-<os>.sh --add (sudo, the owner's password).
 # With a fleet key on both sides (the same one), each also announces "<self>_m": an HMAC-SHA256 of both sides' fields
 # and nonces under the fleet key. When both check out, no code is needed: the key is the owner's earlier yes. The
@@ -265,11 +267,43 @@ ak_tag() { printf 'agent-bridge %s to %s' "$1" "$self"; }
 # Replaces this peer's earlier line, and an agent-bridge line for the same key under another name. A line for that key
 # that agent-bridge didn't write (the owner's own, say) is left exactly as it is: a peer that announces someone
 # else's public key must not be able to restrict it.
+# The forced command of a messages-only key: the agent-bridge that install-cli keeps at a path that stays the same
+# across plugin updates (sshd hands it to the user's shell, so the path is quoted)
+MESSAGES_ONLY="${MESSAGES_ONLY:-}"
+SERVE_NEEDS="a messages-only key runs the agent-bridge command, which must be at a path that stays: run 'agent-bridge install-cli' first (it writes ~/.local/bin/agent-bridge)"
+serve_cmd() { # <peer>
+  local w="$HOME/.local/bin/agent-bridge"
+  [ -x "$w" ] || return 1
+  case $w in *[\'\"\\\$\`]*) return 1 ;; esac
+  printf "'%s' serve --peer %s" "$w" "$1"
+}
 ak_set() { # <peer> <ck> <from>
-  local f tag; f="$(ak_file)"; tag="$(ak_tag "$1")"; touch "$f"; backup_once "$f"
+  local f tag opts=restrict; f="$(ak_file)"; tag="$(ak_tag "$1")"; touch "$f"; backup_once "$f"
+  [ -z "$MESSAGES_ONLY" ] || opts="restrict,command=\"$(serve_cmd "$1")\""
   { awk -v k="$2" -v t=" $tag" 'substr($0, length($0) - length(t) + 1) == t { next }
       index($0, k) && $0 ~ / agent-bridge [a-z0-9-]+ to [a-z0-9-]+$/ { next } { print }' "$f"
-    printf 'from="%s",restrict ssh-ed25519 %s %s\n' "$3" "$2" "$tag"; } | write_atomic "$f" 600
+    printf 'from="%s",%s ssh-ed25519 %s %s\n' "$3" "$opts" "$2" "$tag"; } | write_atomic "$f" 600
+}
+# pair <peer> --limit messages|full: what a paired machine's key may do here, changed without pairing again
+do_limit() {
+  local f tag line from key
+  [ -n "$1" ] || die "pair <peer> --limit messages|full"
+  f="$(ak_file)"; tag=" $(ak_tag "$1")"
+  line="$(awk -v t="$tag" 'substr($0, length($0) - length(t) + 1) == t' "$f" 2>/dev/null | tail -1)"
+  [ -n "$line" ] || die "$1 has no key here ($f has no line tagged '${tag# }'): pair with it first"
+  from="$(sed -n 's/^from="\([^"]*\)".*/\1/p' <<< "$line")"
+  key="$(awk '{ for (i = 1; i < NF; i++) if ($i == "ssh-ed25519") { print $(i + 1); exit } }' <<< "$line")"
+  [ -n "$from" ] && [[ $key =~ ^[A-Za-z0-9+/=]+$ ]] || die "the line for $1 in $f isn't one agent-bridge wrote: left as it is"
+  if [ "$2" = messages ]; then
+    serve_cmd "$1" > /dev/null || die "$SERVE_NEEDS"
+    MESSAGES_ONLY=1; ak_set "$1" "$key" "$from"
+    echo "$1's key now runs only this machine's serve: it can exchange messages and tasks, see this project's sessions and ping. No jobs, sync or run."
+    echo "On $1, 'agent-bridge $self ping' notes that (\"link\": \"messages\")."
+  else
+    MESSAGES_ONLY=""; ak_set "$1" "$key" "$from"
+    echo "$1's key is a full one again: jobs, sync and run work from there."
+    echo "On $1, remove \"link\": \"messages\" from this machine's entry in its peers.json."
+  fi
 }
 ak_rm() { local f t; f="$(ak_file)"; [ -f "$f" ] || return 0; t=" $(ak_tag "$1")"; awk -v t="$t" 'substr($0, length($0) - length(t) + 1) != t' "$f" | write_atomic "$f" 600; }
 
@@ -428,7 +462,7 @@ do_lookup() {
 # --- pair ---
 state_dir="$cache_dir/pair"
 st_file="$state_dir/state"
-pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel"; }
+pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel | pair <peer> --limit messages|full"; }
 worker_alive() { [ -f "$state_dir/pid" ] && kill -0 "$(cat "$state_dir/pid")" 2>/dev/null; }
 
 # pair --check: what this machine still needs before it can pair, one line each: "ok", "warn" (pairing deals with it,
@@ -471,7 +505,7 @@ do_check() { # <accept: 1, or "" for --no-accept>
 }
 
 do_pair() {
-  local peer="" network="" accept=1 timeout=300 bg="" worker="" fleet="" fleet_only="" check="" a=("$@")
+  local peer="" network="" accept=1 timeout=300 bg="" worker="" fleet="" fleet_only="" check="" limit="" a=("$@")
   while (( $# )); do
     case $1 in
       --status) [ -f "$st_file" ] || { [ -s "$state_dir/log" ] || { echo "No pairing has run on this machine."; exit 0; }
@@ -491,6 +525,8 @@ do_pair() {
       --cancel) worker_alive || { echo "No pairing is running."; exit 0; }; touch "$state_dir/cancel"; echo "Cancelling."; exit 0 ;;
       --network) network="${2:?--network takes CIDR[,...]}"; valid_list valid_lan_cidr "$network" || die "--network takes LAN networks or addresses (private ranges, /16 or narrower), comma-separated: '$network'"; shift 2 ;;
       --no-accept) accept=""; shift ;;
+      --messages-only) MESSAGES_ONLY=1; shift ;;
+      --limit) limit="${2:-}"; case $limit in messages|full) ;; *) die "--limit takes messages or full" ;; esac; shift 2 ;;
       --timeout) timeout="${2:?}"; [[ $timeout =~ ^[0-9]+$ ]] || die "--timeout takes seconds"; shift 2 ;;
       --bg) bg=1; shift ;;
       --check) check=1; shift ;;
@@ -503,6 +539,12 @@ do_pair() {
   done
   [ -z "$peer" ] || valid_name "$peer" || die "a peer name is lowercase letters, digits and dashes (up to 24): '$peer'"
   [ "$peer" != "$self" ] || die "that's this machine's own name ($self)"
+  if [ -n "$limit" ]; then do_limit "$peer" "$limit"; exit 0; fi
+  if [ -n "$MESSAGES_ONLY" ]; then
+    [ -n "$accept" ] || die "--messages-only says what the other machine may do here; with --no-accept it does nothing here at all"
+    [ -z "$fleet" ] || die "--messages-only is for a pairing with one machine, not for a fleet"
+    serve_cmd x > /dev/null || die "$SERVE_NEEDS"
+  fi
   if [ -n "$check" ]; then do_check "$accept"; exit $?; fi
   mkdir -p "$state_dir"; chmod 700 "$state_dir" 2>/dev/null
   if [ -n "$fleet" ]; then pair_fleet "$timeout"; return; fi
@@ -842,7 +884,7 @@ pair_run() {
   fi
   if [ "$hk" != - ]; then
     ak_set "$peer" "$p_ck" "$from"
-    echo "Let $peer's key in from $from ($(ak_file))."
+    echo "Let $peer's key in from $from$( [ -z "$MESSAGES_ONLY" ] || echo ", for messages only (it runs this machine's serve: no jobs, sync or run)") ($(ak_file))."
     sshd_line="$(sshd_allow "$from")"; echo "$sshd_line"
   fi
   PUBS+=("$(ds_publish "${self}_ok" "$PT" 22 v=1 "name=$self" "to=$peer" "af=$( [ "$hk" = - ] && echo - || echo "$from")")"); OK_AT=$(date +%s)

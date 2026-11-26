@@ -121,6 +121,13 @@ machine unable to speak for another: a machine you paired has a shell as you on 
 included. Task events are checked on both machines: only the assignee's machine moves a task along, only the
 creator's cancels it.
 
+**A machine paired for messages only can speak only for itself.** With `pair --messages-only` the other machine's
+key runs this machine's own `agent-bridge serve` and nothing else ([Pairing](pairing.md#a-machine-that-may-only-talk)):
+no script it sends is run, the rule that checks its messages is this machine's copy, and the sender is the name
+bound to the key, whatever a message claims. It reaches the mailbox of this machine's clone of the project a
+message names (found by the project's first commit, or only the clones you list), and learns which sessions are
+live there and their state.
+
 **A mailbox never comes from a repository.** The mailbox is in each clone's own git folder
 (`.git/agent-bridge-mail/`): git tracks nothing in there, so no repository can deliver a message, a task or a
 counter into it, and whoever can write there can already change the clone's hooks. The job folder beside the code
@@ -174,6 +181,8 @@ Anyone with the key can join: treat it like a password, and `fleet init --force`
   other side sends, and the key pairing installs is an ordinary login restricted to its addresses, with no
   forwarding, not a key bound to one program. Such a machine can read and write what you can here, the mailbox
   included. Pair only machines you trust as much as the one you're at. (A machine paired with `--no-accept` lets
-  nobody in.)
+  nobody in; a machine let in with `--messages-only` gets no shell: it can leave messages for your agents and see
+  which sessions are live in that project, and what an agent does with a message is still the agent's and your
+  decision.)
 - **The LAN itself.** The link is encrypted and authenticated end to end by SSH, but discovery is plain mDNS:
   anyone on the LAN can see that agent-bridge machines are there, and their names, addresses and public keys.

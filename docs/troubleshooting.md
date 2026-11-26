@@ -113,6 +113,11 @@ right now, and why the others don't.
   and what `date` and its shell's startup files do there.
 - **"has no clone of '<project>' yet".** The peer has no repository for this project, so there is no mailbox there:
   clone it on the peer (`agent-bridge <peer> locate-repo` finds it afterwards). Queued messages go once it exists.
+- **"<peer> takes only messages from this machine".** That machine paired with `--messages-only`: its agents and
+  yours can talk (`msg`, `task`, `sessions`, `wait-idle`, `ping`), and jobs, `sync`, `run` and the rest are refused
+  there whatever is sent. If a command fails with it before `"link": "messages"` is in your config, run
+  `agent-bridge <peer> ping` once: it notes that. Its owner changes it there with `pair <this machine> --limit full`;
+  then remove `"link"` from that peer's entry here.
 - **Done messages arrive late.** Without `back_ssh` (the way back), they wait in the peer's outbox until this
   machine's next exchange. Pairing sets it; `doctor` checks it.
 
