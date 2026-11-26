@@ -65,8 +65,10 @@ present), in about ten minutes:
 12. `install-cli` and `integrate`.
 
 `.github/workflows/tests.yml` runs it on every push and pull request, on a Linux and a macOS runner, with both
-clients. Nothing runs the Windows peer side yet (`lib/peer/windows.ps1`, the Windows runner and setup script are
-only parsed): that needs a Windows runner with a real SSH server.
+clients. A Windows runner parses every PowerShell script and holds `lib/msg/check.ps1` to the message fixtures; it
+also starts the smoke test, which has never run on Windows, without letting it fail the run. Nothing runs the
+Windows peer side yet (`lib/peer/windows.ps1`, the Windows runner and setup script): that needs a real SSH server
+on the runner.
 
 Some rules the tests keep:
 

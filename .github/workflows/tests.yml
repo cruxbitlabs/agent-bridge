@@ -25,3 +25,41 @@ jobs:
           git --version; jq --version; pwsh --version; shellcheck --version | sed -n 2p; bash --version | head -1
       - name: tests/smoke.sh
         run: bash tests/smoke.sh
+  windows:
+    # The PowerShell side on real Windows: every script parses, and the one rule for what a message is gives the
+    # fixtures' answers there too. The smoke test has never run on Windows: its step shows how far it gets and doesn't
+    # fail the run. The Windows peer side over a real SSH server is not covered yet.
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every PowerShell script parses
+        shell: pwsh
+        run: |
+          $bad = 0
+          Get-ChildItem -Recurse -Filter *.ps1 -Path bin, lib, setup | ForEach-Object {
+            $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$e)
+            if ($e) { $bad++; "$($_.FullName): $($e[0].Message)" }
+          }
+          if ($bad) { exit 1 }
+          "all parse (PowerShell $($PSVersionTable.PSVersion))"
+      - name: lib/msg/check.ps1 gives the fixtures' answers
+        shell: pwsh
+        run: |
+          . ./lib/msg/check.ps1
+          $bad = 0
+          foreach ($f in Get-ChildItem tests/fixtures/messages/*.json) {
+            $want = (Get-Content ($f.FullName -replace '\.json$', '.expected') -Raw).TrimEnd("`r", "`n")
+            $got = Get-AbMsgReason ([IO.File]::ReadAllText($f.FullName)) ID beta alpha
+            if ($got -cne $want) { $bad++; "$($f.Name): got [$got], wanted [$want]" }
+          }
+          "mismatches: $bad"; if ($bad) { exit 1 }
+      - name: tests/smoke.sh (as far as it gets on Windows)
+        continue-on-error: true
+        shell: bash
+        run: |
+          git config --global user.email ci@example.com
+          git config --global user.name CI
+          git config --global init.defaultBranch main
+          git --version; jq --version; pwsh --version; bash --version | head -1
+          bash tests/smoke.sh
