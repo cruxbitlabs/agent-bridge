@@ -1891,7 +1891,7 @@ case "$cmd" in
     lines_of() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
     start=$(date +%s); last=0; seen=" "; inbox_sig="?"
     # The plugin's monitor (and watch --mine) shows a session its own mail; watch by hand, or --all, shows everything
-    mine=""; { [ -z "$opt_quiet" ] && [ -z "$opt_mine" ]; } || [ -n "$opt_all" ] || mine=1
+    own=""; { [ -z "$opt_quiet" ] && [ -z "$opt_mine" ]; } || [ -n "$opt_all" ] || own=1
     if [ -n "$opt_new" ]; then for f in "$bridge"/inbox/*.json; do seen+="$(basename "$f" .json) "; done; fi
     fold_at="$(lines_of "$bridge/folded.log")"   # task events and receipts folded from now on
     rej_at="$(lines_of "$bridge/rejected.log")"   # messages that failed the check
@@ -1903,7 +1903,7 @@ case "$cmd" in
       if (( now - last >= opt_interval )); then
         last=$now
         # (the session's name is its branch unless AGENT_BRIDGE_SESSION says otherwise: it may have changed)
-        [ -n "${AGENT_BRIDGE_SESSION:-}" ] || [ -z "$mine" ] || { b="$(git -C "$here" branch --show-current 2>/dev/null || true)"; [ -z "$b" ] || session="$(printf '%s' "$b" | tr -c 'A-Za-z0-9._/-' '-')"; }
+        [ -n "${AGENT_BRIDGE_SESSION:-}" ] || [ -z "$own" ] || { b="$(git -C "$here" branch --show-current 2>/dev/null || true)"; [ -z "$b" ] || session="$(printf '%s' "$b" | tr -c 'A-Za-z0-9._/-' '-')"; }
         EX_THROTTLE=$(( opt_interval > 2 ? opt_interval - 1 : 1 )) exchange_all "$tmpd/down" || true
         link_changes "$tmpd/down"
         # A peer with no clone of this project has no mailbox to reach: said once, and never by the plugin's monitor
@@ -1917,9 +1917,9 @@ case "$cmd" in
         [[ $seen == *" $id "* ]] || [ -e "$bridge/read/$id" ] && continue
         seen+="$id "
         vet_inbox_file "$f" || continue   # (not a message for this machine: a "rejected" line below says so)
-        [ -z "$mine" ] || for_this_session "$f" || continue   # (for another session that is live here)
+        [ -z "$own" ] || for_this_session "$f" || continue   # (for another session that is live here)
         event_line "$f"; found=1
-        [ -z "$mine" ] || ack_send "$f" shown
+        [ -z "$own" ] || ack_send "$f" shown
       done
       # Folding (receipts, task events, the job history) only when the inbox holds other files than at the last look:
       # an idle watch reads nothing and starts no jq
@@ -1934,9 +1934,9 @@ case "$cmd" in
         while IFS= read -r id; do
           [[ $seen == *" $id "* ]] && continue; seen+="$id "
           [ -f "$bridge/archive/$id.json" ] && "$jq" -e '.kind != "ack"' "$bridge/archive/$id.json" >/dev/null 2>&1 || continue
-          [ -z "$mine" ] || for_this_session "$bridge/archive/$id.json" || continue
+          [ -z "$own" ] || for_this_session "$bridge/archive/$id.json" || continue
           event_line "$bridge/archive/$id.json"; found=1
-          [ -z "$mine" ] || ack_send "$bridge/archive/$id.json" shown
+          [ -z "$own" ] || ack_send "$bridge/archive/$id.json" shown
         done < <(sed -n "$(( fold_at + 1 )),${n}p" "$bridge/folded.log")
         fold_at=$n
       fi
