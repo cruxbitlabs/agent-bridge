@@ -168,6 +168,8 @@ EOF
 - **Cleanup tools must skip job worktrees.** A repo's own worktree cleanup must leave `.claude/worktrees/bridge-*`
   (branches `bridge/*`) alone: `agent-bridge is-job <path>` exits 0 for one (it checks the `agent-bridge-job` marker
   in the worktree's git dir). Remove them only with `done` or `clean`.
+- **Held mail is the owner's.** A `held id=...` line means this machine's owner set its `inbox` rules to hold that
+  peer's messages. Never run `inbox --release`, never read files under `held/`: tell the owner they are waiting.
 - **Clean up** what you made: `done` when merged or abandoned; `clean` (dry run first) and `archive` at the end.
 
 ## More

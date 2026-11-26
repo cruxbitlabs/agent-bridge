@@ -73,6 +73,8 @@
 #                                             (the text: "-" takes it from stdin, --body-file <file> from a file)
 #   wait-reply <id> [--timeout S] [--kind done|any]   wait for the answer (default: a reply or done)
 #   inbox [--unread] [--kind K] [--to S] [--json] [--pull]   the messages on this machine
+#   inbox --held | --release <id>... | --release --all   messages this machine's "inbox" rules hold for the owner
+#                                             ("inbox": {"from": {"<peer>": "hold" | "refuse"}, "max_per_minute": N})
 #   read <id>                                 show one message and mark it read
 #   archive [<id>...] [--all]                 file away read messages (or these, or all)
 #   watch [--once] [--new] [--interval S] [--timeout S]   one line per new message, or link change, peer by peer
@@ -492,10 +494,53 @@ place_msg() {
   if [ ! -e "$dst" ] && [ ! -e "$bridge/archive/$2.json" ]; then ln "$1" "$dst" 2>/dev/null || { [ -e "$dst" ] || mv -f "$1" "$dst"; }; fi
   rm -f "$1"
 }
+# --- The receiver's say ---
+# "inbox": {"from": {"<peer>": "accept" | "hold" | "refuse"}, "max_per_minute": N} in this user's own config (a
+# repository's file can't set it). refuse: that peer's messages are rejected, and its machine is told. hold: they wait
+# in held/, shown to no session and folded into no task, until the owner releases them (inbox --release).
+# max_per_minute: beyond that many from one peer within a minute, the rest are held. A message the owner released stays.
+# keep_out <file> <id>: 0 when the message stays, 1 when it was refused, 2 when it was held (the file is moved)
+inbox_rules=""
+load_inbox_rules() { [ -n "$inbox_rules" ] || inbox_rules="$("$jq" -c '(.inbox | objects) // {}' <<< "$CFG" 2>/dev/null || echo '{}')"; }
+keep_out() {
+  load_inbox_rules
+  [ "$inbox_rules" != '{}' ] || return 0
+  [ ! -e "$bridge/released/$2" ] || return 0
+  local from v3 pol max n why=""
+  read -r from v3 <<< "$("$jq" -r '"\(.from | split("/")[0]) \(if .protocol == "agent-bridge/3" then 1 else 0 end)"' "$1" 2>/dev/null)"
+  [ -n "$from" ] || return 0
+  read -r pol max <<< "$("$jq" -r --arg p "$from" '"\((.from | objects | .[$p] | strings) // "accept") \((.max_per_minute | numbers | floor) // 0)"' <<< "$inbox_rules" 2>/dev/null)"
+  case $pol in
+    refuse)
+      reject_msg "$1" "$2" "$from" "this machine takes no messages from $from (\"inbox\" in its config)"
+      # Its sender is told with the next exchange (a receipt it files the message under refused/ for); an older
+      # sender would take any receipt for "read", so only one that writes agent-bridge/3 gets it
+      if [ "$v3" = 1 ] && is_peer "$from"; then
+        local saved="$peer" aid; peer="$from"; mkdir -p "$bridge/outbox/$peer"; aid="$(new_id)"
+        MSG_THREAD="" MSG_DATA='{"state":"refused"}' MSG_SUBJECT="refused: $2" make_msg "$aid" ack "$from/any" "$self takes no messages from $from" "$2" > "$tmpd/nack.json" \
+          && write_atomic "$bridge/outbox/$peer/$aid.json" < "$tmpd/nack.json"
+        peer="$saved"
+      fi
+      return 1 ;;
+    hold) why="messages from $from are held for the owner" ;;
+    *) if is_num "$max" && (( 10#$max > 0 )); then
+         n="$(find "$bridge/inbox" "$bridge/archive" -name "*-$from-*.json" -mmin -1 2>/dev/null | wc -l | tr -d ' ')"
+         if (( n > 10#$max )); then why="more than $max messages a minute from $from"; fi
+       fi ;;
+  esac
+  [ -n "$why" ] || return 0
+  mkdir -p "$bridge/held"; mv -f "$1" "$bridge/held/$2.json" 2>/dev/null || return 0
+  printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$2" "$from" "$why" >> "$bridge/held.log"
+  return 2
+}
 accept_msg() { # <decoded file> <id> <the peer that delivered it>: into the inbox, or into rejected/ with the reason
-  local t=$1 id=$2 from=$3 why
+  local t=$1 id=$2 from=$3 why k=0
   why="$(msg_reason "$t" "$id" "$from" "$self")"
-  if [ "$why" = ok ]; then place_msg "$t" "$id"; return 0; fi
+  if [ "$why" = ok ]; then
+    keep_out "$t" "$id" || k=$?
+    case $k in 1) say "rejected message $id from $from: this machine takes no messages from $from"; return 1 ;; 2) return 0 ;; esac   # (2: held, and delivered as far as its sender goes)
+    place_msg "$t" "$id"; return 0
+  fi
   reject_msg "$t" "$id" "$from" "$why"
   say "rejected message $id from $from: $why (kept in $bridge/rejected/)"
   return 1
@@ -506,7 +551,7 @@ vet_inbox_file() { # <file>
   local id why; id="${1##*/}"; id="${id%.json}"
   [[ $id =~ ^[A-Za-z0-9-]+$ ]] || { rm -f "$1"; return 1; }
   why="$(msg_reason "$1" "$id" "" "$self")"
-  [ "$why" = ok ] && return 0
+  if [ "$why" = ok ]; then keep_out "$1" "$id" || return 1; return 0; fi
   reject_msg "$1" "$id" "(found in the inbox)" "$why"
   return 1
 }
@@ -605,8 +650,11 @@ for_this_session() {
 inbox_json() {
   local f files=( "$bridge"/inbox/*.json )
   (( ${#files[@]} )) || { echo '[]'; return 0; }
-  "$jq" -s --arg to "$self" "$MSG_DEFS"' if all(.[]; msg_reason(""; ""; $to) == "ok") then . else error("not a message") end' "${files[@]}" 2>/dev/null && return 0
-  for f in "${files[@]}"; do vet_inbox_file "$f" || true; done   # (one of them isn't: each is looked at by itself)
+  load_inbox_rules   # (with "inbox" rules in the config, each file is looked at by itself: some may be held or refused)
+  if [ "$inbox_rules" = '{}' ]; then
+    "$jq" -s --arg to "$self" "$MSG_DEFS"' if all(.[]; msg_reason(""; ""; $to) == "ok") then . else error("not a message") end' "${files[@]}" 2>/dev/null && return 0
+  fi
+  for f in "${files[@]}"; do vet_inbox_file "$f" || true; done   # (one of them isn't a message: each is looked at by itself)
   files=( "$bridge"/inbox/*.json )
   if (( ${#files[@]} )); then "$jq" -s . "${files[@]}"; else echo '[]'; fi
 }
@@ -714,7 +762,7 @@ exchange() {
         line="${line#MSG }"; id="${line%% *}"
         [[ $id =~ ^[A-Za-z0-9-]+$ ]] || continue
         if [ -e "$bridge/rejected/$id.json" ]; then bad+=" $id"   # (offered again: it stays rejected)
-        elif [ ! -e "$bridge/inbox/$id.json" ] && [ ! -e "$bridge/archive/$id.json" ]; then
+        elif [ ! -e "$bridge/inbox/$id.json" ] && [ ! -e "$bridge/archive/$id.json" ] && [ ! -e "$bridge/held/$id.json" ]; then
           t="$bridge/inbox/.tmp-$id-$$"
           printf '%s' "${line#* }" | base64 --decode > "$t" 2>/dev/null || : > "$t"   # (not base64: an empty file, rejected below)
           [ -z "${AGENT_BRIDGE_TEST_HOLD:-}" ] || { touch "$AGENT_BRIDGE_TEST_HOLD/held"; while [ ! -e "$AGENT_BRIDGE_TEST_HOLD/go" ]; do sleep 0.2; done; }   # (the tests' seam: two pulls of one message)
@@ -822,10 +870,14 @@ ingest() {
     id="${f##*/}"; id="${id%.json}"
     # This machine's own check, before anything is folded: the kind, what it points at, and whether it is a message
     IFS='|' read -r k x st why <<< "$("$jq" -r -s --arg id "$id" --arg to "$self" "$MSG_DEFS"' if length != 1 then "|||not JSON" else .[0]
-      | "\((.kind | strings) // "")|\(((if .kind == "ack" then .reply_to else .task end) | strings) // "")|\(if (.data | type) == "object" and .data.state == "shown" then "shown" else "" end)|\(msg_reason($id; ""; $to))" end' "$f" 2>/dev/null || echo '|||not JSON')"
+      | "\((.kind | strings) // "")|\(((if .kind == "ack" then .reply_to else .task end) | strings) // "")|\(if (.data | type) == "object" and (.data.state == "shown" or .data.state == "refused") then .data.state else "" end)|\(msg_reason($id; ""; $to))" end' "$f" 2>/dev/null || echo '|||not JSON')"
     if [ "$why" != ok ]; then reject_msg "$f" "$id" "(found in the inbox)" "$why"; continue; fi
+    keep_out "$f" "$id" || continue   # (held for the owner, or from a peer this machine takes nothing from)
     case $k in
-      ack) if [ "$st" = shown ]; then mkdir -p "$bridge/shown"; "$jq" -r '(.data.session | strings) // .from' "$f" 2>/dev/null | safe_text | head -1 > "$bridge/shown/$x"
+      ack) if [ "$st" = refused ]; then   # the other machine takes no messages from this one: not "sent" then
+             if [ -f "$bridge/sent/$x.json" ]; then mkdir -p "$bridge/refused"; mv -f "$bridge/sent/$x.json" "$bridge/refused/$x.json"
+               printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$x" "$("$jq" -r '.from | split("/")[0]' "$f" 2>/dev/null | safe_text)" "it takes no messages from this machine" >> "$bridge/refused.log"; fi
+           elif [ "$st" = shown ]; then mkdir -p "$bridge/shown"; "$jq" -r '(.data.session | strings) // .from' "$f" 2>/dev/null | safe_text | head -1 > "$bridge/shown/$x"
            else mkdir -p "$bridge/acked"; touch "$bridge/acked/$x"; fi ;;
       task) history_from_msg "$f"; task_append "$x" "$f" ;;
       "done") history_from_msg "$f"; continue ;;   # (it stays in the inbox: it is for someone to read)
@@ -1067,7 +1119,7 @@ task_line() { # one task (folded JSON on stdin) as one line
 # --- Options ---
 POS=()
 opt_cs=(); opt_presets=(); opt_expect=(); opt_f=""; opt_fail_fast=""; opt_step=""; opt_bg=""; opt_n=40; opt_follow=""
-opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
+opt_held=""; opt_release=""; opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
 opt_branch=""; opt_json=""; opt_unread=""; opt_to=""; opt_pull=""; opt_once=""; opt_new=""; opt_interval=15; opt_all=""; opt_save=""
 opt_body_file=""; opt_priority=""; opt_due=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""
 opt_state=""; opt_details=""; opt_mine=""; opt_theirs=""; opt_os=""; opt_need_ram=""; opt_need_disk=""; opt_allow_battery=""; opt_agent=""
@@ -1124,6 +1176,8 @@ while (( $# )); do
     --request) opt_request=1; shift ;;
     --json) opt_json=1; shift ;;
     --unread) opt_unread=1; shift ;;
+    --held) opt_held=1; shift ;;
+    --release) opt_release=1; shift ;;
     --pull) opt_pull=1; shift ;;
     --once) opt_once=1; shift ;;
     --new) opt_new=1; shift ;;
@@ -1823,6 +1877,21 @@ case "$cmd" in
 
   inbox)
     init_bridge
+    if [ -n "$opt_release" ]; then   # the owner lets held messages in: the ids given, or --all
+      n=0
+      for f in "$bridge"/held/*.json; do
+        id="${f##*/}"; id="${id%.json}"
+        [ -n "$opt_all" ] || case " ${POS[*]-} " in *" $id "*) ;; *) continue ;; esac
+        mkdir -p "$bridge/released"; : > "$bridge/released/$id"; mv -f "$f" "$bridge/inbox/$id.json"; n=$((n + 1))
+      done
+      echo "Released $n held message(s) into the inbox."; exit 0
+    fi
+    if [ -n "$opt_held" ]; then   # what waits for the owner: who sent it and when, never its text
+      files=( "$bridge"/held/*.json )
+      (( ${#files[@]} )) || { echo "No held messages."; exit 0; }
+      for f in "${files[@]}"; do "$jq" -r --argjson now "$(date +%s)" '"\(.id)  \(.kind)  from=\(.from)  \((($now - .created_epoch) / 60) | floor | if . < 0 then 0 else . end)m ago"' "$f" 2>/dev/null || true; done | safe_text
+      echo "(Held by \"inbox\" in this machine's config. The owner releases them: agent-bridge inbox --release <id>... | --all)"; exit 0
+    fi
     if [ -n "$opt_pull" ]; then exchange_all "$tmpd/down" || while IFS= read -r l; do say "couldn't pull from $l"; done < "$tmpd/down"; fi
     ingest
     inbox_json > "$tmpd/inbox.all"
@@ -1895,7 +1964,8 @@ case "$cmd" in
     if [ -n "$opt_new" ]; then for f in "$bridge"/inbox/*.json; do seen+="$(basename "$f" .json) "; done; fi
     fold_at="$(lines_of "$bridge/folded.log")"   # task events and receipts folded from now on
     rej_at="$(lines_of "$bridge/rejected.log")"   # messages that failed the check
-    ref_at="$(lines_of "$bridge/refused.log")"   # this machine's messages another one wouldn't take
+    ref_at="$(lines_of "$bridge/refused.log")"
+    held_at="$(lines_of "$bridge/held.log")"   # messages held for the owner by this machine's "inbox" rules   # this machine's messages another one wouldn't take
     nobox=""
     [ -n "$opt_quiet" ] || say "watching $bridge/inbox (and ${peer:-every peer}'s outbox every ${opt_interval}s); one line per event"
     while :; do
@@ -1950,6 +2020,11 @@ case "$cmd" in
       if (( n > ref_at )); then
         sed -n "$(( ref_at + 1 )),${n}p" "$bridge/refused.log" | awk -F'\t' '{ printf "refused id=%s by=%s reason=\"%s\"\n", $2, $3, $4 }' | safe_text
         ref_at=$n; found=1
+      fi
+      n="$(lines_of "$bridge/held.log")"
+      if (( n > held_at )); then
+        sed -n "$(( held_at + 1 )),${n}p" "$bridge/held.log" | awk -F'\t' '{ printf "held id=%s from=%s reason=\"%s\" (for the owner: agent-bridge inbox --held)\n", $2, $3, $4 }' | safe_text
+        held_at=$n; found=1
       fi
       if [ -n "$opt_once" ] && [ "$found" = 1 ]; then exit 0; fi
       if (( opt_timeout > 0 && now - start >= opt_timeout )); then exit 124; fi

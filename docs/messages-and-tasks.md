@@ -139,6 +139,24 @@ list comes from the activity journal's hooks ([Monitor](monitor.md)), so a sessi
 - **At a session's start,** Claude Code is told in one line how many unread messages wait in the project's mailbox
   (the count, never their text), so mail that came while no session was open isn't missed.
 
+### Who may write to your agents
+
+By default everything a paired machine's agents send arrives. In your own config you can say otherwise, per peer:
+
+```json
+"inbox": { "from": { "buildbox": "hold", "oldbox": "refuse" }, "max_per_minute": 30 }
+```
+
+- `hold`: that peer's messages and task events wait in `held/`. No session is shown them and no task folds them;
+  `watch` prints only `held id=... from=...`. You look and decide: `agent-bridge inbox --held` (who and when, never
+  the text), then `agent-bridge inbox --release <id>...` or `--release --all`.
+- `refuse`: they are rejected, and the sender's machine files them under `refused/` at its next exchange.
+- `max_per_minute`: a peer that sends more than that within a minute has the rest held, so two agents answering
+  each other can't run away.
+
+Releasing is yours to do: an agent never runs `inbox --release`. This is your own client's rule on your own
+machine; it doesn't stop a machine you paired from writing files here (see [Security](security.md)).
+
 ## Live delivery
 
 In Claude Code, the plugin's monitor runs `agent-bridge watch --new --quiet` in every session: each new message,

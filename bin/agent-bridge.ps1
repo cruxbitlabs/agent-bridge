@@ -444,11 +444,52 @@ function Add-ToInbox([string]$Temp, [string]$Id) {
     if (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Bridge/archive/$Id.json")) { try { [IO.File]::Move($Temp, $dst, $false) } catch { } }
     Remove-Item -LiteralPath $Temp -Force -ErrorAction SilentlyContinue
 }
+# --- The receiver's say ---
+# "inbox": {"from": {"<peer>": "accept" | "hold" | "refuse"}, "max_per_minute": N} in this user's own config (a
+# repository's file can't set it). refuse: that peer's messages are rejected, and its machine is told. hold: they wait
+# in held/, shown to no session and folded into no task, until the owner releases them (inbox --release).
+# max_per_minute: beyond that many from one peer within a minute, the rest are held. A message the owner released stays.
+# Get-KeepOut <file> <id>: 0 when the message stays, 1 when it was refused, 2 when it was held (the file is moved)
+function Get-KeepOut([string]$File, [string]$Id) {
+    $rules = $Cfg.inbox; if ($rules -isnot [Collections.IDictionary] -or -not $rules.Count) { return 0 }
+    if (Test-Path -LiteralPath "$Bridge/released/$Id") { return 0 }
+    $m = try { Read-Msg $File } catch { return 0 }
+    $from = ([string]$m.from -split '/')[0]; if (-not $from) { return 0 }
+    $pol = if ($rules.from -is [Collections.IDictionary] -and $rules.from[$from] -is [string]) { [string]$rules.from[$from] } else { 'accept' }
+    $why = ''
+    if ($pol -ceq 'refuse') {
+        Save-Rejected $File $Id $from "this machine takes no messages from $from (`"inbox`" in its config)"
+        # Its sender is told with the next exchange (a receipt it files the message under refused/ for); an older
+        # sender would take any receipt for "read", so only one that writes agent-bridge/3 gets it
+        if ([string]$m.protocol -ceq 'agent-bridge/3' -and $Peers.Contains($from)) {
+            $saved = $script:Peer; $script:Peer = $from
+            $ob = "$Bridge/outbox/$from"; [void](New-Item -ItemType Directory -Force $ob); $aid = New-MsgId
+            $oldAtt = $script:MsgAtt; $script:MsgAtt = @()
+            Write-Atomic "$ob/$aid.json" (New-MsgJson $aid 'ack' "$from/any" "$Self takes no messages from $from" $Id @{ Subject = "refused: $Id"; Data = [ordered]@{ state = 'refused' } })
+            $script:MsgAtt = $oldAtt; $script:Peer = $saved
+        }
+        return 1
+    }
+    if ($pol -ceq 'hold') { $why = "messages from $from are held for the owner" }
+    else {
+        $max = 0; if ($rules.max_per_minute -is [ValueType]) { $max = [long][Math]::Floor([double]$rules.max_per_minute) }
+        if ($max -gt 0) {
+            $since = (Get-Date).AddMinutes(-1)
+            $n = @(Get-ChildItem -LiteralPath "$Bridge/inbox", "$Bridge/archive" -Filter "*-$from-*.json" -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $since }).Count
+            if ($n -gt $max) { $why = "more than $max messages a minute from $from" }
+        }
+    }
+    if (-not $why) { return 0 }
+    [void](New-Item -ItemType Directory -Force "$Bridge/held")
+    try { [IO.File]::Move($File, "$Bridge/held/$Id.json", $true) } catch { return 0 }
+    [IO.File]::AppendAllText("$Bridge/held.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$Id`t$from`t$why`n")
+    2
+}
 # This machine's own look at a file in its inbox, before anything prints or folds it: $true when it is a message for
 # this machine; otherwise it goes to rejected/ (watch says so)
 function Test-InboxFile($File) {
     $why = try { Test-Msg $File.FullName $File.BaseName '' $Self } catch { 'not JSON' }
-    if ($why -eq 'ok') { return $true }
+    if ($why -eq 'ok') { return ((Get-KeepOut $File.FullName $File.BaseName) -eq 0) }
     try { Save-Rejected $File.FullName $File.BaseName '(found in the inbox)' $why } catch { }
     $false
 }
@@ -685,14 +726,18 @@ function Invoke-Exchange([switch]$Quiet) {
         elseif ($line -match '^MSG ([A-Za-z0-9-]+) (\S*)$') {
             $id = $Matches[1]; $b = $Matches[2]
             if (Test-Path -LiteralPath "$Bridge/rejected/$id.json") { $bad += $id }   # (offered again: it stays rejected)
-            elseif (-not (Test-Path -LiteralPath "$Bridge/inbox/$id.json") -and -not (Test-Path -LiteralPath "$Bridge/archive/$id.json")) {
+            elseif (-not (Test-Path -LiteralPath "$Bridge/inbox/$id.json") -and -not (Test-Path -LiteralPath "$Bridge/archive/$id.json") -and -not (Test-Path -LiteralPath "$Bridge/held/$id.json")) {
                 $t = "$Bridge/inbox/.tmp-$id-$PID"
                 try { [IO.File]::WriteAllBytes($t, [Convert]::FromBase64String($b)) } catch { [IO.File]::WriteAllText($t, '') }
                 if ($env:AGENT_BRIDGE_TEST_HOLD) {   # (the tests' seam: two pulls of one message)
                     [IO.File]::WriteAllText("$($env:AGENT_BRIDGE_TEST_HOLD)/held", ''); while (-not (Test-Path -LiteralPath "$($env:AGENT_BRIDGE_TEST_HOLD)/go")) { Start-Sleep -Milliseconds 200 }
                 }
                 $why = Test-Msg $t $id $Peer $Self
-                if ($why -eq 'ok') { Add-ToInbox $t $id }
+                if ($why -eq 'ok') {
+                    $k = Get-KeepOut $t $id
+                    if ($k -eq 1) { Say "rejected message $id from ${Peer}: this machine takes no messages from $Peer"; $bad += $id }
+                    elseif ($k -eq 0) { Add-ToInbox $t $id }   # (2: held, and delivered as far as its sender goes)
+                }
                 else { Save-Rejected $t $id $Peer $why; Say "rejected message $id from ${Peer}: $why (kept in $Bridge/rejected/)"; $bad += $id }
             }
             $got += $id
@@ -795,9 +840,16 @@ function Import-ReceivedLocked {
         # This machine's own check, before anything is folded
         $why = try { if ($f.Length -gt 1MB) { 'larger than 1 MB' } else { Get-AbMsgReason $raw $f.BaseName '' $Self } } catch { 'not JSON' }
         if ($why -ne 'ok') { try { Save-Rejected $f.FullName $f.BaseName '(found in the inbox)' $why } catch { }; continue }
+        if ((Get-KeepOut $f.FullName $f.BaseName) -ne 0) { continue }   # (held for the owner, or from a peer this machine takes nothing from)
         $m = try { Read-Msg $f.FullName } catch { continue }
         if ($m.kind -ceq 'ack') {   # a "shown" receipt is kept apart from a "read" one
-            if ($m.data.state -ceq 'shown') { [void](New-Item -ItemType Directory -Force "$Bridge/shown"); [IO.File]::WriteAllText("$Bridge/shown/$($m.reply_to)", (Remove-Ctl ([string]$(if ($m.data.session -is [string]) { $m.data.session } else { $m.from }) -split "`n")[0]) + "`n") }
+            if ($m.data.state -ceq 'refused') {   # the other machine takes no messages from this one: not "sent" then
+                if (Test-Path -LiteralPath "$Bridge/sent/$($m.reply_to).json") {
+                    [void](New-Item -ItemType Directory -Force "$Bridge/refused"); [IO.File]::Move("$Bridge/sent/$($m.reply_to).json", "$Bridge/refused/$($m.reply_to).json", $true)
+                    [IO.File]::AppendAllText("$Bridge/refused.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$($m.reply_to)`t$(Remove-Ctl (([string]$m.from -split '/')[0]))`tit takes no messages from this machine`n")
+                }
+            }
+            elseif ($m.data.state -ceq 'shown') { [void](New-Item -ItemType Directory -Force "$Bridge/shown"); [IO.File]::WriteAllText("$Bridge/shown/$($m.reply_to)", (Remove-Ctl ([string]$(if ($m.data.session -is [string]) { $m.data.session } else { $m.from }) -split "`n")[0]) + "`n") }
             else { [void](New-Item -ItemType Directory -Force "$Bridge/acked"); [IO.File]::WriteAllText("$Bridge/acked/$($m.reply_to)", '') }
         }
         elseif ($m.kind -ceq 'task') {
@@ -1149,7 +1201,7 @@ $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' 
     '--exit' = 'exit'; '--parent' = 'parent'; '--after' = 'after'; '--state' = 'state'; '-d' = 'details'; '--details' = 'details'
     '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since' }
 $flags = @{ '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
-    '--unread' = 'unread'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun'; '--quick' = 'quick'; '--events' = 'events'; '--quiet' = 'quiet' }
+    '--unread' = 'unread'; '--held' = 'held'; '--release' = 'release'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun'; '--quick' = 'quick'; '--events' = 'events'; '--quiet' = 'quiet' }
 $rc = 0
 try {
     for ($i = 0; $i -lt $ArgList.Count; $i++) {
@@ -1775,6 +1827,22 @@ try {
         }
         'inbox' {
             Initialize-LocalBridge
+            if ($Opt.release) {   # the owner lets held messages in: the ids given, or --all
+                $n = 0
+                foreach ($f in @(Get-ChildItem -LiteralPath "$Bridge/held" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+                    if (-not $Opt.all -and $Pos -cnotcontains $f.BaseName) { continue }
+                    [void](New-Item -ItemType Directory -Force "$Bridge/released"); [IO.File]::WriteAllText("$Bridge/released/$($f.BaseName)", '')
+                    [IO.File]::Move($f.FullName, "$Bridge/inbox/$($f.Name)", $true); $n++
+                }
+                "Released $n held message(s) into the inbox."; break
+            }
+            if ($Opt.held) {   # what waits for the owner: who sent it and when, never its text
+                $hf = @(Get-ChildItem -LiteralPath "$Bridge/held" -Filter '*.json' -File -ErrorAction SilentlyContinue)
+                if (-not $hf.Count) { 'No held messages.'; break }
+                $nowS = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+                foreach ($f in $hf) { try { $m = Read-Msg $f.FullName; Remove-Ctl "$($m.id)  $($m.kind)  from=$($m.from)  $([Math]::Max(0, [Math]::Floor(($nowS - [long]$m.created_epoch) / 60)))m ago" } catch { } }
+                "(Held by `"inbox`" in this machine's config. The owner releases them: agent-bridge inbox --release <id>... | --all)"; break
+            }
             if ($Opt.pull) { foreach ($d in (Invoke-ExchangeAll)) { Say "couldn't pull from $d" } }
             Import-Received
             $msgs = @(foreach ($f in Get-InboxFiles) { if (-not (Test-InboxFile $f)) { continue }; try { $m = Read-Msg $f.FullName; $m | Add-Member -NotePropertyName read -NotePropertyValue (Test-Read $m.id) -PassThru } catch { } })
@@ -1831,6 +1899,7 @@ try {
             $foldLog = "$Bridge/folded.log"; $foldAt = if (Test-Path -LiteralPath $foldLog) { @([IO.File]::ReadAllLines($foldLog)).Count } else { 0 }
             $rejLog = "$Bridge/rejected.log"; $rejAt = if (Test-Path -LiteralPath $rejLog) { @([IO.File]::ReadAllLines($rejLog)).Count } else { 0 }
             $refLog = "$Bridge/refused.log"; $refAt = if (Test-Path -LiteralPath $refLog) { @([IO.File]::ReadAllLines($refLog)).Count } else { 0 }
+            $heldLog = "$Bridge/held.log"; $heldAt = if (Test-Path -LiteralPath $heldLog) { @([IO.File]::ReadAllLines($heldLog)).Count } else { 0 }   # held for the owner by this machine's "inbox" rules
             $nobox = ''
             if (-not $Opt.quiet) { Say "watching $Bridge/inbox (and $(if ($Peer) { $Peer } else { 'every peer' })'s outbox every $($Opt.interval)s); one line per event" }
             while ($true) {
@@ -1879,6 +1948,11 @@ try {
                     $rl = @([IO.File]::ReadAllLines($refLog))
                     for ($i = $refAt; $i -lt $rl.Count; $i++) { $f = $rl[$i] -split "`t", 4; if ($f.Count -eq 4) { Remove-Ctl "refused id=$($f[1]) by=$($f[2]) reason=`"$($f[3])`""; $found = $true } }
                     $refAt = $rl.Count
+                }
+                if (Test-Path -LiteralPath $heldLog) {
+                    $rl = @([IO.File]::ReadAllLines($heldLog))
+                    for ($i = $heldAt; $i -lt $rl.Count; $i++) { $f = $rl[$i] -split "`t", 4; if ($f.Count -eq 4) { Remove-Ctl "held id=$($f[1]) from=$($f[2]) reason=`"$($f[3])`" (for the owner: agent-bridge inbox --held)"; $found = $true } }
+                    $heldAt = $rl.Count
                 }
                 if ($Opt.once -and $found) { break }
                 if ($Opt.timeout -gt 0 -and ((Get-Date) - $start).TotalSeconds -ge $Opt.timeout) { $rc = 124; break }

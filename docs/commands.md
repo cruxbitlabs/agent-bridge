@@ -58,6 +58,7 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `reply <id> ("<text>" \| - \| --body-file <file>) [--kind status\|done]` | Answer a message. |
 | `wait-reply <id> [--timeout S] [--kind done\|any]` | Wait for the answer. |
 | `inbox [--unread] [--kind K] [--to S] [--thread ID] [--json] [--pull]` | The local mailbox. |
+| `inbox --held`, `inbox --release <id>... \| --release --all` | Messages your `inbox` rules hold for you (who and when, never the text), and letting them in. |
 | `read <id> [--out <dir>]` | Show a message, mark it read (a request sends a read receipt); `--out` saves its attachments. For one you sent: how far it got (queued, delivered, shown to a session, read). |
 | `archive [<id>…] [--all]` | File away read messages. |
 | `exchange` | Deliver queued messages both ways now. |

@@ -1053,6 +1053,27 @@ sess_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   expect_rc "$L: and returns 0 once it has stopped" 0 A beta wait-idle "$s2" --timeout 20
   expect_rc "$L: a session nobody has is exit 1" 1 A beta wait-idle nosuch --timeout 6
   hook "" "$s1" session-end; hook reviewer "$s2" session-end
+  # The receiver's say ("inbox" in its own config): hold a peer's messages for the owner, refuse them, or cap their rate
+  local ha="$D/here/.claude/agent-bridge" mh mr
+  Ac() { local c=$1; shift; ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$c" AGENT_BRIDGE_SESSION=lead cl "$CA" "$@" < /dev/null ) 2>&1; }
+  jq '. + {inbox: {from: {beta: "hold"}}}' "$D/a.json" > "$D/a-hold.json"; jq '. + {inbox: {from: {beta: "refuse"}}}' "$D/a.json" > "$D/a-refuse.json"
+  jq '. + {inbox: {max_per_minute: 1}}' "$D/a.json" > "$D/a-rate.json"
+  Ac "$D/a.json" archive --all > /dev/null
+  mh="$(Bs "" "$s1" alpha msg any "held for the owner" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  x="$(Ac "$D/a-hold.json" watch --once --timeout 20 | grep -v '^agent-bridge: ')"
+  case $x in *"held id=$mh from=beta"*) ok "$L: a held peer's message is held, and watch says so without its text" ;; *) bad "$L: no held line"; printf '%s\n' "$x" | sed 's/^/      /' | tail -4 ;; esac
+  case $x in *"held for the owner\""*|*"msg id=$mh"*) case $x in *"msg id=$mh"*) bad "$L: a held message was shown" ;; *) ok "$L: it is shown to no session" ;; esac ;; *) ok "$L: it is shown to no session" ;; esac
+  check "$L: it waits in held/, not in the inbox" test -f "$ha/held/$mh.json" -a ! -e "$ha/inbox/$mh.json"
+  expect_out "$L: inbox --held lists it by sender" "$mh  note  from=beta/" Ac "$D/a-hold.json" inbox --held
+  expect_out "$L: the owner releases it" "Released 1 held message" Ac "$D/a-hold.json" inbox --release "$mh"
+  expect_out "$L: and then it is in the inbox, and stays" "held for the owner" Ac "$D/a-hold.json" inbox
+  mr="$(Bs "" "$s1" alpha msg any "not wanted" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  Ac "$D/a-refuse.json" inbox > /dev/null; Ac "$D/a-refuse.json" exchange > /dev/null; Bs "" "$s1" inbox > /dev/null
+  check "$L: a refused peer's message is rejected here" test -f "$ha/rejected/$mr.json" -a ! -e "$ha/inbox/$mr.json"
+  check "$L: and its sender files it under refused/, not sent/" test -f "$hbb/refused/$mr.json" -a ! -e "$hbb/sent/$mr.json"
+  for i in 1 2 3 4; do Bs "" "$s1" alpha msg any "burst $i" > /dev/null; done
+  Ac "$D/a-rate.json" inbox > /dev/null
+  if [ "$(grep -c 'messages a minute from beta' "$ha/held.log" 2>/dev/null)" -ge 2 ]; then ok "$L: beyond max_per_minute a peer's messages are held"; else bad "$L: the rate limit held $(grep -c 'a minute' "$ha/held.log" 2>/dev/null) message(s)"; fi
 }
 sess_flow sessions-bash sh sh
 if [ -n "$have_pwsh" ]; then sess_flow sessions-mixed sh ps; sess_flow sessions-pwsh ps ps; fi

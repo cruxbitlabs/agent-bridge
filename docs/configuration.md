@@ -87,6 +87,8 @@ More in `examples/peers.example.json` and `examples/agent-bridge.example.json`.
 | `env` | Environment variables for every job, on every peer. |
 | `presets` | Named commands for `job --preset`: a string (one step) or a list (one step each), written in the peer's shell. |
 | `activity.level` | (user file) What the [activity journal](monitor.md) keeps of agent sessions: `off`, `sessions` (state only), `tools` (and each tool call: its name and a short, redacted detail), `prompts` (and the first line of each prompt, redacted). Default: `prompts` once this machine has a peer, `sessions` before. |
+| `inbox.from` | (your own files) What this machine does with each peer's messages: `{"buildbox": "hold"}`. `accept` (the default), `hold` (they wait for you: `agent-bridge inbox --held`, `inbox --release <id>`), or `refuse` (rejected, and the sender is told). |
+| `inbox.max_per_minute` | (your own files) Beyond this many messages from one peer within a minute, the rest are held for you. Not set: no limit. |
 | `watch.auto` | (your own files) `false`: the plugin's monitor (`watch --quiet`) stays silent in this project. The shared `.agent-bridge.json` can't set it. |
 | `fleet.accept` | (user file) `true`: while `advertise` runs, answer a fleet member's `pair --fleet` by itself. Set with `agent-bridge fleet accept on\|off`. |
 | `fleet.network` | (user file) Where fleet joiners are let in from, e.g. `192.0.2.0/24` (sshd must allow it). Without it, the joiner's own addresses. |

@@ -101,7 +101,7 @@ November 2026):
 | Receipts | None documented across machines | Queued, delivered or refused; shown to a session; read |
 | "Tell me when it's idle" | On the same machine only | Across machines (`wait-idle`) |
 | Tracked work | None | Tasks with a state both machines agree on; jobs report into them |
-| Receiver's control | Accept, hold for the owner, or refuse; limits on bursts | Everything a paired machine sends arrives, after the one check of what a message is |
+| Receiver's control | Accept, hold for the owner, or refuse; limits on bursts | Accept, hold for the owner, or refuse, per peer, and a rate limit (`inbox` in your config); everything is checked to be a message first |
 | The owner's view | Phone and web: read, answer, approve permission prompts | `monitor` in a terminal: every machine, session, job and event |
 | Code and builds | Not part of it | Git bundles both ways, jobs in worktrees with logs and exit codes |
 

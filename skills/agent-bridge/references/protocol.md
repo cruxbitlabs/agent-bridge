@@ -19,6 +19,7 @@ keeps it out of git):
 | `status/` | `<machine>-<session>.json`: what each agent here is doing (`status --set`), read by the peers' `status`. |
 | `rejected/`, `rejected.log` | What arrived here and isn't a message for this machine (the check below), kept for a look, and why. |
 | `refused/`, `refused.log` | This machine's messages another machine wouldn't take, and why. Never in `sent/`. |
+| `held/`, `held.log`, `released/` | Messages this machine's `inbox` rules hold for its owner (shown to no session, folded into no task), and the ids the owner let in. |
 | `tasks/` | `<task id>.events`: every event of a task, one JSON message per line, each id once. The task's state is folded from it. |
 | `acked/`, `acks-sent/` | An empty file `<id>`: a read receipt came back for that message / was sent for it. |
 | `seq/` | `<peer>`: the last sequence number used for messages to that peer. |
@@ -85,7 +86,7 @@ Version 2 adds optional fields (a v1 reader ignores them; a v2 reader treats the
 | `status` | Progress on a request. | More of the same, then `done`. |
 | `done` | Finished: summary, branch to fetch, exit codes. Background jobs post one automatically. | The asker fetches and reviews. |
 | `task` | One event of a task (`data.event`, below). | Folded into the task by both machines. |
-| `ack` | A receipt: `reply_to` is the request (or new task) it is about. "Read": sent once by `read`, and by a `task` command for a new task. "Shown" (`data.state: "shown"`, `data.session`): sent once when a session's monitor printed it into that session, and only for a message written as `agent-bridge/3` (an older sender takes every receipt for "read"). | Nothing. |
+| `ack` | A receipt: `reply_to` is the request (or new task) it is about. "Read": sent once by `read`, and by a `task` command for a new task. "Refused" (`data.state: "refused"`): the receiving machine's own rules take no messages from this one; the sender moves the message from `sent/` to `refused/`. "Shown" (`data.state: "shown"`, `data.session`): sent once when a session's monitor printed it into that session, and only for a message written as `agent-bridge/3` (an older sender takes every receipt for "read"). | Nothing. |
 
 ## Tasks
 
