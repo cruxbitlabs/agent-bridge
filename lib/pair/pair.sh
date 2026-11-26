@@ -624,7 +624,7 @@ pair_run() {
       check_cancel; (( $(date +%s) < deadline )) || fail "not confirmed within ${timeout}s. Nothing was written"
       if [ -s "$state_dir/confirm" ]; then
         local got; got="$(tr -dc 0-9 < "$state_dir/confirm")"; rm -f "$state_dir/confirm"
-        [ "$got" = "$code" ] || fail "the code entered ($got) isn't this machine's: the two sides don't see the same thing. Nothing was written"
+        [ "$got" = "$code" ] || fail "the code entered isn't this machine's: the two sides don't see the same thing. Nothing was written"
         break
       fi
       sleep 1

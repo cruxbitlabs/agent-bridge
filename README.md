@@ -128,14 +128,16 @@ The repository is a Claude Code plugin marketplace with one plugin:
 
 (From a shell: `claude plugin marketplace add cruxbitlabs/agent-bridge` and
 `claude plugin install agent-bridge@cruxbitlabs`.) For a private copy of the repository, Claude Code clones it with
-your own git credentials, so `git clone` of it must work for you first. Install it on every machine that should be
-able to start work elsewhere; a machine that only acts as a peer needs nothing but SSH, git and its shell.
+your own git credentials, so `git clone` of it must work for you first. Install it on every machine you pair (`pair`
+runs on both). Once paired, a machine that only acts as a peer needs nothing but SSH, git and its shell at run time,
+and a peer set up by hand (below) needs no plugin at all.
 
 Then run `/agent-bridge:setup` and follow it, or do the steps below by hand.
 
-**Requirements.** macOS or Linux client: bash 3.2+, git, jq (`/usr/bin/jq` ships with macOS 15+), OpenSSH. Windows
-client: PowerShell 7 (`winget install Microsoft.PowerShell`), git, the OpenSSH client. Peers: git, OpenSSH server,
-bash (macOS/Linux) or PowerShell 7 (Windows), and a clone of the same project.
+**Requirements.** macOS or Linux client: bash 3.2+, git, jq (`/usr/bin/jq` ships with macOS 15+), OpenSSH; for
+pairing on Linux, avahi-utils (`apt install avahi-utils`, `dnf install avahi-tools`) or PowerShell 7. Windows client:
+PowerShell 7.4+ (`winget install Microsoft.PowerShell`), git, the OpenSSH client. Peers: git, OpenSSH server, bash
+(macOS/Linux) or PowerShell 7.4+ (Windows), and a clone of the same project.
 
 ## Pair two machines (recommended)
 

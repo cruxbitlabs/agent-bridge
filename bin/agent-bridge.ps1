@@ -15,8 +15,9 @@
     pair [<peer>] [--network CIDR] [--no-accept]   pair with a machine that runs `pair` at the same time: both show the
                                               same 6-digit code; once the owner confirms it on each, keys, host-key
                                               pin, ssh config and peers.json are written on both, both directions
-    pair --bg [<peer>] | --status | --confirm <code> | --cancel   the same from an agent session; --confirm takes the
-                                              code the owner reads off the OTHER machine's screen
+    pair --bg [<peer>] | --status | --confirm | --cancel   the same from an agent session; --confirm asks the
+                                              owner (a dialog here, or this console) for the code the OTHER machine
+                                              shows: it takes no code itself, so an agent can't answer it
     unpair <peer> [--yes]; advertise --install|--uninstall|--status (opt-in: announce this machine on the LAN)
     fleet init|join|show|status|leave|accept on|off [--network CIDR]; pair --fleet   a shared fleet key: machines
                                               holding it pair without the code; "accept on" answers joins by itself
@@ -252,7 +253,7 @@ function Select-Peer {
         $script:Peer = if ($env:AGENT_BRIDGE_PEER) { $env:AGENT_BRIDGE_PEER } elseif ($Cfg.default_peer) { [string]$Cfg.default_peer } else { '' }
         if (-not $script:Peer) {
             $all = @($Peers.Keys)
-            if (-not $all.Count) { Stop-Usage "no peers configured: see /agent-bridge:setup, or put one in $UserCfg" }
+            if (-not $all.Count) { Stop-Usage "no peers configured yet: agent-bridge pair (on this machine and the other one at the same time), or /agent-bridge:setup" }
             if ($all.Count -gt 1) { Stop-Usage "which peer? agent-bridge <peer> $Command ... (peers: $($all -join ', '))" }
             $script:Peer = [string]$all[0]
         }

@@ -293,15 +293,18 @@ function Grant-Peer([string]$p, [string]$ck, [string]$from) {
             if ($proc.ExitCode -eq 0) { return "sshd: lets $p in from $from (key, firewall rule; approved in the UAC prompt)" }
         } catch { }
     }
-    "sshd: NOT updated. The owner runs, in an elevated PowerShell here: & '$script' -Add -SourceIPs $from -PubKey '$line'"
+    "sshd: NOT updated. The owner runs, in an elevated PowerShell 7 here: & '$script' -Add -SourceIPs $from -PubKey '$line' -User $MyUser"
 }
 function Revoke-Peer([string]$p) {
     $tag = " $(Get-AkTag $p)"; $left = @()
     foreach ($f in (Get-AkFiles)) {
         if (-not (Test-Path -LiteralPath $f)) { continue }
-        $all = Read-Lines $f; $keep = @($all | Where-Object { -not $_.EndsWith($tag) })
-        if ($keep.Count -eq $all.Count) { continue }
-        try { Write-Atomic $f ((@($keep) -join "`n") + "`n") } catch { $left += $f }
+        # administrators_authorized_keys can be read only from an elevated PowerShell: say so instead of stopping halfway
+        try {
+            $all = Read-Lines $f; $keep = @($all | Where-Object { -not $_.EndsWith($tag) })
+            if ($keep.Count -eq $all.Count) { continue }
+            Write-Atomic $f ((@($keep) -join "`n") + "`n")
+        } catch { $left += $f }
     }
     $left
 }
@@ -429,7 +432,7 @@ function Invoke-Pair([string[]]$A) {
             '--worker' { $worker = $true }
             '--fleet' { $fleet = $true }
             '--fleet-only' { $fleetOnly = $true }
-            default { if ($A[$i].StartsWith('-') -or $peer) { Stop-Usage 'pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --status | --confirm <code> | --cancel' }; $peer = $A[$i] }
+            default { if ($A[$i].StartsWith('-') -or $peer) { Stop-Usage 'pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --status | --confirm | --cancel' }; $peer = $A[$i] }
         }
     }
     if ($peer -and -not (Test-Name $peer)) { Stop-Usage "a peer name is lowercase letters, digits and dashes (up to 24): '$peer'" }
@@ -613,7 +616,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
             Assert-NotCancelled; if ([DateTime]::UtcNow -gt $deadline) { Stop-Failed "not confirmed within ${timeout}s. Nothing was written" }
             if ((Test-Path -LiteralPath $cf) -and (Get-Item -LiteralPath $cf).Length) {
                 $got = ([IO.File]::ReadAllText($cf)) -replace '[^0-9]', ''; Remove-Item -LiteralPath $cf
-                if ($got -ne $code) { Stop-Failed "the code entered ($got) isn't this machine's: the two sides don't see the same thing. Nothing was written" }
+                if ($got -ne $code) { Stop-Failed "the code entered isn't this machine's: the two sides don't see the same thing. Nothing was written" }
                 break
             }
             Start-Sleep 1

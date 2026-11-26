@@ -12,8 +12,9 @@
 #   pair [<peer>] [--network CIDR] [--no-accept]   pair with a machine that runs `pair` at the same time: both show the
 #                                             same 6-digit code; once the owner confirms it on each, keys, host-key
 #                                             pin, ssh config and peers.json are written on both, both directions
-#   pair --bg [<peer>] | --status | --confirm <code> | --cancel   the same from an agent session; --confirm takes
-#                                             the code the owner reads off the OTHER machine's screen
+#   pair --bg [<peer>] | --status | --confirm | --cancel   the same from an agent session; --confirm asks the
+#                                             owner (a dialog here, or this terminal) for the code the OTHER machine
+#                                             shows: it takes no code itself, so an agent can't answer it
 #   unpair <peer> [--yes]                     remove what pairing wrote here for <peer>
 #   advertise --install|--uninstall|--status  keep announcing this machine on the LAN (opt-in), so paired peers
 #                                             find it after an address change
@@ -158,6 +159,8 @@ fi
 case "${1:-}" in discover|pair|unpair|advertise|fleet|lookup) rm -rf "$tmpd"; exec bash "$plugin/lib/pair/pair.sh" "$@" ;; esac
 [ "${1:-}" != hook ] || { shift; rm -rf "$tmpd"; exec bash "$plugin/lib/activity/hook.sh" "$@"; }
 [ "${1:-}" != integrate ] || { rm -rf "$tmpd"; exec bash "$plugin/lib/integrate/integrate.sh" "$@"; }   # other agent CLIs
+# The plugin's monitor (watch --quiet) runs in every session: without jq there's nothing it can watch, so it stays silent
+case " $* " in *" watch "*) case " $* " in *" --quiet "*) [ -n "$jq" ] && [ -x "$jq" ] || exit 0 ;; esac ;; esac
 [ -n "$jq" ] && [ -x "$jq" ] || die "jq is needed (macOS 15+ ships /usr/bin/jq; on Linux install it with your package manager)"
 
 if here="$(git rev-parse --show-toplevel 2>/dev/null)"; then
@@ -235,7 +238,7 @@ pick_peer() {
   [ -n "$peer" ] || peer="${AGENT_BRIDGE_PEER:-$(cfg .default_peer)}"
   if [ -z "$peer" ]; then
     local all; all="$(peer_names)"
-    if [ -z "$all" ]; then die "no peers configured: see /agent-bridge:setup, or put one in $user_cfg"; fi
+    if [ -z "$all" ]; then die "no peers configured yet: agent-bridge pair (on this machine and the other one at the same time), or /agent-bridge:setup"; fi
     [ "$(printf '%s\n' "$all" | wc -l | tr -d ' ')" = 1 ] || die "which peer? agent-bridge <peer> $cmd ... (peers: $(printf '%s' "$all" | paste -sd, -))"
     peer="$all"
   fi
@@ -281,10 +284,14 @@ locate_repo() {
   else die "more than one clone of '$project' on $peer: $(sed -n 's/^REPO //p' "$tmpd/locate" | paste -sd, - | sed 's/,/, /g'). Pick one: agent-bridge $peer locate-repo --save <path>"; fi
 }
 save_repo() {
-  local c='{}'
+  local c='{}' t="$user_cfg.tmp-$$"
   [ -f "$user_cfg" ] && c="$(cat "$user_cfg")"
   mkdir -p "$(dirname "$user_cfg")"
-  "$jq" --arg p "$peer" --arg proj "$project" --arg r "$1" '.peers[$p].repos[$proj] = $r' <<< "$c" > "$user_cfg.tmp-$$" && mv -f "$user_cfg.tmp-$$" "$user_cfg"
+  [ -s "$user_cfg" ] && [ ! -f "$user_cfg.agent-bridge.bak" ] && cp -p "$user_cfg" "$user_cfg.agent-bridge.bak"
+  # peers.json only ever becomes a JSON object, readable by this user only
+  if "$jq" --arg p "$peer" --arg proj "$project" --arg r "$1" '.peers[$p].repos[$proj] = $r' <<< "$c" > "$t" 2>/dev/null \
+     && "$jq" -e 'type == "object"' "$t" >/dev/null 2>&1 && chmod 600 "$t" && mv -f "$t" "$user_cfg"; then :
+  else rm -f "$t"; say "couldn't keep the repo path in $user_cfg (nothing changed there)"; fi
   CFG="$("$jq" --arg p "$peer" --arg proj "$project" --arg r "$1" '.peers[$p].repos[$proj] = $r' <<< "$CFG")"
   say "found $project on $peer at $1 (kept in $user_cfg as peers.$peer.repos.$project)"
 }

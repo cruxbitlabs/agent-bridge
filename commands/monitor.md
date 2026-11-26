@@ -6,7 +6,7 @@ allowed-tools: Bash(agent-bridge monitor:*), Bash(agent-bridge peers:*)
 
 Use the agent-bridge skill. Peer: `$ARGUMENTS` (when empty: this machine and every peer). It works outside a repo.
 
-1. `agent-bridge $ARGUMENTS monitor --json` (one look; `monitor` without `--json` is the live view for a terminal).
+1. `agent-bridge monitor --json`, with `--peer <peer>` when one is named (one look; `monitor` without `--json` is the live view for a terminal).
 2. Summarise for the user in a few lines:
    - **machines**: up or down (and why), load, free memory, on battery;
    - **agents**: each session per machine and agent CLI (claude, codex, gemini, grok...), its state (`working`,

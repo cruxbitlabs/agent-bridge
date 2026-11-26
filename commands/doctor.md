@@ -4,7 +4,8 @@ argument-hint: "[peer]"
 allowed-tools: Bash(agent-bridge doctor:*)
 ---
 
-Use the agent-bridge skill. Run `agent-bridge $ARGUMENTS doctor`.
+Use the agent-bridge skill. Run `agent-bridge doctor`, with `--peer <peer>` when a peer is named (`$ARGUMENTS`), so it
+matches the pre-approved command. Run it inside the project's repo.
 
 Report the result to the user: "All checks passed", or each `FAIL` and `warn` line with what it means and the fix it
 names (the skill's "When it fails" section and the README's Troubleshooting explain them). Do not fix anything that

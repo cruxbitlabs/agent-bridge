@@ -60,6 +60,10 @@ check "marketplace.json lists the plugin" jq -e '.plugins[0].name == "agent-brid
 for f in "$root"/examples/*.json; do check "example ${f##*/} is JSON" jq -e . "$f"; done
 check "hooks.json runs the activity hook for every event, in the background" jq -e '[.hooks[][] .hooks[]] | length >= 6 and all(.async == true and (.command | test("agent-bridge\" hook ")))' "$root/hooks/hooks.json"
 for f in "$root"/skills/*/SKILL.md "$root"/commands/*.md; do check "frontmatter ${f#"$root"/}" grep -q '^description: ' "$f"; done
+# A command a slash command runs must match its pre-approved rule: the peer goes in --peer, after the command
+check "slash commands name the peer with --peer, after the command" sh -c "! grep -n '\$ARGUMENTS [a-z]' '$root'/commands/*.md"
+check "help: pair --confirm takes no code (bash)" sh -c "! '$AB' help | grep -q 'confirm <code>'"
+[ -z "$have_pwsh" ] || check "help: pair --confirm takes no code (PowerShell)" sh -c "! pwsh -NoProfile -File '$root/bin/agent-bridge.ps1' help | grep -q 'confirm <code>'"
 if command -v claude >/dev/null 2>&1; then check "claude plugin validate" claude plugin validate "$root"; fi
 if [ -f "$root/tests/private-terms.txt" ]; then
   if git -C "$root" ls-files --error-unmatch tests/private-terms.txt >/dev/null 2>&1; then bad "tests/private-terms.txt is tracked: it must never be committed"
@@ -121,6 +125,12 @@ if [ -n "$have_pwsh" ]; then
   expect_out "PowerShell client: same config" "repo=$T/peer" pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" config
   expect_out "PowerShell client: {project}" "repo=C:/src/here" pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" config
 fi
+# The plugin's monitor runs `watch --quiet` in every session: on a machine without jq it must stay silent, not fail
+if [ ! -x /usr/bin/jq ]; then
+  mkdir -p "$T/nojq"; IFS=: read -ra pd <<< "$PATH"
+  for d in "${pd[@]}"; do for f in "$d"/*; do n="${f##*/}"; [ "$n" = jq ] || [ -e "$T/nojq/$n" ] || ln -s "$f" "$T/nojq/$n" 2>/dev/null; done; done
+  check "watch --quiet without jq: exit 0, nothing printed" sh -c "out=\$(env PATH='$T/nojq' '$AB' watch --new --quiet --once 2>&1); test \$? = 0 -a -z \"\$out\""
+else echo "skip  watch --quiet without jq (/usr/bin/jq is here)"; fi
 
 # A cloned repository is not trusted with this machine's link: only what a project shares counts
 R="$T/repocfg"; git init -q "$R"; git -C "$R" -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one
@@ -480,6 +490,16 @@ for c in sh ${have_pwsh:+ps}; do
   done
   expect_out "fleet accept --network refuses the internet ($c)" "LAN networks" as "$T/netcheck/alpha" "$c" fleet accept on --network 0.0.0.0/0
 done
+# unpair can't edit an authorized_keys it can't read (Windows: administrators_authorized_keys, outside an elevated
+# PowerShell): it says so and still removes the rest, instead of stopping halfway
+if [ -n "$have_pwsh" ] && [ "$(id -u)" != 0 ]; then
+  U="$T/unpair-ro/alpha"; side "$U" alpha 192.0.2.10
+  printf 'from="192.0.2.20",restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKEY agent-bridge beta to alpha\n' > "$U/ssh/authorized_keys"; chmod 000 "$U/ssh/authorized_keys"
+  : > "$U/ssh/agent_bridge_beta_ed25519"
+  expect_out "unpair (PowerShell) names an authorized_keys it can't edit" "Couldn't edit" as "$U" ps unpair beta --yes
+  check "unpair (PowerShell) still removes the key" test ! -e "$U/ssh/agent_bridge_beta_ed25519"
+  chmod 600 "$U/ssh/authorized_keys"
+fi
 
 # The fleet key: the same key on both sides replaces the code; zero-touch joins through a machine that accepts them
 fk=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
@@ -631,6 +651,7 @@ for L in bash pwsh; do
   expect_out "$L: ping works outside a repository" "beta up" pe sh -c "cd '$T' && $(printf '%q ' "${C[@]}") beta ping"
   expect_out "$L: a peer without a repo gets its clone found by the first commit" "found here on beta" pe "${C[@]}" beta ls
   check "$L: and kept in the config" test "$(jq -r '.peers.beta.repos.here' "$T/user7-$L.json")" = "$T/ph/src/here"
+  [ $L = pwsh ] || check "$L: which stays readable by the user only" test "$(ls -l "$T/user7-$L.json" | cut -c1-10)" = "-rw-------"
 done
 export AGENT_BRIDGE_CONFIG="$T/user.json"
 
