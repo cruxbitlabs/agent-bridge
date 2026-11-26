@@ -582,6 +582,15 @@ sshd3_flow() {
   else expect_out "sshd: exit 3 from the setup script means nothing listens" "but nothing listens on port 22" cat "$A/cache/agent-bridge/pair/state"; fi
 }
 sshd3_flow
+# pair --check: what a machine still needs, read-only (nothing announced, nothing written)
+for c in sh ${have_pwsh:+ps}; do
+  D="$T/check-$c/alpha"; side "$D" alpha 192.0.2.10
+  expect_rc "pair --check ($c): ready (here: --no-accept, so this machine's own sshd doesn't matter)" 0 as "$D" "$c" pair --check --no-accept
+  rc=0; out="$(AB_ENV="AGENT_BRIDGE_HOST_KEY=$T/no-such-hostkey.pub" as "$D" "$c" pair --check)" || rc=$?
+  if [ "$rc" = 1 ] && grep -q '^needs the owner: SSH host keys' <<< "$out"; then ok "pair --check ($c): no host key needs the owner, with the command"
+  else bad "pair --check ($c): exit $rc"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; fi
+  check "pair --check ($c): announced and wrote nothing" test ! -e "$D/cache/agent-bridge/pair" -a ! -e "$T/check-$c/net"
+done
 # A pairing that can't start says why, at once, and pair --status keeps the reason
 bgfail() { # <client> <label> <env> <reason>
   local D="$T/pair-bgfail-$1-$2/alpha" t0 rc=0 out
@@ -592,7 +601,7 @@ bgfail() { # <client> <label> <env> <reason>
   expect_out "pair --status ($1, $2): phase=failed, with the reason" "phase=failed" as "$D" "$1" pair --status
 }
 for c in sh ${have_pwsh:+ps}; do
-  bgfail "$c" no-host-key "AGENT_BRIDGE_HOST_KEY=$T/no-such-hostkey.pub" "no SSH host key here"
+  bgfail "$c" no-host-key "AGENT_BRIDGE_HOST_KEY=$T/no-such-hostkey.pub" "SSH host key"
   bgfail "$c" discovery-off "AGENT_BRIDGE_DISCOVERY=off" "discovery is off"
 done
 pair_flow bash-bash sh sh

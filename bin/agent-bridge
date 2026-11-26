@@ -12,6 +12,7 @@
 #   pair [<peer>] [--network CIDR] [--no-accept]   pair with a machine that runs `pair` at the same time: both show the
 #                                             same 6-digit code; once the owner confirms it on each, keys, host-key
 #                                             pin, ssh config and peers.json are written on both, both directions
+#   pair --check                              what this machine still needs before it can pair (read-only)
 #   pair --bg [<peer>] | --status | --confirm | --cancel   the same from an agent session; --confirm asks the
 #                                             owner (a dialog here, or this terminal) for the code the OTHER machine
 #                                             shows: it takes no code itself, so an agent can't answer it

@@ -10,6 +10,8 @@
 #                                             pair with a machine that runs `pair` at the same time: both screens
 #                                             show the same 6-digit code; the owner confirms it on each, and only
 #                                             then is anything written (see below)
+#   pair --check                              what this machine still needs before it can pair: read-only, one line
+#                                             each (ok, warn, needs the owner: what to do); pair --bg runs it first
 #   pair --bg [<peer>] [options]              the same in the background, for an agent session; then
 #   pair --status | --confirm | --cancel
 #                                             --confirm asks the owner (this terminal, or a dialog on this machine's
@@ -57,7 +59,10 @@ die() {
 }
 say() { echo "agent-bridge: $*" >&2; }
 jq="$(command -v jq || true)"; [ -n "$jq" ] || { [ -x /usr/bin/jq ] && jq=/usr/bin/jq; } || true
-[ -n "$jq" ] || die "jq is needed (macOS 15+ ships /usr/bin/jq; on Linux install it with your package manager)"
+if [ -z "$jq" ]; then
+  case " $* " in *" pair "*" --check "*) echo "needs the owner: jq (macOS 15+ ships /usr/bin/jq; on Linux install it with your package manager)"; exit 1 ;; esac
+  die "jq is needed (macOS 15+ ships /usr/bin/jq; on Linux install it with your package manager)"
+fi
 
 PT=_agent-bridge-pair._tcp   # pairing announcements (only while pairing)
 AT=_agent-bridge._tcp        # presence (advertise)
@@ -408,11 +413,50 @@ do_lookup() {
 # --- pair ---
 state_dir="$cache_dir/pair"
 st_file="$state_dir/state"
-pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --status | --confirm | --cancel"; }
+pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel"; }
 worker_alive() { [ -f "$state_dir/pid" ] && kill -0 "$(cat "$state_dir/pid")" 2>/dev/null; }
 
+# pair --check: what this machine still needs before it can pair, one line each: "ok", "warn" (pairing deals with it,
+# or it only matters sometimes) or "needs the owner:" with what to do. Read-only: nothing is announced, written or
+# asked. Exit 1 when something needs the owner. pair --bg runs it first.
+do_check() { # <accept: 1, or "" for --no-accept>
+  local accept=$1 needs=0 b ips fk
+  c_ok() { echo "ok    $*"; }; c_warn() { echo "warn  $*"; }; c_need() { echo "needs the owner: $*"; needs=$((needs + 1)); }
+  c_ok "jq: $jq"
+  if command -v ssh-keygen >/dev/null 2>&1; then c_ok "OpenSSH: $(command -v ssh-keygen)"; else c_need "OpenSSH (ssh-keygen): install it with your package manager"; fi
+  if b="$(ds_backend 2>/dev/null)"; then c_ok "finding machines on the LAN: $b"; else c_need "$(ds_backend 2>&1 >/dev/null)"; fi
+  ips="$(my_ips)"
+  if [ -n "$ips" ] && valid_list valid_ipv4 "$ips"; then c_ok "this machine: $self ($my_os, $my_user@$my_host, $ips)"; else c_need "a LAN IPv4 address: this machine has none"; fi
+  [[ $my_user =~ ^[A-Za-z0-9._-]{1,64}$ ]] || c_need "a user name of letters, digits, . _ - only ('$my_user' can't be used for pairing)"
+  if fk="$(fleet_hex)"; then c_ok "fleet $(fleet_id "$fk"): pairing with another member needs no code"; fi
+  if [ -n "$accept" ]; then
+    if [ -r "$host_key_file" ]; then c_ok "SSH host key: $(ssh-keygen -lf "$host_key_file" 2>/dev/null | awk '{ print $2 }')"
+    elif is_tty; then c_warn "no SSH host key yet: pair makes it first (sudo ssh-keygen -A; it opens nothing)"
+    elif can_ask_admin; then c_warn "no SSH host key yet: pair asks for the owner's password to make it first (ssh-keygen -A; it opens nothing)"
+    else c_need "SSH host keys: sudo ssh-keygen -A (or pair --no-accept: this machine then only connects out)"; fi
+    if [ "${AGENT_BRIDGE_PAIR_SSHD:-}" = skip ]; then c_ok "sshd: left as it is (AGENT_BRIDGE_PAIR_SSHD=skip)"
+    elif port_open; then c_ok "the SSH server listens on port 22"
+    elif [ "$my_os" = macos ]; then c_warn "Remote Login is off: pairing turns it on once the code is confirmed (the owner's password), or turn it on in System Settings > General > Sharing"
+    elif command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then c_warn "nothing listens on port 22: pairing starts the SSH server once the code is confirmed (the owner's password)"
+    else c_need "an SSH server: apt install openssh-server (or dnf install openssh-server)"; fi
+    if [ "$my_os" = linux ] && [ "${AGENT_BRIDGE_PAIR_SSHD:-}" != skip ] && [ -r "$sshd_etc/sshd_config" ] && ! grep -qsE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$sshd_etc/sshd_config"; then
+      c_need "'Include /etc/ssh/sshd_config.d/*.conf' at the top of /etc/ssh/sshd_config (pairing's sshd settings go there)"
+    fi
+  fi
+  # From an agent session (no terminal) this machine's code is shown in a window, and the owner confirms in a dialog
+  if ! is_tty && [ -z "$fk" ]; then
+    if [ "$my_os" = macos ] && [ "$(launchctl managername 2>/dev/null)" != Aqua ]; then
+      c_warn "no desktop session here (an SSH login?): from an agent session, pairing can't show its code or ask for the other's; run 'agent-bridge pair' in a terminal on this machine"
+    elif [ "$my_os" = linux ] && { [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || ! { command -v zenity >/dev/null 2>&1 || command -v kdialog >/dev/null 2>&1; }; }; then
+      c_warn "no desktop with zenity or kdialog here: from an agent session, pairing can't show its code or ask for the other's; run 'agent-bridge pair' in a terminal on this machine"
+    fi
+  fi
+  if (( needs )); then echo "Not ready to pair: $needs thing(s) above need the owner first."; return 1; fi
+  echo "Ready to pair: run 'agent-bridge pair' here and on the other machine at about the same time."
+}
+
 do_pair() {
-  local peer="" network="" accept=1 timeout=300 bg="" worker="" fleet="" fleet_only="" a=("$@")
+  local peer="" network="" accept=1 timeout=300 bg="" worker="" fleet="" fleet_only="" check="" a=("$@")
   while (( $# )); do
     case $1 in
       --status) [ -f "$st_file" ] || { [ -s "$state_dir/log" ] || { echo "No pairing has run on this machine."; exit 0; }
@@ -434,6 +478,7 @@ do_pair() {
       --no-accept) accept=""; shift ;;
       --timeout) timeout="${2:?}"; [[ $timeout =~ ^[0-9]+$ ]] || die "--timeout takes seconds"; shift 2 ;;
       --bg) bg=1; shift ;;
+      --check) check=1; shift ;;
       --worker) worker=1; shift ;;
       --fleet) fleet=1; shift ;;
       --fleet-only) fleet_only=1; shift ;;
@@ -443,10 +488,19 @@ do_pair() {
   done
   [ -z "$peer" ] || valid_name "$peer" || die "a peer name is lowercase letters, digits and dashes (up to 24): '$peer'"
   [ "$peer" != "$self" ] || die "that's this machine's own name ($self)"
+  if [ -n "$check" ]; then do_check "$accept"; exit $?; fi
   mkdir -p "$state_dir"; chmod 700 "$state_dir" 2>/dev/null
   if [ -n "$fleet" ]; then pair_fleet "$timeout"; return; fi
   if [ -n "$bg" ]; then
     worker_alive && die "a pairing is already running here (agent-bridge pair --status, or --cancel)"
+    # What would stop it, before the other machine is asked to start: said now, with what the owner does about it
+    local pre prc=0; pre="$(do_check "$accept")" || prc=$?
+    grep -E '^(warn|needs)' <<< "$pre" || true
+    if (( prc )); then
+      rm -f "$state_dir/confirm" "$state_dir/cancel"
+      st failed "reason=$(grep -m1 '^needs the owner: ' <<< "$pre" | sed 's/^needs the owner: /needs the owner first: /')"
+      tail -1 <<< "$pre"; exit 1
+    fi
     rm -f "$state_dir/confirm" "$state_dir/cancel" "$st_file"
     local w=() x; for x in "${a[@]}"; do [ "$x" = --bg ] || w+=("$x"); done
     PAIR_BG=1 nohup bash "$src" pair --worker ${w[@]+"${w[@]}"} </dev/null > "$state_dir/log" 2>&1 &

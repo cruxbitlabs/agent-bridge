@@ -6,7 +6,8 @@ argument-hint: "[peer name]"
 Use the agent-bridge skill, workflow W0. Peer: `$ARGUMENTS` (optional: the only other machine pairing is picked by
 itself).
 
-1. `agent-bridge discover` and show the user what's on the LAN. Ask them to run `agent-bridge pair` on the other
+1. `agent-bridge pair --check`: if a `needs the owner:` line appears, show it to the user and stop until it's done;
+   `warn` lines are worth a sentence. `agent-bridge discover` and show the user what's on the LAN. Ask them to run `agent-bridge pair` on the other
    machine now (in a terminal there; on Windows, PowerShell 7 and `agent-bridge.cmd` or `agent-bridge.ps1`).
 2. `agent-bridge pair --bg $ARGUMENTS`, then `agent-bridge pair --status` until `phase=code` (or `phase=failed`: report
    the reason and stop).

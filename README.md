@@ -139,7 +139,8 @@ Then run `/agent-bridge:setup` and follow it, or do the steps below by hand.
 **Requirements.** macOS or Linux client: bash 3.2+, git, jq (`/usr/bin/jq` ships with macOS 15+), OpenSSH; for
 pairing on Linux, avahi-utils (`apt install avahi-utils`, `dnf install avahi-tools`) or PowerShell 7. Windows client:
 PowerShell 7.4+ (`winget install Microsoft.PowerShell`), git, the OpenSSH client. Peers: git, OpenSSH server, bash
-(macOS/Linux) or PowerShell 7.4+ (Windows), and a clone of the same project.
+(macOS/Linux) or PowerShell 7.4+ (Windows), and a clone of the same project. `agent-bridge pair --check` says what a
+machine still needs before it can pair (read-only), with what to do about each.
 
 ## Pair two machines (recommended)
 
@@ -306,6 +307,7 @@ prints the full list.
 | Command | What it does |
 |---|---|
 | `discover [--seconds N] [--json]` | Machines running agent-bridge on the LAN: pairing now, or advertising; whether each is paired here, and whether its host key is still the pinned one. |
+| `pair --check` | What this machine still needs before it can pair, one `ok`/`warn`/`needs the owner:` line each (read-only). `pair --bg` runs it first and refuses to start when the owner must act. |
 | `pair [<peer>] [--network CIDR] [--no-accept] [--timeout S]` | Pair with a machine running `pair` at the same time (see [Pair two machines](#pair-two-machines-recommended)). `--bg`, `--status`, `--confirm` (asks the owner for the other machine's code, in a dialog or this terminal), `--cancel` for agent sessions. |
 | `unpair <peer> [--yes]` | Remove what pairing wrote on this machine for `<peer>`. |
 | `advertise --install \| --uninstall \| --status` | Announce this machine on the LAN from now on (opt-in), so paired peers find it at a new address. |

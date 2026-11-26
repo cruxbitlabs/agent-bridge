@@ -425,8 +425,47 @@ function Stop-Pairing {
 function Stop-Failed([string]$Why) { Set-State 'failed' @("reason=$Why"); Say "pairing stopped: $Why"; Stop-Pairing; exit 1 }
 function Assert-NotCancelled { if (Test-Path -LiteralPath (Join-Path $StateDir 'cancel')) { Stop-Failed 'cancelled' } }
 
+# pair --check: what this machine still needs before it can pair, one line each: "ok", "warn" (pairing deals with it,
+# or it only matters sometimes) or "needs the owner:" with what to do. Read-only: nothing is announced, written or
+# asked. Exit 1 when something needs the owner. pair --bg runs it first.
+function Get-CheckLines([bool]$Accept) {
+    $lines = [Collections.Generic.List[string]]::new()
+    $ok = { param($m) $lines.Add("ok    $m") }; $warn = { param($m) $lines.Add("warn  $m") }; $need = { param($m) $lines.Add("needs the owner: $m") }
+    & $ok "PowerShell $($PSVersionTable.PSVersion)"
+    if (Get-Command ssh-keygen -ErrorAction SilentlyContinue) { & $ok 'OpenSSH client (ssh-keygen)' } else { & $need 'the OpenSSH client (Settings > System > Optional features > OpenSSH Client)' }
+    if ($Disc -eq 'off') { & $need 'discovery is off here (AGENT_BRIDGE_DISCOVERY=off): pairing needs it' } else { & $ok "finding machines on the LAN: $Disc" }
+    $ips = Get-MyIPs
+    if (Test-List { param($x) Test-IPv4 $x } $ips) { & $ok "this machine: $Self ($MyOs, $MyUser@$MyHost, $ips)" } else { & $need 'a LAN IPv4 address: this machine has none' }
+    if ($MyUser -notmatch '^[A-Za-z0-9._-]{1,64}$') { & $need "a user name of letters, digits, . _ - only ('$MyUser' can't be used for pairing)" }
+    $fk = Get-FleetHex; if ($fk) { & $ok "fleet $(Get-FleetId $fk): pairing with another member needs no code" }
+    $setup = "in an elevated PowerShell 7: & '$(Join-Path $Root 'setup/enable-ssh-windows.ps1')' (it lets nobody in yet: pairing adds each peer)"
+    if ($IsWindows) {
+        try {
+            $pub = @(Get-NetConnectionProfile -ErrorAction Stop | Where-Object NetworkCategory -eq 'Public')
+            foreach ($n in $pub) { & $need "the network '$($n.Name)' is Public, where Windows blocks mDNS and SSH: make it Private (Settings > Network & internet > $($n.InterfaceAlias) > Private network)" }
+        } catch { }
+        if (-not (Get-NetFirewallRule -Name 'agent-bridge-mdns' -ErrorAction SilentlyContinue)) { & $warn "no firewall rule for agent-bridge's mDNS yet: the setup script adds it ($setup)" }
+    }
+    if ($Accept) {
+        if (Test-Path -LiteralPath $HostKeyFile) { & $ok "SSH host key: $(Get-Fp (((Get-Content -LiteralPath $HostKeyFile -TotalCount 1) -split ' ')[1]))" }
+        elseif ($IsWindows) { & $need "the SSH server, $setup; or pair --no-accept (this machine then only connects out)" }
+        else { & $need "SSH host keys: sudo ssh-keygen -A (or pair --no-accept: this machine then only connects out)" }
+        if ($IsWindows) {
+            $svc = Get-Service sshd -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -eq 'Running') { & $ok 'the SSH server (sshd) runs' }
+            elseif ($svc) { & $warn "sshd is installed but $($svc.Status): the setup script starts it ($setup)" }
+        }
+    }
+    if ((-not (Test-Tty)) -and -not $fk -and $IsWindows -and [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+        & $warn "no desktop session here (an SSH login?): from an agent session, pairing can't show its code or ask for the other's; run 'agent-bridge pair' in a terminal on this machine"
+    }
+    $needs = @($lines | Where-Object { $_.StartsWith('needs') }).Count
+    $lines.Add($(if ($needs) { "Not ready to pair: $needs thing(s) above need the owner first." } else { "Ready to pair: run 'agent-bridge pair' here and on the other machine at about the same time." }))
+    [pscustomobject]@{ Lines = @($lines); Needs = $needs }
+}
+
 function Invoke-Pair([string[]]$A) {
-    $peer = ''; $network = ''; $accept = $true; $timeout = 300; $bg = $false; $worker = $false; $fleet = $false; $fleetOnly = $false
+    $peer = ''; $network = ''; $accept = $true; $timeout = 300; $bg = $false; $worker = $false; $fleet = $false; $fleetOnly = $false; $check = $false
     for ($i = 0; $i -lt $A.Count; $i++) {
         switch -CaseSensitive ($A[$i]) {
             '--status' {
@@ -456,18 +495,27 @@ function Invoke-Pair([string[]]$A) {
             '--no-accept' { $accept = $false }
             '--timeout' { $timeout = [int]$A[++$i] }
             '--bg' { $bg = $true }
+            '--check' { $check = $true }
             '--worker' { $worker = $true }
             '--fleet' { $fleet = $true }
             '--fleet-only' { $fleetOnly = $true }
-            default { if ($A[$i].StartsWith('-') -or $peer) { Stop-Usage 'pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --status | --confirm | --cancel' }; $peer = $A[$i] }
+            default { if ($A[$i].StartsWith('-') -or $peer) { Stop-Usage 'pair [<peer>] [--network CIDR[,...]] [--no-accept] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel' }; $peer = $A[$i] }
         }
     }
     if ($peer -and -not (Test-Name $peer)) { Stop-Usage "a peer name is lowercase letters, digits and dashes (up to 24): '$peer'" }
     if ($peer -eq $Self) { Stop-Usage "that's this machine's own name ($Self)" }
+    if ($check) { $c = Get-CheckLines $accept; $c.Lines | ForEach-Object { Out-Line $_ }; if ($c.Needs) { exit 1 }; return }
     New-Item -ItemType Directory -Force $StateDir | Out-Null
     if ($fleet) { Invoke-PairFleet $timeout; return }
     if ($bg) {
         if (Test-WorkerAlive) { Stop-Usage 'a pairing is already running here (agent-bridge pair --status, or --cancel)' }
+        # What would stop it, before the other machine is asked to start: said now, with what the owner does about it
+        $c = Get-CheckLines $accept
+        $c.Lines | Where-Object { $_ -match '^(warn|needs)' } | ForEach-Object { Out-Line $_ }
+        if ($c.Needs) {
+            Set-State 'failed' @("reason=$(@($c.Lines | Where-Object { $_.StartsWith('needs the owner: ') })[0] -replace '^needs the owner: ', 'needs the owner first: ')")
+            Out-Line $c.Lines[-1]; exit 1
+        }
         Remove-Item -LiteralPath (Join-Path $StateDir 'confirm'), (Join-Path $StateDir 'cancel'), $StFile -ErrorAction SilentlyContinue
         $wa = @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath, 'pair', '--worker') + @($A | Where-Object { $_ -ne '--bg' })
         $env:PAIR_BG = '1'

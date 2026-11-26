@@ -9,7 +9,8 @@ Each one is a pipeline to follow step by step. Replace the example commands with
 
 ### W0. Pair with another machine (when the owner asks to connect one)
 
-1. `agent-bridge discover`: what's on the LAN. Tell the owner to run `agent-bridge pair` on the other machine (or
+1. `agent-bridge pair --check`: each `needs the owner:` line is for the owner to do first (show it, and stop until
+   it's done). `agent-bridge discover`: what's on the LAN. Tell the owner to run `agent-bridge pair` on the other machine (or
    `pwsh -File <plugin>/bin/agent-bridge.ps1 pair` on Windows), then start this side: `agent-bridge pair --bg [<name>]`.
 2. `agent-bridge pair --status` until it shows `phase=code`. Tell the owner the other machine's name, address and
    host-key fingerprint from that output, and where this machine's code is: a window on this machine's desktop, for the owner to type on the other machine

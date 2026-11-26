@@ -8,6 +8,7 @@ Part of the agent-bridge skill ([../SKILL.md](../SKILL.md)); its Rules apply thr
 |---|---|
 | `peers` / `ping` | Every peer at once: up (round trip, OS, load, cores, clock skew) or down and why; plus unpaired machines seen on the LAN. `ping` is one peer. Both work outside a repo. |
 | `discover` | Machines running agent-bridge on the LAN right now (pairing, or advertising), and whether each is paired here. |
+| `pair --check` | What this machine still needs before it can pair, read-only: each `needs the owner:` line is the owner's to do first. |
 | `pair --bg` / `--status` / `--confirm` | Pair with another machine (W0). Only the owner can finish it: `--confirm` asks them, in a dialog. |
 | `locate-repo` | Where this project's clone is on the peer. A peer without `repo` gets it found (by the project's first commit) and saved the first time it's used. |
 | `doctor` | Checks everything, both directions: ssh config, key, host-key pin, address vs `allowed_from`, port, login, repo, tools, disk, sleep settings, clocks, the way back. One `ok`/`warn`/`FAIL` line each, with the fix. Exit 1 on a FAIL. |
