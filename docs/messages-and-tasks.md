@@ -188,12 +188,15 @@ is marked stale.
 
 ## Where it's kept
 
-Each machine has one mailbox per project, in `<main checkout>/.claude/agent-bridge/` (git ignores it): `outbox/<peer>/`,
+Each machine has one mailbox per clone of the project, in the clone's own git folder: `.git/agent-bridge-mail/`
+(for a worktree, its main checkout's). Git never tracks or cleans that folder, so `git clean -fdx` leaves queued
+messages and task logs alone. A mailbox from before 0.5, in `.claude/agent-bridge/`, is brought over at the first
+command, with one line saying so. In it: `outbox/<peer>/`,
 `inbox/`, `sent/`, `archive/`, `tasks/<id>.events` (every event of a task, from which its state is folded),
 `status/`, `rejected/` with `rejected.log` (what arrived here and isn't a message for this machine, and why), and
-`refused/` with `refused.log` (this machine's messages another one wouldn't take). The folder is made by
-agent-bridge on each machine: a repository that tracks files in it is refused
-([Security](security.md#messages-checked-before-anything-reads-them)).
+`refused/` with `refused.log` (this machine's messages another one wouldn't take). Job logs, bundles in transit
+and build folders are not mail: they stay in `<main checkout>/.claude/agent-bridge/`, which is refused when a
+repository tracks files in it ([Security](security.md#messages-checked-before-anything-reads-them)).
 
 The message format, the delivery steps and the task folding rules, for anyone writing a tool against them:
 [skills/agent-bridge/references/protocol.md](../skills/agent-bridge/references/protocol.md).

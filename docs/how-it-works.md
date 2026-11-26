@@ -6,7 +6,7 @@
  agent-bridge buildbox sync tests      ── bundle ──▶  <repo>/.claude/worktrees/bridge-<me>-tests  (branch bridge/<me>/tests-wt)
  agent-bridge buildbox job tests -c …  ── script ─▶  runner (detached): steps, logs, exit codes, summaries
  agent-bridge buildbox fetch tests     ◀─ bundle ──  new commits come back as branch from-buildbox/tests
- agent-bridge buildbox msg any "…"     ◀── JSON ──▶  <repo>/.claude/agent-bridge/{inbox,outbox,tasks,…}
+ agent-bridge buildbox msg any "…"     ◀── JSON ──▶  <repo>/.git/agent-bridge-mail/{inbox,outbox,tasks,…}
  agent-bridge monitor                  ◀── JSON ──   the peer's activity journal
 ```
 
@@ -47,7 +47,8 @@ done message when it's a background job. See [Jobs](jobs.md).
 
 ## Messages: a file mailbox
 
-Each project has a mailbox in `<main checkout>/.claude/agent-bridge/`. Sending writes to `outbox/<peer>/`, and an
+Each clone of a project has a mailbox in its own git folder, `.git/agent-bridge-mail/` (git never tracks or cleans
+what is in there, and no repository can deliver a file into it; the worktrees of a clone share it). Sending writes to `outbox/<peer>/`, and an
 exchange (one SSH call, and a second to confirm when something came back) delivers that peer's queue and brings back
 its queue for this machine, deduplicated by id at every step. Every message is checked against one rule
 (`lib/msg/`) where it is taken in, and again by the receiving machine's own client before anything reads it. Tasks are messages too: every change is an event both machines fold the same way, so they agree on a

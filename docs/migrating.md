@@ -4,7 +4,7 @@ If a project already has its own bridge like this (for example a shell script on
 the other, with a `.claude/bridge/` mailbox and `<machine>-<job>` worktrees), move to the plugin like this:
 
 1. **Finish the old jobs** with the old scripts, or remove them (`done`), and archive their messages. The plugin uses
-   other folders (`.claude/agent-bridge/`, `.claude/worktrees/bridge-*`, branches `bridge/*`), so the two never mix,
+   other folders (`.git/agent-bridge-mail/`, `.claude/agent-bridge/`, `.claude/worktrees/bridge-*`, branches `bridge/*`), so the two never mix,
    but nothing moves over either.
 2. **Move the settings.** The ssh alias, repo path, build folder and job cap go into
    `~/.config/agent-bridge/peers.json` (see [Configuration](configuration.md)); the project's presets (the usual

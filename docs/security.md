@@ -105,7 +105,7 @@ A message must look like one before any code prints it, lists it or folds it int
 addresses, its kind, every number and every field a reader uses are checked against one rule (`lib/msg/check.jq`
 and its PowerShell twin, which must agree: `tests/fixtures/messages`). A message that arrives must also say it comes
 from the machine that delivered it and be for this machine, 1 MB at most. Anything else is kept in
-`.claude/agent-bridge/rejected/` with the reason in `rejected.log`, and never read, listed or folded. The reason
+the mailbox's `rejected/` with the reason in `rejected.log`, and never read, listed or folded. The reason
 never quotes the message's own text.
 
 Where the rule runs matters. A message this machine **pulls** is checked by this machine's own code. A message a
@@ -121,10 +121,12 @@ machine unable to speak for another: a machine you paired has a shell as you on 
 included. Task events are checked on both machines: only the assignee's machine moves a task along, only the
 creator's cancels it.
 
-**A mailbox never comes from a repository.** The mailbox is made on each machine, in the project's
-`.claude/agent-bridge/`. A repository that tracks files there could carry planted messages, tasks or counters, so
-both clients and both peer sides refuse such a mailbox and say why. (This covers a clone; a folder unpacked from an
-archive has no index to ask.)
+**A mailbox never comes from a repository.** The mailbox is in each clone's own git folder
+(`.git/agent-bridge-mail/`): git tracks nothing in there, so no repository can deliver a message, a task or a
+counter into it, and whoever can write there can already change the clone's hooks. The job folder beside the code
+(`.claude/agent-bridge/`: logs, bundles in transit, build folders) is refused, by both clients and both peer sides,
+when a repository tracks files in it; a mailbox from before 0.5 found there is brought over only when git doesn't
+track it.
 
 ## What comes back is data
 

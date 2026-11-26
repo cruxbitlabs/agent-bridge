@@ -6,8 +6,9 @@ the owner's approval.
 
 ## Where messages live
 
-Each machine has one mailbox per project, in `<main checkout>/.claude/agent-bridge/` (a `.gitignore` of `*` inside
-keeps it out of git):
+Each machine has one mailbox per clone of the project, in the clone's own git folder (`<git common dir>/agent-bridge-mail/`,
+usually `.git/agent-bridge-mail/`; before 0.5 it was `<main checkout>/.claude/agent-bridge/`, which now holds only the
+job logs, bundles and build folders):
 
 | Folder | What's in it |
 |---|---|
@@ -23,7 +24,7 @@ keeps it out of git):
 | `tasks/` | `<task id>.events`: every event of a task, one JSON message per line, each id once. The task's state is folded from it. |
 | `acked/`, `acks-sent/` | An empty file `<id>`: a read receipt came back for that message / was sent for it. |
 | `seq/` | `<peer>`: the last sequence number used for messages to that peer. |
-| `jobs/`, `bundles/`, `build/`, `metrics/` | Job logs, git bundles in transit, default build folders, `guard` values. |
+| (not in the mailbox) `.claude/agent-bridge/{jobs,bundles,build,metrics}/` | Job logs, git bundles in transit, default build folders, `guard` values: beside the code, in the main checkout. |
 
 ## A message
 

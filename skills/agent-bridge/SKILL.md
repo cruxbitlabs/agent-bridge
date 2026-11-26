@@ -12,7 +12,8 @@ agent-bridge links this machine with one or more **peers** on the LAN. Each peer
   `bridge/<this machine>/<job>-wt`. Each one has its own build folder (`bridge-<this machine>-<job>`, and
   `CARGO_TARGET_DIR` points there). The owner's own checkout on the peer (its branch, index and working tree) is
   never touched, except by `update-checkout` (a fast-forward only, only when it's clean).
-- **A mailbox** in `.claude/agent-bridge/` on each machine (gitignored by itself), for talking with the agent there.
+- **A mailbox** in each clone's own git folder (`.git/agent-bridge-mail/`) on each machine, for talking with the agent
+  there. Use the commands (`inbox`, `read`, `task`...), never the files.
 
 Code travels as git bundles over SSH: nothing is pushed anywhere, and no CI runs. A bundle holds only what the peer
 lacks: the peer lists the commits it has, and the bundle is cut against those, because a peer often can't fetch from
@@ -122,7 +123,7 @@ Windows machine sees what the Mac's agent did there, and the other way round.
 
 ## Messages
 
-One JSON file per message in `.claude/agent-bridge/` on each machine; writes are atomic; `msg` delivers at once, and
+One JSON file per message in the mailbox on each machine; writes are atomic; `msg` delivers at once, and
 if the peer is unreachable (or has no clone of the project yet) the message waits in the outbox (exit 75) until the next `msg`, `exchange`, `watch` or
 `wait-reply`, or until the other side pulls it. A message the other side won't take is not sent (exit 2, and a
 `refused id=...` line): report it, don't re-send it in another shape. Duplicates are dropped by id. Kinds: `note`, `request`, `reply`,
