@@ -705,6 +705,7 @@ exchange_all() { # with the chosen peer, or every peer; "<peer>: <reason>" lines
     st="$bridge/.exchanged-$p"
     if [ -n "${EX_THROTTLE:-}" ] && [ -s "$st" ] && at="$(head -1 "$st")" && is_num "$at" && (( $(date +%s) - 10#$at < EX_THROTTLE )); then
       x="$(sed -n '2p' "$st")"; if [ -n "$x" ]; then printf '%s\n' "$x" >> "$1"; rc=1; fi
+      [ ! -e "$bridge/.nobox-$p" ] || echo "$p" >> "$1.nobox"
       continue
     fi
     peer="$p"; LOAD_NO_REPO=1 load_peer
@@ -712,7 +713,7 @@ exchange_all() { # with the chosen peer, or every peer; "<peer>: <reason>" lines
     x=0; exchange 2> "$tmpd/ex.err" || x=$?
     if (( x == 0 || x == 3 )); then
       all+="$EX_GOT"; printf '%s\n' "$(date +%s)" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"
-      (( x == 0 )) || echo "$p" >> "$1.nobox"
+      if (( x == 3 )); then echo "$p" >> "$1.nobox"; : > "$bridge/.nobox-$p"; else rm -f "$bridge/.nobox-$p"; fi   # (the marker: for the watches that skip this peer for a while)
       grep -E '^agent-bridge: (rejected message|[a-z0-9-]+ rejected message)' "$tmpd/ex.err" >&2 || true
     else rc=1; echo "$p: $(tail -1 "$tmpd/ex.err" | sed 's/^agent-bridge: //')" >> "$1"; printf '%s\n%s\n' "$(date +%s)" "$(tail -1 "$1")" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"; fi
   done
@@ -1791,11 +1792,13 @@ case "$cmd" in
       if bridge_tracked; then echo "agent-bridge: $BRIDGE_TRACKED"; exit 0; fi   # one line for the session, then nothing
     fi
     init_bridge
+    # (a log that isn't there yet has no lines: under set -e and pipefail, "wc -l < missing-file" would end the watch)
+    lines_of() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
     start=$(date +%s); last=0; seen=" "; inbox_sig="?"
     if [ -n "$opt_new" ]; then for f in "$bridge"/inbox/*.json; do seen+="$(basename "$f" .json) "; done; fi
-    fold_at="$(wc -l < "$bridge/folded.log" 2>/dev/null | tr -d ' ')"; fold_at="${fold_at:-0}"   # task events and receipts folded from now on
-    rej_at="$(wc -l < "$bridge/rejected.log" 2>/dev/null | tr -d ' ')"; rej_at="${rej_at:-0}"   # messages that failed the check
-    ref_at="$(wc -l < "$bridge/refused.log" 2>/dev/null | tr -d ' ')"; ref_at="${ref_at:-0}"   # this machine's messages another one wouldn't take
+    fold_at="$(lines_of "$bridge/folded.log")"   # task events and receipts folded from now on
+    rej_at="$(lines_of "$bridge/rejected.log")"   # messages that failed the check
+    ref_at="$(lines_of "$bridge/refused.log")"   # this machine's messages another one wouldn't take
     nobox=""
     [ -n "$opt_quiet" ] || say "watching $bridge/inbox (and ${peer:-every peer}'s outbox every ${opt_interval}s); one line per event"
     while :; do
@@ -1825,7 +1828,7 @@ case "$cmd" in
         if [ -n "$INGESTED" ]; then files=( "$bridge"/inbox/*.json ); inbox_sig="${files[*]-}"; fi
       fi
       # What any ingest (this one, or another command's) folded and filed away since the last look
-      n="$(wc -l < "$bridge/folded.log" 2>/dev/null | tr -d ' ')"; n="${n:-0}"
+      n="$(lines_of "$bridge/folded.log")"
       if (( n > fold_at )); then
         while IFS= read -r id; do
           [[ $seen == *" $id "* ]] && continue; seen+="$id "
@@ -1834,12 +1837,12 @@ case "$cmd" in
         fold_at=$n
       fi
       # Messages that failed the sender check, by this process or another (their text is never shown, only why)
-      n="$(wc -l < "$bridge/rejected.log" 2>/dev/null | tr -d ' ')"; n="${n:-0}"
+      n="$(lines_of "$bridge/rejected.log")"
       if (( n > rej_at )); then
         sed -n "$(( rej_at + 1 )),${n}p" "$bridge/rejected.log" | awk -F'\t' '{ printf "rejected id=%s delivered_by=%s reason=\"%s\"\n", $2, $3, $4 }' | safe_text
         rej_at=$n; found=1
       fi
-      n="$(wc -l < "$bridge/refused.log" 2>/dev/null | tr -d ' ')"; n="${n:-0}"
+      n="$(lines_of "$bridge/refused.log")"
       if (( n > ref_at )); then
         sed -n "$(( ref_at + 1 )),${n}p" "$bridge/refused.log" | awk -F'\t' '{ printf "refused id=%s by=%s reason=\"%s\"\n", $2, $3, $4 }' | safe_text
         ref_at=$n; found=1

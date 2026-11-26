@@ -692,14 +692,15 @@ function Invoke-ExchangeAll([int]$Throttle = 0) { # with the chosen peer, or eve
         $st = "$Bridge/.exchanged-$n"
         if ($Throttle -gt 0 -and (Test-Path -LiteralPath $st)) {
             $l = @([IO.File]::ReadAllLines($st))
-            if ($l.Count -and (Test-Num $l[0]) -and ($now - [long]$l[0]) -lt $Throttle) { if ($l.Count -gt 1 -and $l[1]) { $down += $l[1] }; continue }
+            if ($l.Count -and (Test-Num $l[0]) -and ($now - [long]$l[0]) -lt $Throttle) { if ($l.Count -gt 1 -and $l[1]) { $down += $l[1] }; if (Test-Path -LiteralPath "$Bridge/.nobox-$n") { $script:ExNoBox += $n }; continue }
         }
         $script:Peer = $n; $script:P = Get-PeerMap $n
         if (-not $P.Repo) { $script:ExNoBox += $n; continue }
         $x = Invoke-Exchange -Quiet
         $line = ''
-        if ($x.Code -eq 3) { $script:ExNoBox += $n }
-        elseif ($x.Code) { $line = "${n}: $(if ($x.Reason) { $x.Reason } else { "exit $($x.Code)" })"; $down += $line }
+        if ($x.Code -eq 3) { $script:ExNoBox += $n; [IO.File]::WriteAllText("$Bridge/.nobox-$n", '') }   # (for the watches that skip this peer for a while)
+        else { Remove-Item -LiteralPath "$Bridge/.nobox-$n" -Force -ErrorAction SilentlyContinue }
+        if ($x.Code -and $x.Code -ne 3) { $line = "${n}: $(if ($x.Reason) { $x.Reason } else { "exit $($x.Code)" })"; $down += $line }
         if ($x.Code -eq 0 -or $x.Code -eq 3) { $all += $script:ExGot }
         try { Write-Atomic $st ("$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n" + $(if ($line) { "$line`n" })) } catch { }   # (one line when it worked: the bash client reads a second one as the reason)
     }
@@ -946,15 +947,15 @@ function Get-TaskFold([object[]]$Events) {
 $script:TaskBadLines = 0
 function Read-TaskEvents([string]$Task) {
     $f = "$Bridge/tasks/$Task.events"; $script:TaskBadLines = 0
-    if (-not (Test-Path -LiteralPath $f)) { return $null }
-    , @(foreach ($l in [IO.File]::ReadAllLines($f)) {
-            if (-not $l.Length) { continue }
-            $e = $null
-            try { if ((Get-AbMsgReason $l) -eq 'ok') { $e = ConvertFrom-JsonText $l } } catch { $e = $null }
-            if ($null -ne $e -and $e.kind -ceq 'task') { $e } else { $script:TaskBadLines++ }
-        })
+    if (-not (Test-Path -LiteralPath $f)) { return }
+    foreach ($l in [IO.File]::ReadAllLines($f)) {
+        if (-not $l.Length) { continue }
+        $e = $null
+        try { if ((Get-AbMsgReason $l) -eq 'ok') { $e = ConvertFrom-JsonText $l } } catch { $e = $null }
+        if ($null -ne $e -and $e.kind -ceq 'task') { $e } else { $script:TaskBadLines++ }
+    }
 }
-function Get-TaskState([string]$Task) { $e = Read-TaskEvents $Task; if ($null -eq $e) { return $null }; Get-TaskFold $e }
+function Get-TaskState([string]$Task) { if (-not (Test-Path -LiteralPath "$Bridge/tasks/$Task.events")) { return $null }; Get-TaskFold @(Read-TaskEvents $Task) }
 # A task event is stamped after everything this machine holds for the task: the larger of now and one more than the
 # newest event there. The fold orders by the stamp, so an event never sorts before one its writer had already seen,
 # whatever the two machines' clocks say (two events that crossed are still ordered by the clocks: either order is
@@ -1741,7 +1742,7 @@ try {
             while ($true) {
                 if (((Get-Date) - $last).TotalSeconds -ge $Opt.interval) {
                     $last = Get-Date
-                    Get-LinkChanges @(Invoke-ExchangeAll -Throttle ([Math]::Max(1, [int]$Opt.interval - 1)))
+                    Get-LinkChanges (Invoke-ExchangeAll -Throttle ([Math]::Max(1, [int]$Opt.interval - 1)))
                     # A peer with no clone of this project has no mailbox to reach: said once, and never by the plugin's monitor
                     $nb = $script:ExNoBox -join ' '
                     if (-not $Opt.quiet -and $nb -and $nb -ne $nobox) { "no mailbox for '$Project' on: $nb (no clone of it there yet)" }
