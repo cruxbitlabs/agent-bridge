@@ -681,12 +681,14 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     $sshdKeep = @(if ($sshdLine) { "sshd=$sshdLine" })   # still there in the final state, for pair --status
 
     Out-Line $(if ($fleetOk) { "Waiting for $peer to finish..." } else { "Waiting for ${peer}'s owner to confirm there too..." })
-    $until = [DateTime]::UtcNow.AddSeconds(120)
+    # The other side sends "_ok" only after its own owner confirmed there and answered its sudo or UAC prompt: wait for it
+    # as long as the pairing itself may take, and two minutes more for that prompt
+    $until = $deadline.AddSeconds(120)
     while ($true) {
         Assert-NotCancelled
         $ok = (Get-Seen $script:Watch)["${peer}_ok"]
         if ($ok -and $ok.Txt.to -eq $Self) { break }
-        if ([DateTime]::UtcNow -gt $until) { Set-State 'done' (@("peer=$peer", "link=unknown: $peer didn't confirm within 2 minutes (run pair again on both if it was refused there)") + $sshdKeep); Out-Line "$peer didn't confirm within 2 minutes."; return }
+        if ([DateTime]::UtcNow -gt $until) { Set-State 'done' (@("peer=$peer", "link=unknown: $peer didn't confirm in time (agent-bridge $peer ping shows whether it did; else run pair again on both)") + $sshdKeep); Out-Line "$peer didn't confirm in time."; return }
         Start-Sleep 1
     }
     $af = [string]$ok.Txt.af

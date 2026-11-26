@@ -711,13 +711,15 @@ pair_run() {
   st applied "peer=$peer" "sshd=$sshd_line"
 
   # 7. The other side's confirmation, then a ping over the new link
-  local ok_line af wait_until=$(( $(date +%s) + 120 ))
+  # The other side sends "_ok" only after its own owner confirmed there and answered its sudo or UAC prompt: wait for it
+  # as long as the pairing itself may take, and two minutes more for that prompt
+  local ok_line af wait_until=$(( deadline + 120 ))
   if [ -n "$fleet_ok" ]; then echo "Waiting for $peer to finish..."; else echo "Waiting for $peer's owner to confirm there too..."; fi
   while :; do
     check_cancel
     ok_line="$(latest "${peer}_ok")"
     [ -n "$ok_line" ] && [ "$(ds_get "$ok_line" to)" = "$self" ] && break
-    (( $(date +%s) < wait_until )) || { st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=unknown: $peer didn't confirm within 2 minutes (run pair again on both if it was refused there)"; echo "$peer didn't confirm within 2 minutes."; return 0; }
+    (( $(date +%s) < wait_until )) || { st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=unknown: $peer didn't confirm in time (agent-bridge $peer ping shows whether it did; else run pair again on both)"; echo "$peer didn't confirm in time."; return 0; }
     sleep 1
   done
   af="$(ds_get "$ok_line" af)"
