@@ -100,6 +100,10 @@ function Get-MyIPs {
     catch { try { (@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | ForEach-Object { $_.GetIPProperties().UnicastAddresses } | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and -not [Net.IPAddress]::IsLoopback($_.Address) -and -not $_.Address.ToString().StartsWith('169.254.') } | ForEach-Object { $_.Address.ToString() })) -join ',' } catch { '?' } }
 }
 function Get-KV([string]$Key, [string]$Text) { foreach ($l in ($Text -split "`n")) { $l = $l.TrimEnd("`r"); if ($l.StartsWith("$Key=")) { return $l.Substring($Key.Length + 1) } }; '' }
+# What another machine answers, or a file holds, is data: only a plain number is ever used as one
+function Test-Num([string]$s) { $s -cmatch '\A[0-9]{1,18}\z' }   # (\z: .NET's $ also matches before a last newline)
+# One word of a peer's answer, for a line of output: letters, digits and . _ : , + - only
+function Get-KVWord([string]$Key, [string]$Text) { $w = (Get-KV $Key $Text) -replace '[^A-Za-z0-9._:,+-]', ''; if ($w.Length -gt 64) { $w.Substring(0, 64) } else { $w } }
 function Merge-Map($a, $b) {
     if ($a -isnot [Collections.IDictionary] -or $b -isnot [Collections.IDictionary]) { return $b }
     $r = [ordered]@{}; foreach ($k in $a.Keys) { $r[$k] = $a[$k] }
@@ -546,7 +550,7 @@ function Show-MsgRaw([string]$Path) {
 }
 function New-MsgId { (Get-Date -Format 'yyyyMMddTHHmmss') + "-$Self-" + [guid]::NewGuid().ToString('N').Substring(0, 8) }   # 32 random bits: ids are deduplicated, so a collision would lose one
 # The next sequence number for messages from this machine to the chosen peer (gaps show a lost message)
-function Get-NextSeq { $d = "$Bridge/seq"; [void](New-Item -ItemType Directory -Force $d); $f = "$d/$Peer"; $n = if (Test-Path -LiteralPath $f) { [int]([IO.File]::ReadAllText($f).Trim()) } else { 0 }; $n++; [IO.File]::WriteAllText($f, "$n`n"); $n }
+function Get-NextSeq { $d = "$Bridge/seq"; [void](New-Item -ItemType Directory -Force $d); $f = "$d/$Peer"; $t = if (Test-Path -LiteralPath $f) { (([IO.File]::ReadAllText($f) -split "`n")[0]).Trim() } else { '' }; $n = if (Test-Num $t) { [long]$t } else { 0 }; $n++; [IO.File]::WriteAllText($f, "$n`n"); $n }
 function Get-FileSha256([string]$Path) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($Path))).ToLowerInvariant() }
 # Attachments (--attach, 256 KB in all) and data (--data, a JSON object, 64 KB at most), checked once
 $script:MsgAtt = @(); $script:MsgData = $null
@@ -1046,8 +1050,11 @@ try {
         $r = Invoke-PeerOp ping -Timeout 25 -Capture -Quiet
         $t1 = Get-NowMs
         if ($r.Code -or (Get-KV PONG $r.Out) -ne '1') { $why = if ($r.Reason) { $r.Reason -replace '^ssh [^ ]+ failed: ', '' } else { "the peer side failed (exit $($r.Code))" }; return "$Peer down $why" }
-        $e = Get-KV EPOCH $r.Out; $skew = [Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$(if ($e) { $e } else { 0 }))
-        "$Peer up rtt_ms=$($t1 - $t0) os=$(Get-KV OS $r.Out) host=$(Get-KV HOST $r.Out) load1=$(Get-KV LOAD1 $r.Out) cores=$(Get-KV CORES $r.Out) uptime_h=$([int][Math]::Floor([double](Get-KV UPTIME_S $r.Out) / 3600)) clock_skew_s=$skew"
+        # The answer is data: its numbers are checked before they're used as numbers, its words before they're printed
+        $e = Get-KV EPOCH $r.Out; $up = Get-KV UPTIME_S $r.Out
+        if (($e -and -not (Test-Num $e)) -or ($up -and -not (Test-Num $up))) { return "$Peer down its answer isn't one agent-bridge asks for (EPOCH and UPTIME_S must be numbers)" }
+        $skew = if ($e) { [Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$e) } else { 0 }
+        "$Peer up rtt_ms=$($t1 - $t0) os=$(Get-KVWord OS $r.Out) host=$(Get-KVWord HOST $r.Out) load1=$(Get-KVWord LOAD1 $r.Out) cores=$(Get-KVWord CORES $r.Out) uptime_h=$(if ($up) { [long][Math]::Floor([long]$up / 3600) } else { 0 }) clock_skew_s=$skew"
     }
     switch ($Command) {
         'pick' {
@@ -1218,11 +1225,12 @@ try {
                 $r = Invoke-PeerOp doctor ([ordered]@{ AB_ROOT_COMMIT = $root }) 90 -Capture
                 if ($r.Code -eq 0) {
                     $lines = @($r.Out -split "`n" | Where-Object { $_ })
-                    $lines | Where-Object { $_ -notmatch '^(EPOCH|OUTBOXES)=' }
+                    $lines | Where-Object { $_ -notmatch '^(EPOCH|OUTBOXES)=' } | ForEach-Object { Remove-Ctl ([string]$_) }
                     $fails += @($lines | Where-Object { $_ -like 'FAIL*' }).Count
                     foreach ($o in ((Get-KV OUTBOXES $r.Out) -split ' ' | Where-Object { $_ })) { if ($o -ne $Self -and -not $Peers.Contains($o)) { "warn  $Peer holds messages for '$o', which isn't this machine's name ('$Self'): use the same names on both sides" } }
                     $ep = Get-KV EPOCH $r.Out
-                    if ($ep) { $skew = [Math]::Abs([DateTimeOffset]::Now.ToUnixTimeSeconds() - [long]$ep); if ($skew -gt 120) { "warn  the clocks differ by ${skew}s" } else { "ok    clocks agree (${skew}s apart)" } }
+                    if (Test-Num $ep) { $skew = [Math]::Abs([DateTimeOffset]::Now.ToUnixTimeSeconds() - [long]$ep); if ($skew -gt 120) { "warn  the clocks differ by ${skew}s" } else { "ok    clocks agree (${skew}s apart)" } }   # (a number only: the answer is data)
+                    elseif ($ep) { "FAIL  $Peer's answer isn't one agent-bridge asks for (its clock isn't a number)"; $fails++ }
                 } else { "FAIL  ssh login or the peer side failed: $($r.Reason)"; $fails++ }
             } else { "FAIL  port $port on $hn doesn't answer: $Peer is asleep or off, off the LAN, or its firewall drops this machine's address ($(Get-MyIPs)). Skipped the peer's checks."; $fails++ }
             Initialize-LocalBridge
@@ -1437,8 +1445,13 @@ try {
             $eligible = @()
             foreach ($line in ($r.Out -split "`n")) {
                 $cols = $line.Trim() -split '\s+'   # not $p: PowerShell names ignore case, and $P is the peer
-                if ($cols[0] -ne 'JOB' -or $cols.Count -lt 7) { continue }
-                $n, $head, $dirty, $state, $idle, $ahead = $cols[1], $cols[2], [int]$cols[3], $cols[4], [int]$cols[5], $cols[6]
+                if ($cols[0] -ne 'JOB') { continue }
+                # The answer is data: a job line that isn't a name, a commit and plain numbers is kept and never acted on
+                if ($cols.Count -ne 7 -or $cols[1] -cnotmatch '\A[a-z0-9][a-z0-9-]{0,30}\z' -or $cols[2] -cnotmatch '\A([0-9a-f]{40,64}|none)\z' -or -not (Test-Num $cols[3]) -or
+                    $cols[4] -cnotmatch '\A[a-z]{1,12}(=-?[0-9]{1,6})?\z' -or -not (Test-Num $cols[5]) -or $cols[6] -cnotmatch '\A([0-9]{1,18}|\?)\z') {
+                    "keep  (a job): $Peer's answer about it isn't one agent-bridge asks for"; continue
+                }
+                $n, $head, $dirty, $state, $idle, $ahead = $cols[1], $cols[2], [long]$cols[3], $cols[4], [long]$cols[5], $cols[6]
                 if ($state -eq 'running') { "keep  ${n}: running" }
                 elseif (-not $Opt.force -and $idle -lt 120) { "keep  ${n}: active $idle min ago (an agent may still be using it; --force to include)" }
                 elseif ($dirty -gt 0) { "keep  ${n}: $dirty uncommitted change(s) on $Peer" }
@@ -1451,7 +1464,7 @@ try {
             foreach ($line in ($s.Out -split "`n")) {
                 $cols = $line.TrimEnd("`r") -split "`t"   # tab-separated: paths may hold spaces
                 $verb = if ($Opt.apply) { 'sweep' } else { 'would sweep' }
-                if ($cols[0] -eq 'ORPHAN') { "$verb $($cols[1]) (its job is gone)" } elseif ($cols[0] -eq 'STALE') { "$verb $($cols[1]) (no build for $($cols[2]) days; it's rebuilt on the next run)" }
+                if ($cols[0] -eq 'ORPHAN') { Remove-Ctl "$verb $($cols[1]) (its job is gone)" } elseif ($cols[0] -eq 'STALE') { Remove-Ctl "$verb $($cols[1]) (no build for $($cols[2]) days; it's rebuilt on the next run)" }
             }
             if (-not $Opt.apply) { '(Dry run: nothing removed. Add --apply to do it.)' }
         }

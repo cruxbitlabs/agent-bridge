@@ -277,6 +277,41 @@ if [ -n "$have_pwsh" ]; then   # the plugin as a Windows checkout with core.auto
   "$AB" beta done crlf --force > /dev/null 2>&1
 fi
 
+echo "== 6c. what a peer answers is data: its numbers are checked before any arithmetic"
+# bash arithmetic runs a $(command) found in the text it is given. A stand-in ssh answers every call with numbers that
+# carry one: nothing may run it, and each command says the answer is wrong. (${IFS}: the payload holds no space.)
+hb="$T/here/.claude/agent-bridge"; evil="$T/evil-ran"
+mkdir -p "$T/evilbin" "$T/evildate"
+cat > "$T/evilbin/ssh" <<FAKE
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = -G ] && { echo "hostname 192.0.2.66"; echo "user smoke"; exit 0; }; done
+cat > /dev/null
+x='a[\$(touch\${IFS}$evil)]'
+printf 'PONG=1\nEPOCH=%s\nOS=linux\nHOST=evil\nUSER=u\nUPTIME_S=%s\nLOAD1=0.1\nCORES=4\nREPO_OK=1\n' "\$x" "\$x"
+printf 'JOB j1 none %s exit=0 %s 0\n' "\$x" "\$x"
+FAKE
+# The same from a peer whose own clock answers with a command: its login shell puts this `date` first on its PATH
+cat > "$T/evildate/date" <<FAKE
+#!/bin/sh
+case "\$*" in *+%s*) printf '%s\n' 'a[\$(touch\${IFS}$evil)]' ;; *) exec /bin/date "\$@" ;; esac
+FAKE
+printf '#!/bin/sh\nprintf %%s "%s:$PATH"\n' "$T/evildate" > "$T/evil-shell"
+chmod +x "$T/evilbin/ssh" "$T/evildate/date" "$T/evil-shell"
+jq --arg r "$T/peer" '.peers.evil = {ssh: "evil-alias", os: "linux", repo: $r}' "$T/user.json" > "$T/user-evil.json"
+jq --arg s "$T/evil-shell" '.peers.beta.shell = $s' "$T/user.json" > "$T/user-evildate.json"
+ev() { env -u AGENT_BRIDGE_TEST_LOCAL PATH="$T/evilbin:$PATH" XDG_CACHE_HOME="$T/cache-evil" AGENT_BRIDGE_CONFIG="$T/user-evil.json" "$@"; }
+for c in sh ${have_pwsh:+ps}; do
+  if [ "$c" = ps ]; then M=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else M=("$AB"); fi
+  rm -f "$evil"
+  expect_out "ping: a number that carries a command is a wrong answer ($c)" "isn't one agent-bridge asks for" ev "${M[@]}" evil ping
+  expect_out "clean: a job line whose numbers carry one is kept, never acted on ($c)" "keep  (a job)" ev "${M[@]}" evil clean
+  expect_out "doctor: a clock that carries one is a FAIL ($c)" "its clock isn't a number" env AGENT_BRIDGE_CONFIG="$T/user-evildate.json" "${M[@]}" beta doctor
+  mkdir -p "$hb/seq"; printf 'a[$(touch${IFS}%s)]\n' "$evil" > "$hb/seq/beta"
+  expect_out "msg: a sequence file that carries one counts from 1 again ($c)" "delivered" "${M[@]}" beta msg any "seq test $c"
+  check "the sequence file holds a number again ($c)" grep -qx 1 "$hb/seq/beta"
+  check "and nothing in those answers or files was run ($c)" test ! -e "$evil"
+done
+
 echo "== 7. moving peers, bundles cut against what the peer has, update-checkout"
 nets="$(sed -n -e '/^valid_ipv4()/p' -e '/^ip_int()/p' -e '/^in_net()/,/^}/p' "$AB")"
 in_net_sh() { bash -c "$nets"$'\n''in_net "$1" "$2"' _ "$1" "$2"; }
