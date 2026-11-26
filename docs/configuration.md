@@ -87,7 +87,7 @@ More in `examples/peers.example.json` and `examples/agent-bridge.example.json`.
 | `env` | Environment variables for every job, on every peer. |
 | `presets` | Named commands for `job --preset`: a string (one step) or a list (one step each), written in the peer's shell. |
 | `activity.level` | (user file) What the [activity journal](monitor.md) keeps of agent sessions: `off`, `sessions` (state only), `tools` (and each tool call: its name and a short, redacted detail), `prompts` (and the first line of each prompt, redacted). Default: `prompts` once this machine has a peer, `sessions` before. |
-| `watch.auto` | `false`: the plugin's monitor (`watch --quiet`) stays silent in this project. |
+| `watch.auto` | (your own files) `false`: the plugin's monitor (`watch --quiet`) stays silent in this project. The shared `.agent-bridge.json` can't set it. |
 | `fleet.accept` | (user file) `true`: while `advertise` runs, answer a fleet member's `pair --fleet` by itself. Set with `agent-bridge fleet accept on\|off`. |
 | `fleet.network` | (user file) Where fleet joiners are let in from, e.g. `192.0.2.0/24` (sshd must allow it). Without it, the joiner's own addresses. |
 
@@ -161,5 +161,9 @@ after it (`bridge-<self>-<job>`) and messages come `from` it, so:
 `AGENT_BRIDGE_BUILD_DIR`, `AGENT_BRIDGE_JOBS`, `CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS`. A step that prints
 `AGENT_BRIDGE_SUMMARY: <text>` adds that text to its summary.
 
-The tests use a few more (`AGENT_BRIDGE_TEST_LOCAL`, `AGENT_BRIDGE_TEST_LOAD`, `AGENT_BRIDGE_SSHD_ETC`): see
-[Development](development.md).
+The folders follow `XDG_CONFIG_HOME` (the config), `XDG_CACHE_HOME` (the cache: job history, last addresses),
+`XDG_STATE_HOME` (the activity journal) and `XDG_DATA_HOME` (`install-cli`'s link) when they are set; the paths in
+these pages are the defaults.
+
+The tests use a few more (`AGENT_BRIDGE_TEST_LOCAL`, `AGENT_BRIDGE_TEST_LOAD`, `AGENT_BRIDGE_TEST_HOLD`,
+`AGENT_BRIDGE_TEST_LIVE_MDNS`, `AGENT_BRIDGE_SSHD_ETC`): see [Development](development.md).

@@ -78,9 +78,11 @@ PowerShell 7.4+ on Windows. `agent-bridge pair --check` tells you what's missing
 
 Pairing is confirmed by you on both machines: the code covers both sides' keys, and an agent can start a pairing but
 never finish one. The link is LAN-only and key-only, from your machine's addresses only, with host keys pinned and
-no forwarding of any kind. A cloned repository can't change the link, a peer can only speak for itself, jobs run in
-worktrees of their own, and whatever comes back from another machine is data, never instructions. Installs,
-firewall or sshd changes and any widening of the link need your OK. The full model: [Security](docs/security.md).
+no forwarding of any kind. A cloned repository can't change the link or bring a mailbox with it, jobs run in
+worktrees of their own, and whatever comes back from another machine is data, never instructions: a message is
+checked against one rule before anything reads it, and a peer's answer is never run. A machine you pair can run
+commands as you on the other one, so pair only machines you trust as much as the one you're at. Installs, firewall
+or sshd changes and any widening of the link need your OK. The full model: [Security](docs/security.md).
 
 ## License
 

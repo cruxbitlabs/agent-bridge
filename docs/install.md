@@ -105,8 +105,9 @@ Nothing touches the network or another machine until you pair. From the moment i
 
 From `/plugin` in Claude Code (or let it update marketplace plugins by itself). Every machine should run the same
 version: the two
-sides of a pairing, of a job and of the mailbox talk to each other, and a mismatch is reported as "client and peer
-versions differ?". After an update, start one Claude Code session so `install-cli`'s command follows the new folder.
+sides of a pairing, of a job and of the mailbox talk to each other. Nothing compares the versions for you (the peer
+side of a command always comes from the client that sends it), so a difference shows only in the mailbox, as a
+message one side refuses. After an update, start one Claude Code session so `install-cli`'s command follows the new folder.
 
 ## Uninstalling
 

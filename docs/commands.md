@@ -23,7 +23,7 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `advertise --install \| --uninstall \| --status` | Announce this machine on the LAN from now on (opt-in), so paired peers find it at a new address. |
 | `discover [--seconds N] [--json]` | Machines running agent-bridge on the LAN now (pairing or advertising), whether each is paired here, and whether its host key is still the pinned one. |
 | `ping [--all]` | The peer answers: round trip, OS, load, cores, uptime, clock skew. |
-| `peers [--json]` | Every configured peer at once (up, or down and why), and unpaired machines seen on the LAN. Exit 1 when one is down. |
+| `peers [--json]` | Every configured peer at once (up, or down and why), and unpaired machines seen on the LAN. Exit 1 when one is down (not with `--json`). |
 | `locate-repo [--save <path>]` | Find this project's clone on the peer (by its first commit); `--save` keeps one. |
 | `doctor` | Check everything, both directions, one `ok`/`warn`/`FAIL` line each with the fix. Exit 1 on a FAIL. |
 | `check` | The link works; the peer's hardware, tool versions, repo, your jobs, inboxes. |
@@ -54,24 +54,24 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 
 | Command | What it does |
 |---|---|
-| `msg <to> [--request] "<text>"` | A message to session `<to>` on the peer (or `any`); prints its id. Options: `--priority low\|normal\|high\|urgent`, `--due <ISO>`, `--data '<JSON>'`, `--attach <file>`, `--thread <id>`, `--subject`, `--job`, `--branch`, `--all` (every peer). |
-| `reply <id> "<text>" [--kind status\|done]` | Answer a message. |
+| `msg <to> [--request] ("<text>" \| - \| --body-file <file>)` | A message to session `<to>` on the peer (or `any`); prints its id. `-` takes the text from stdin. Options: `--kind note\|request\|reply\|status\|done`, `--reply-to <id>`, `--priority low\|normal\|high\|urgent`, `--due <ISO>`, `--data '<JSON>'`, `--attach <file>`, `--thread <id>`, `--subject`, `--job`, `--branch`, `--all` (every peer). Exit 2 when the peer won't take it (it goes to `refused/`). |
+| `reply <id> ("<text>" \| - \| --body-file <file>) [--kind status\|done]` | Answer a message. |
 | `wait-reply <id> [--timeout S] [--kind done\|any]` | Wait for the answer. |
 | `inbox [--unread] [--kind K] [--to S] [--thread ID] [--json] [--pull]` | The local mailbox. |
 | `read <id> [--out <dir>]` | Show a message, mark it read (a request sends a read receipt); `--out` saves its attachments. |
 | `archive [<id>…] [--all]` | File away read messages. |
 | `exchange` | Deliver queued messages both ways now. |
-| `watch [--once] [--new] [--interval S] [--timeout S]` | One line per new message, task event or link change. |
-| `task new "<title>" [--to S] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B]` | A task for the peer's agent; prints its id. |
+| `watch [--once] [--new] [--interval S] [--timeout S] [--quiet]` | One line per new message, task event or link change (`link down: <peer>: <why>`, `link up: <peer>`), and per message rejected here or refused there. `--once`: stop at the first event. `--quiet` (the plugin's monitor): silent where there is nothing to watch. |
+| `task new "<title>" [--to S] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B] [--priority P] [--due ISO]` | A task for the peer's agent; prints its id. |
 | `task accept\|decline\|start\|block\|done\|fail\|cancel\|note <task> ["<text>"] [--exit N]` | Move a task along (the assignee's machine), or cancel it (the creator's). |
 | `task progress <task> <0-100> ["<text>"]`, `task reassign <task> --to S` | Report progress; hand it to another session. |
-| `task ls [--mine\|--theirs] [--state S] [--all] [--json]`, `task show <task>`, `task wait <task>` | The board, one task's timeline, or wait for it to end (0 done, 1 failed/declined/cancelled, 124 timeout). |
+| `task ls [--mine\|--theirs] [--state S] [--all] [--json]`, `task show <task>`, `task wait <task> [--state S] [--timeout S]` | The board, one task's timeline, or wait for it to end or reach a state (0 done, 1 failed/declined/cancelled, 124 timeout). |
 
 ## Watching and other CLIs
 
 | Command | What it does |
 |---|---|
-| `monitor [<peer>] [--once] [--json] [--events] [--interval S]` | Every machine, agent session, connection and job at once ([Monitor](monitor.md)). |
+| `monitor [<peer>] [--once] [--json] [--events] [--interval S] [--timeout S]` | Every machine, agent session, connection and job at once ([Monitor](monitor.md)). |
 | `integrate <codex\|antigravity\|gemini\|grok> [--dry-run\|--uninstall]`, `integrate --status` | Set agent-bridge up for another agent CLI ([Other agent CLIs](other-clis.md)). |
 | `hook <event> [--agent <cli>]` | Run by the agent CLIs' hooks: a session's activity into this machine's journal. |
 | `install-cli [--dry-run\|--uninstall\|--status]` | Put `agent-bridge` on your shell's PATH, following the plugin across updates ([Install](install.md)). |
@@ -84,10 +84,10 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | Code | Meaning |
 |---|---|
 | the job's own | for `job` and `wait`: the first failing step's |
-| 1 | a check failed (`doctor`, `peers`, `pick`, `pair --check`, `guard`), or a pairing failed |
-| 2 | usage, or a refusal (one line says why) |
-| 65 | an `--expect`ed output is missing |
-| 75 | the message is queued (the peer is unreachable) |
+| 1 | a check failed (`doctor`, `peers`, `ping`, `pick`, `pair --check`, `guard`, `locate-repo` with nothing found), a task ended failed, declined or cancelled (`task wait`), or a pairing failed |
+| 2 | usage, or a refusal (one line says why); a message the peer wouldn't take |
+| 65 | an `--expect`ed output is missing (when every step passed; else the first failing step's code) |
+| 75 | the message is queued (the peer is unreachable, or has no clone of the project yet) |
 | 124 | timed out |
 | 125 | the job ended without an exit code |
 | 143 | stopped |
@@ -95,7 +95,8 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 
 ## Slash commands (Claude Code)
 
-Each is a short guide for the agent; the read-only ones pre-approve their own `agent-bridge` commands.
+Each is a short guide for the agent; the ones that only look pre-approve their own `agent-bridge` commands (for
+`/agent-bridge:inbox` that includes `read`, which marks a message read and sends its receipt, and `exchange`).
 
 | Command | For |
 |---|---|

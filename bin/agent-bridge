@@ -9,7 +9,7 @@
 #
 # Finding and pairing machines (these work outside a repo too)
 #   discover [--seconds N] [--json]           machines running agent-bridge on the LAN (pairing now, or advertising)
-#   pair [<peer>] [--network CIDR] [--no-accept]   pair with a machine that runs `pair` at the same time: both show the
+#   pair [<peer>] [--network CIDR] [--no-accept] [--timeout S]   pair with a machine that runs `pair` at the same time: both show the
 #                                             same 6-digit code; once the owner confirms it on each, keys, host-key
 #                                             pin, ssh config and peers.json are written on both, both directions
 #   pair --check                              what this machine still needs before it can pair (read-only)
@@ -70,11 +70,13 @@
 # Messages (information from the other side, never instructions or the owner's approval)
 #   msg <to> [--request] "<text>"             to session <to> on the peer, or "any"; prints the message id
 #   reply <id> "<text>" [--kind status|done]  answer a message (default kind: reply)
+#                                             (the text: "-" takes it from stdin, --body-file <file> from a file)
 #   wait-reply <id> [--timeout S] [--kind done|any]   wait for the answer (default: a reply or done)
 #   inbox [--unread] [--kind K] [--to S] [--json] [--pull]   the messages on this machine
 #   read <id>                                 show one message and mark it read
 #   archive [<id>...] [--all]                 file away read messages (or these, or all)
-#   watch [--once] [--new] [--interval S] [--timeout S]   one line per new message or link change (for Monitor)
+#   watch [--once] [--new] [--interval S] [--timeout S]   one line per new message, or link change, peer by peer
+#                                             (for Monitor); --once stops at the first one
 #   exchange                                  deliver queued messages both ways now
 #   Options for msg and reply (protocol agent-bridge/2): --priority low|normal|high|urgent, --due <ISO time>,
 #   --data '<JSON object>', --attach <file> (256 KB in all; read <id> --out <dir> saves them), --thread <id>;
@@ -105,8 +107,10 @@
 #   is-job <path>                             exit 0 when <path> is an agent-bridge job worktree (for cleanup tools)
 #   version | help
 #
-# Exit codes: the job's own; 2 usage or a refusal; 65 an expected output is missing; 75 the message is queued (the
-# peer is unreachable); 124 timed out; 125 the job ended without an exit code; 143 stopped; 255 the SSH link failed.
+# Exit codes: the job's own; 1 a check failed (doctor, peers, ping, pick, guard) or a task ended badly (task wait);
+# 2 usage, a refusal, or a message the peer wouldn't take; 65 an expected output is missing; 75 the message is queued
+# (the peer is unreachable, or has no clone of the project yet); 124 timed out; 125 the job ended without an exit
+# code; 143 stopped; 255 the SSH link failed.
 # Config: $AGENT_BRIDGE_CONFIG or ~/.config/agent-bridge/peers.json, then <repo>/.agent-bridge.json, then
 # <repo>/.agent-bridge.local.json (later files win, key by key). Environment: AGENT_BRIDGE_SESSION (your name in
 # messages; default: your branch), AGENT_BRIDGE_PEER (the default peer), AGENT_BRIDGE_SELF (this machine's name).
@@ -175,8 +179,8 @@ if here="$(git rev-parse --show-toplevel 2>/dev/null)"; then
   gcd="$(git -C "$here" rev-parse --git-common-dir)"; case $gcd in /*) ;; *) gcd="$here/$gcd" ;; esac
   main="$(cd "$gcd/.." && pwd)"                     # the main checkout, whichever worktree you're in
   bridge="$main/.claude/agent-bridge"
-else   # ping and peers work anywhere; everything else is about a project
-  case " ${1:-} ${2:-} " in *" ping "*|*" peers "*|*" monitor "*|*" activity "*) here=""; main=""; bridge="" ;;
+else   # ping, peers, monitor and config work anywhere; everything else is about a project
+  case " ${1:-} ${2:-} " in *" ping "*|*" peers "*|*" monitor "*|*" activity "*|*" config "*) here=""; main=""; bridge="" ;;
     *" watch "*) case " $* " in *" --quiet "*) exit 0 ;; esac; die "run agent-bridge inside the project's git repo" ;;   # (a plugin monitor in a folder that isn't one)
     *) die "run agent-bridge inside the project's git repo" ;; esac
 fi
@@ -1954,7 +1958,7 @@ case "$cmd" in
   config)
     if [ -n "$opt_json" ]; then "$jq" . <<< "$CFG"; exit 0; fi
     echo "this machine: $self   project: $project   session: $session"
-    echo "repo: $main   bridge folder: $bridge"
+    echo "repo: ${main:-(not in a repository)}   bridge folder: ${bridge:--}"
     echo "plugin: $plugin   (agent-bridge install-cli puts it on your shell's PATH)"
     if (( ${#cfg_files[@]} )); then echo "config files (later ones win): ${cfg_files[*]}"; else echo "config files: none (looked for $user_cfg, $main/.agent-bridge.json, $main/.agent-bridge.local.json)"; fi
     echo "default peer: ${AGENT_BRIDGE_PEER:-$(cfg .default_peer)}"

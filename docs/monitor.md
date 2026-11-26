@@ -48,7 +48,7 @@ repository.
 
 Each machine keeps one activity journal for all its projects, `~/.local/state/agent-bridge/activity/` (on Windows
 `%LOCALAPPDATA%\agent-bridge\activity\`): a week of it, 20 MB a day at most, readable by you only. `monitor` reads
-this machine's journal and each peer's (one SSH call per peer, sharing one connection on macOS/Linux). Three things
+this machine's journal and each peer's (one SSH call per peer, sharing one connection with the bash client). Three things
 write to it:
 
 - **The agent sessions on that machine**, through the plugin's hooks (other CLIs get theirs from

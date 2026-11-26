@@ -101,9 +101,18 @@ right now, and why the others don't.
 
 - **"queued" (exit 75).** The peer is unreachable; the message goes with the next `msg`, `exchange`, `watch` or
   `wait-reply`, or when the other side pulls it.
-- **A message is missing, or something is in `rejected/`.** A message must come from the machine that delivered it
-  and be for this machine; `rejected.log` has the reason. Most often a name mismatch: the name one machine uses for
-  another must be that machine's own `self`, everywhere (`doctor` warns about it).
+- **A message is missing, or something is in `rejected/` or `refused/`.** A message must come from the machine that
+  delivered it, be for this machine and look like a message; `rejected.log` (what arrived here) and `refused.log`
+  (what another machine wouldn't take from here) have the reason. Most often a name mismatch: the name one machine
+  uses for another must be that machine's own `self`, everywhere (`doctor` warns about it).
+- **"this repository tracks files under .claude/agent-bridge/".** The mailbox is made on each machine and never
+  comes from a repository, so one that is committed isn't used. Look at those files (`git ls-files
+  .claude/agent-bridge`); if the repository is yours, stop tracking the folder.
+- **"its answer isn't one agent-bridge asks for".** A peer answered `ping`, `doctor` or `clean` with something that
+  isn't the number or name expected. Nothing was done with it. Check that machine (`agent-bridge <peer> doctor`),
+  and what `date` and its shell's startup files do there.
+- **"has no clone of '<project>' yet".** The peer has no repository for this project, so there is no mailbox there:
+  clone it on the peer (`agent-bridge <peer> locate-repo` finds it afterwards). Queued messages go once it exists.
 - **Done messages arrive late.** Without `back_ssh` (the way back), they wait in the peer's outbox until this
   machine's next exchange. Pairing sets it; `doctor` checks it.
 

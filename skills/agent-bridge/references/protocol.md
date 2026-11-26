@@ -17,7 +17,8 @@ keeps it out of git):
 | `read/` | An empty file `<id>` marks that inbox message as read. |
 | `archive/` | Read messages filed away (`archive`). |
 | `status/` | `<machine>-<session>.json`: what each agent here is doing (`status --set`), read by the peers' `status`. |
-| `rejected/`, `rejected.log` | Messages that failed the sender check (below), kept for a look, and why. |
+| `rejected/`, `rejected.log` | What arrived here and isn't a message for this machine (the check below), kept for a look, and why. |
+| `refused/`, `refused.log` | This machine's messages another machine wouldn't take, and why. Never in `sent/`. |
 | `tasks/` | `<task id>.events`: every event of a task, one JSON message per line, each id once. The task's state is folded from it. |
 | `acked/`, `acks-sent/` | An empty file `<id>`: a read receipt came back for that message / was sent for it. |
 | `seq/` | `<peer>`: the last sequence number used for messages to that peer. |
@@ -29,8 +30,8 @@ One UTF-8 JSON file, `<id>.json`, written atomically (a temp file, then a rename
 
 ```json
 {
-  "protocol": "agent-bridge/1",
-  "id": "20261124T101500-laptop-3f2a",
+  "protocol": "agent-bridge/2",
+  "id": "20261124T101500-laptop-3f2a9c1b",
   "from": "laptop/feat-login",
   "from_host": "example-host",
   "to": "buildbox/any",
@@ -51,6 +52,14 @@ One UTF-8 JSON file, `<id>.json`, written atomically (a temp file, then a rename
   `AGENT_BRIDGE_SESSION`; `any` means whoever is there.
 - `kind`: one of the five below. `reply_to`: the id this answers, or null.
 - `refs`: optional `job`, `branch`; a `done` from a background job also has `log`, `exit` and `peer`.
+- `protocol` is informational: nothing reads it (a background job's `done` still says `agent-bridge/1`).
+
+**What a message must look like** is one rule, `lib/msg/check.jq` (and `lib/msg/check.ps1`, which gives the same
+answers: `tests/fixtures/messages`). In short: `id`, `reply_to`, `task` are ids (letters, digits, dashes); `from` and
+`to` are `<machine>/<session>` with a session of letters, digits and `. _ / -`; `kind` is a lowercase word;
+`subject` and `body` are strings; `created_epoch` and `seq` are whole numbers; `priority` is one of the four;
+`data` and `refs` are objects; a task event has `task` and a lowercase `data.event`; no two keys of an object
+differ only by case. A kind or event this version doesn't know is still a message.
 
 Version 2 adds optional fields (a v1 reader ignores them; a v2 reader treats their absence as the defaults):
 
@@ -78,7 +87,13 @@ Version 2 adds optional fields (a v1 reader ignores them; a v2 reader treats the
 
 A task is a request with a tracked state. Its id is the id of its `created` event, and every change is a `task`
 message with `data.event`; both machines keep the events in `tasks/<id>.events` and fold them the same way (creation
-first, then by `created_epoch`, `seq` and id), so they agree on the state without a server.
+first, then by `created_epoch`, `seq` and id; an id that is there twice counts once; a line that isn't a task event by
+the rule above is left out), so they agree on the state without a server.
+
+A task event's `created_epoch` is a stamp, not a clock reading: the larger of the writer's time and one more than
+the newest event it holds for the task (a job's events count up from the newest one the starting machine held). So
+an event never sorts before one its writer had seen, whatever the two clocks say. Write your own task events the
+same way.
 
 ```
             accept           start / progress        done
@@ -113,20 +128,26 @@ still prints every event.
 
 - **Push:** `msg` and `reply` write to `outbox/<peer>/` and run an exchange at once. The exchange sends every queued
   message for that peer in one SSH call; the peer stores each one in its inbox (unless that id is already in its
-  inbox or archive) and acknowledges it; acknowledged messages move to `sent/`. Exit 75 means it's queued.
+  inbox or archive) and acknowledges it; acknowledged messages move to `sent/`. Exit 75 means it's queued (the peer
+  is unreachable, or has no clone of the project: it then answers `NOREPO` and makes nothing). A message the peer
+  won't take moves to `refused/` instead, with a line in `refused.log`, and the command exits 2.
 - **Pull:** the same call returns the peer's `outbox/<this machine>/` messages, which land in this inbox; a second call
   confirms them so the peer moves them to its `sent/`.
 - **Done messages** from background jobs are pushed by the peer straight away when it can reach this machine
   (`back_ssh` in the config); otherwise they wait in its outbox until this machine's next exchange, `watch` or
   `wait-reply` pulls them.
 - **Duplicates** are dropped by id at every step, so a retry after a dropped link never doubles a message.
-- **Each machine speaks for itself.** A delivered message must be JSON, with the id it was sent under, a `from` whose
-  machine is the one that delivered it, and a `to` whose machine is the receiver (1 MB at most). Anything else is
-  acknowledged (so it isn't sent again) but kept in `rejected/`, with a line in `rejected.log`
-  (`<epoch>\t<id>\t<delivered by>\t<reason>`), and never read, listed or folded into a task.
+- **Checked before anything reads it.** A delivered message must pass the rule above, with the id it was sent under,
+  a `from` whose machine is the one that delivered it, and a `to` whose machine is the receiver (1 MB at most).
+  Anything else is acknowledged (so it isn't sent again) but kept in `rejected/`, with a line in `rejected.log`
+  (`<epoch>\t<id>\t<delivered by>\t<reason>`), and never read, listed or folded into a task; its sender files it
+  under `refused/`. The receiving machine's own client applies the rule again to whatever is in its inbox before it
+  prints or folds it (a pushed message was first checked by code the sender sent).
 - **Waking up:** `watch` exchanges every `--interval` seconds (default 15) and prints one line per new message
-  (`msg id=... kind=... from=... to=... reply_to=... subject="..."`) and `link down: <peer>: <reason>` / `link up`
-  when a peer goes away or comes back. Use it under Monitor, or `watch --once --new` with `run_in_background`.
+  (`msg id=... kind=... from=... to=... reply_to=... subject="..."`, the subject cut at 200 characters),
+  `rejected id=... delivered_by=... reason="..."` and `refused id=... by=... reason="..."` for a message set aside
+  here or refused there, `unreadable id=...` for one it can't print, and `link down: <peer>: <reason>` /
+  `link up: <peer>` when a peer goes away or comes back. Use it under Monitor, or `watch --once --new` with `run_in_background`.
 
 ## Rules for agents
 

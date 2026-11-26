@@ -39,9 +39,26 @@ Options for `msg` and `reply`: `--priority low|normal|high|urgent` (`inbox` mark
 `read <id> --out <dir>` saves them, checking each one's SHA-256), `--thread <id>` (and `inbox --thread <id>`),
 `--subject`, `--job`, `--branch`. `msg --all` sends a copy to every peer. Reading a request sends a read receipt.
 
+The text can come from stdin or a file instead of the command line, which spares a long text, or one that starts
+with `--`, the shell's quoting:
+
+```
+agent-bridge buildbox msg any --request - <<'EOF'
+Steps: ...
+--locked must stay on.
+EOF
+agent-bridge reply <id> --kind done --body-file report.txt
+```
+
 A message is delivered at once when the peer is reachable; otherwise it waits in this machine's outbox (exit 75,
 "queued") and goes with the next `msg`, `exchange`, `watch` or `wait-reply`, or when the peer pulls it. `exchange`
-delivers everything queued, both ways, now.
+delivers everything queued, both ways, now. A peer that has no clone of this project yet has no mailbox for it: the
+message waits the same way (exit 75), and nothing is made on the peer.
+
+Every message is checked against one rule before it is queued, when it is taken in, and again by the receiving
+machine's own client before anything reads it ([Security](security.md#messages-checked-before-anything-reads-them)).
+A message the other side won't take is not "sent": `msg` says why and exits 2, the message goes to `refused/`, and
+`watch` prints `refused id=... by=... reason="..."`.
 
 Never put a secret in a message (or in a job, or on a command line): process lists and logs show them.
 
@@ -76,25 +93,33 @@ agent-bridge task done <task> "branch feat-paths-win, 14 tests pass"      # or: 
 
 Only the assignee's machine can accept, start, report progress, block, finish or fail a task; only the creator's can
 cancel it or reassign it to another session (`task reassign <task> --to <session>`); either can add a `task note`.
-Both machines check every event, so a peer can't move someone else's task. Tasks can depend on each other
-(`--after <task>,...`) and nest (`--parent <task>`). A job started with `job ... --task <task>` reports to the task
-by itself: started, progress after each step, done or failed with its exit code. `auto task new` sends the task to
-the peer where an agent is at work.
+Both machines check every event, so a mix-up can't move someone else's task. A task can name the tasks it comes
+after (`--after <task>,...`) and its parent (`--parent <task>`); both are recorded and shown, and it is for the
+agents to keep to the order. A job started with `job ... --task <task>` reports to the task
+by itself: started, progress after each step, done or failed with its exit code, on both machines' boards.
+`auto task new` sends the task to the peer where an agent is at work.
+
+The two machines' clocks needn't agree: each event is stamped after everything its writer already held for the
+task, so a cancel sent after seeing "done" can't undo it. Two events that cross on the way (a cancel and a done sent
+at the same moment) are ordered by the clocks; whichever comes first, both machines end with the same state.
 
 ## Live delivery
 
 In Claude Code, the plugin's monitor runs `agent-bridge watch --new --quiet` in every session: each new message,
 task event and done notice from another machine shows up in the session as it arrives, and so does a link going
-down or coming back (`link down: buildbox: <reason>`, `link up: buildbox`). It exchanges every 15 seconds.
+down or coming back, peer by peer (`link down: buildbox: <reason>`, `link up: buildbox`). It exchanges every 15
+seconds; between exchanges it only looks at the inbox folder. A file in the inbox that isn't a message is set aside
+with one `rejected id=... reason="..."` line; a peer that has no clone of the project is not reported as down.
 
 By hand:
 
 ```
 agent-bridge watch              # one line per new message, task event or link change
-agent-bridge watch --once --new # one look, only what's new
+agent-bridge watch --once --new # until the first new event (or --timeout), then stop
 ```
 
-`"watch": {"auto": false}` in a project's config silences the monitor there.
+`"watch": {"auto": false}` silences the monitor in a project. It goes in your own files (the user config, or the
+project's untracked `.agent-bridge.local.json`): the shared `.agent-bridge.json` can't set it.
 
 ## Saying what you're doing: status
 
@@ -111,9 +136,10 @@ is marked stale.
 
 Each machine has one mailbox per project, in `<main checkout>/.claude/agent-bridge/` (git ignores it): `outbox/<peer>/`,
 `inbox/`, `sent/`, `archive/`, `tasks/<id>.events` (every event of a task, from which its state is folded),
-`status/`, and `rejected/` with `rejected.log`. A message that arrives must say it comes from the machine that
-delivered it, and be for this machine; anything else (a peer speaking for a third machine, say) is kept in
-`rejected/` with the reason, and never read, listed or folded into a task.
+`status/`, `rejected/` with `rejected.log` (what arrived here and isn't a message for this machine, and why), and
+`refused/` with `refused.log` (this machine's messages another one wouldn't take). The folder is made by
+agent-bridge on each machine: a repository that tracks files in it is refused
+([Security](security.md#messages-checked-before-anything-reads-them)).
 
 The message format, the delivery steps and the task folding rules, for anyone writing a tool against them:
 [skills/agent-bridge/references/protocol.md](../skills/agent-bridge/references/protocol.md).

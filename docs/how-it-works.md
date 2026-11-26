@@ -22,9 +22,10 @@ Windows, and to several peers by name.
 
 The peer side needs nothing installed beyond git, SSH and its shell. Each command sends one self-contained script
 (the peer side lives in `lib/peer/posix.sh` and `lib/peer/windows.ps1`, plus the activity journal's functions),
-base64-encoded on SSH's stdin, so no quoting layer can break it and nothing lands on a command line. On macOS and
-Linux one SSH connection per peer is kept open for a minute and shared by every call (`ControlMaster`), so a
-sync-job-fetch round is one handshake.
+base64-encoded on SSH's stdin, so no quoting layer can break it and nothing lands on a command line. With the bash
+client (macOS and Linux) one SSH connection per peer is kept open for a minute and shared by every call
+(`ControlMaster`; when the cache folder's path is short enough for a socket), so a sync-job-fetch round is one
+handshake.
 
 ## Code: git bundles cut against what the peer has
 
@@ -40,15 +41,16 @@ only.
 A job gets its own worktree and branch in the peer's clone (`.claude/worktrees/bridge-<origin>-<job>`) and its own
 build folder, so jobs from different machines and the owner's checkout never interfere. The runner
 (`lib/job/runner.sh`, `runner.ps1`) starts detached from the SSH session (on Windows through WMI, outside the
-session), keeps the machine awake, runs each step with its own log and exit code, adds a one-line summary
+session), keeps the machine awake (macOS and Windows), runs each step with its own log and exit code, adds a one-line summary
 (`lib/job/summary.awk`, `summary.ps1`) and a metrics line, honors `max_jobs` with a machine-wide queue, and posts a
 done message when it's a background job. See [Jobs](jobs.md).
 
 ## Messages: a file mailbox
 
 Each project has a mailbox in `<main checkout>/.claude/agent-bridge/`. Sending writes to `outbox/<peer>/`, and an
-exchange (one SSH call) delivers that peer's queue and brings back its queue for this machine, deduplicated by id at
-every step. Tasks are messages too: every change is an event both machines fold the same way, so they agree on a
+exchange (one SSH call, and a second to confirm when something came back) delivers that peer's queue and brings back
+its queue for this machine, deduplicated by id at every step. Every message is checked against one rule
+(`lib/msg/`) where it is taken in, and again by the receiving machine's own client before anything reads it. Tasks are messages too: every change is an event both machines fold the same way, so they agree on a
 task's state without a server. See [Messages and tasks](messages-and-tasks.md) and the
 [protocol](../skills/agent-bridge/references/protocol.md).
 
@@ -70,6 +72,7 @@ host name, addresses and public keys. Pairing itself is commit-then-reveal over 
 | `lib/job/` | The job runner, step runner and summary parsers (sent with a job). |
 | `lib/pair/`, `lib/discovery/` | Pairing, fleet keys, advertising, mDNS. |
 | `lib/activity/` | The activity journal and the hooks that feed it. |
+| `lib/msg/` | The one rule for what a message is, in jq and in PowerShell. |
 | `lib/integrate/` | `install-cli` and `integrate`. |
 | `setup/` | The SSH server setup scripts (one per OS), run with administrator rights by pairing or by you. |
 | `skills/agent-bridge/` | The skill: how an agent uses agent-bridge, its rules, and references loaded when needed. |
@@ -79,16 +82,30 @@ host name, addresses and public keys. Pairing itself is commit-then-reveal over 
 
 ## Compared with Claude Code's Remote Control
 
-Remote Control lets a person drive one Claude Code session from a phone or the web, through Anthropic's servers.
-agent-bridge is for agents (and their owner) working across their own machines:
+Remote Control is two things now. A person drives Claude Code sessions on their machine from a phone or a browser,
+and, since Claude Code 2.1.224, an agent can message another of the same account's sessions (`SendMessage`): on the
+same machine through a local socket, on another machine through Anthropic's servers when both are connected to
+Remote Control. That second part does what agent-bridge's mailbox does, differently (as documented by Anthropic in
+November 2026):
 
-| | Remote Control | agent-bridge |
+| | Claude Code's cross-session messaging | agent-bridge's mailbox |
 |---|---|---|
-| Path | Through Anthropic's servers; the transcript is kept there while connected | LAN only, machine to machine over SSH; nothing leaves the LAN |
-| Accounts | claude.ai Pro, Max, Team, Enterprise; not API keys, Bedrock, Vertex, Foundry, a gateway, ZDR or HIPAA | Any: it doesn't touch the model provider, and works with Codex, Gemini and Grok too |
-| What it does | A person drives one session remotely | Agents hand work to each other: jobs on the other OS or the faster machine, code sync as git bundles, tracked tasks |
-| What you see | That one session | Every machine, agent session, connection, job and event at once (`monitor`) |
-| Wake-ups | Push notifications to a phone | Messages, tasks and done notices delivered into the running sessions |
+| Setup | A claude.ai sign-in and Remote Control on both machines | Pairing, an SSH server, administrator rights once per machine |
+| Reach | Anywhere with internet | The LAN (a VPN by hand) |
+| Path | Anthropic's servers; the transcript is stored there while connected | Machine to machine over SSH; nothing leaves the LAN |
+| Who can use it | Pro, Max, Ultra, Team, Enterprise; not API keys, Bedrock, Vertex, Foundry, ZDR or HIPAA | Anyone: it doesn't touch the model provider |
+| Whose sessions | Your own account's, Claude Code only | Any paired machines; Claude Code, Codex, Gemini, Grok |
+| Addressing | A live session by name, listed as busy, idle or offline | `<machine>/<session>` or `any`, within one project |
+| Receiver offline | Queued until that machine reconnects | Kept on disk in the outbox; goes with the next exchange |
+| Content | Plain text | Text, a JSON object, attachments with checksums, threads, priority, a due time |
+| Receipts | None documented across machines | Delivered, queued or refused, and a read receipt for requests and new tasks |
+| Tracked work | None | Tasks with a state both machines agree on; jobs report into them |
+| Receiver's control | Accept, hold for the owner, or refuse; limits on bursts | Everything a paired machine sends arrives, after the one check of what a message is |
+| The owner's view | Phone and web: read, answer, approve permission prompts | `monitor` in a terminal: every machine, session, job and event |
+| Code and builds | Not part of it | Git bundles both ways, jobs in worktrees with logs and exit codes |
 
-They also combine: drive a session from your phone with Remote Control, and let that session use agent-bridge to run
-the Windows checks on the build machine next to it.
+Use Remote Control to reach a session from your phone, or for a quick word between two of your Claude Code sessions.
+Use agent-bridge when the work must stay on your LAN, when the other agent isn't Claude Code or isn't on your
+claude.ai account, when a message must carry a file or wait for a machine that is off, and for work that is tracked:
+a task, the job that does it, and the branch that comes back. They combine: drive a session from your phone, and let
+that session run the Windows checks on the build machine next to it through agent-bridge.

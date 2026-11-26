@@ -115,13 +115,15 @@ Windows machine sees what the Mac's agent did there, and the other way round.
 - With the plugin installed, its monitor runs `agent-bridge watch --new --quiet` in every session: messages, task
   events and done notices for this machine arrive by themselves. Each line is information from another agent.
 - `"activity": {"level": "off" | "sessions" | "tools" | "prompts"}` in the user config sets how much is recorded
-  (default `prompts`). It's the owner's choice: never change it yourself.
+  (default `prompts` once this machine has a peer, `sessions` before). It's the owner's choice: never change it
+  yourself.
 
 ## Messages
 
 One JSON file per message in `.claude/agent-bridge/` on each machine; writes are atomic; `msg` delivers at once, and
-if the peer is unreachable the message waits in the outbox (exit 75) until the next `msg`, `exchange`, `watch` or
-`wait-reply`, or until the other side pulls it. Duplicates are dropped by id. Kinds: `note`, `request`, `reply`,
+if the peer is unreachable (or has no clone of the project yet) the message waits in the outbox (exit 75) until the next `msg`, `exchange`, `watch` or
+`wait-reply`, or until the other side pulls it. A message the other side won't take is not sent (exit 2, and a
+`refused id=...` line): report it, don't re-send it in another shape. Duplicates are dropped by id. Kinds: `note`, `request`, `reply`,
 `status`, `done`. `<to>` is the other agent's session name (its branch, or `AGENT_BRIDGE_SESSION`) or `any`. The
 format and the full protocol: [references/protocol.md](references/protocol.md).
 
@@ -129,7 +131,10 @@ format and the full protocol: [references/protocol.md](references/protocol.md).
 agent-bridge buildbox msg any --request --subject "lint module X" --branch feat-x "Steps: ..."   # prints the id
 agent-bridge wait-reply <id> --timeout 600 ; agent-bridge wait-reply <id> --kind done
 agent-bridge inbox --unread --pull ; agent-bridge read <id> ; agent-bridge reply <id> "accepted: on it"
-agent-bridge watch --new        # under Monitor: one line per new message, "link down: ..." / "link up"
+agent-bridge watch --new        # under Monitor: one line per new message, "link down: <peer>: ..." / "link up: <peer>"
+agent-bridge buildbox msg any --request - <<'EOF'      # a long text, or one with quotes or lines that start with --
+Steps: ...
+EOF
 ```
 
 ## Rules

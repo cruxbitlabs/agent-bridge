@@ -23,7 +23,9 @@ and in PowerShell 7.4 (`bin/agent-bridge.ps1`, `lib/**/*.ps1`). They must stay i
 - the same wire behaviour: a bash client pairs with a PowerShell one, and talks to a Windows peer and the other way
   round. Pairing's arithmetic (the commitment, the code, the fleet proof) is checked against fixed vectors in both.
 
-A change to one is a change to both, in the same commit, with a test that runs both.
+A change to one is a change to both, in the same commit, with a test that runs both. What a message must look like
+is written once per language (`lib/msg/check.jq`, `lib/msg/check.ps1`); to change it, change both and add a file to
+`tests/fixtures/messages` with the answer both must give.
 
 The peer side follows the same rule (`lib/peer/posix.sh`, `lib/peer/windows.ps1`), and so do the step summaries.
 
@@ -41,7 +43,8 @@ present), in about ten minutes:
    `claude plugin validate` when `claude` is installed;
 3. the step-summary parsers on `tests/fixtures/*.log`, which must agree between bash and PowerShell;
 4. config layering, peer resolution and path mapping, and the repo-config trust rules;
-5. message encoding;
+5. message encoding; (6b to 6d) a peer speaks only for itself, what a peer answers is data (numbers that carry a
+   command, from a stand-in ssh and a stand-in `date`), a mailbox never comes from a repository;
 6. whole flows (sync, steps, `--expect`, fetch, the refusals, done, clean, guard, messages) against a fake
    macOS/Linux peer on this machine (`AGENT_BRIDGE_TEST_LOCAL=1` runs the peer side locally instead of over ssh),
    with the bash client and the PowerShell one;
@@ -52,7 +55,10 @@ present), in about ten minutes:
    for the network (`AGENT_BRIDGE_DISCOVERY=dir:<path>`): wrong codes, a tampered state file, the code window, the
    whole-network choice, failures that must be reported at once, `pair --check`, the sshd checks, the password
    dialog (with a stand-in `osascript`), fleets and zero-touch joins;
-9. messages v2 and tasks;
+9. messages v2 and tasks; (9b) the one rule for what a message is (`tests/fixtures/messages`: each file with the
+   answer `lib/msg/check.jq` and `lib/msg/check.ps1` must both give), refusals, files put straight into the inbox,
+   a damaged task log, two pulls of one message (held in between with `AGENT_BRIDGE_TEST_HOLD`), `watch` on a fresh
+   mailbox, a peer without the project, the link peer by peer, task stamps with the clocks apart, text from stdin;
 10. monitoring and delegation (`status`, `pick`, `max_jobs`, `auto`);
 11. the activity journal: each CLI's hook payload (`tests/fixtures/hooks/`), redaction, levels, what the peer side
     and the runner record, `monitor --once/--json/--events`;
@@ -60,9 +66,12 @@ present), in about ten minutes:
 
 Some rules the tests keep:
 
-- They never touch the real network, the real `~/.ssh`, `/etc/ssh` or `peers.json`: every fake machine has its own
-  folder, with `HOME`, `AGENT_BRIDGE_CONFIG`, `AGENT_BRIDGE_SSH_DIR`, `AGENT_BRIDGE_HOST_KEY` and
-  `AGENT_BRIDGE_SSHD_ETC` pointing into it.
+- They never touch the real `~/.ssh`, `/etc/ssh` or `peers.json`: every fake machine has its own folder, with
+  `HOME`, `AGENT_BRIDGE_CONFIG`, `AGENT_BRIDGE_SSH_DIR`, `AGENT_BRIDGE_HOST_KEY` and `AGENT_BRIDGE_SSHD_ETC` pointing
+  into it. The cache and the activity journal (`XDG_CACHE_HOME`, `XDG_STATE_HOME`) point into the tests' temp folder
+  too, so a run never adds to your own job history or journal.
+- They never touch the real network, with one exception you turn on: `AGENT_BRIDGE_TEST_LIVE_MDNS=1` also announces
+  and browses a test service with the PowerShell mDNS responder on this machine.
 - They never open a real dialog or password prompt: dialogs are stand-in scripts on PATH, `AGENT_BRIDGE_PAIR_NOTIFY`
   is off, and every fake machine is `AGENT_BRIDGE_UNATTENDED`; the one test of the password dialog uses a stand-in
   `osascript` and a `sudo` that never succeeds.
@@ -87,7 +96,7 @@ output for the same log. To teach them a new tool:
 
 ## Releasing
 
-The version is in three places, which must agree: `.claude-plugin/plugin.json` (`version`, what Claude Code compares
+The version is in three places, which must agree (the tests check it): `.claude-plugin/plugin.json` (`version`, what Claude Code compares
 to offer an update), `AB_VERSION` in `bin/agent-bridge`, and `$AbVersion` in `bin/agent-bridge.ps1` (what
 `agent-bridge version` prints). Bump all three in one commit, run `tests/smoke.sh`, and push: the marketplace serves
 the repository's default branch.

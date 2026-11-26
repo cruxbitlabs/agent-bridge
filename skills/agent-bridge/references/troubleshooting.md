@@ -13,7 +13,7 @@ Part of the agent-bridge skill ([../SKILL.md](../SKILL.md)); its Rules apply thr
 - **`pair` doesn't find the other machine:** both must run it within 5 minutes on the same LAN, with mDNS allowed
   (on Windows the network must be Private). `discover` shows what this machine sees.
 - **"doesn't answer" / timeout:** the peer sleeps, is off, left the LAN, or its firewall drops this machine's address.
-  A running job keeps a peer awake, but between jobs it may sleep or hibernate (doctor warns). Ask the owner to wake
+  A running job keeps a macOS or Windows peer awake (not a Linux one), but between jobs it may sleep or hibernate (doctor warns). Ask the owner to wake
   it; don't change its power settings.
 - **"Permission denied (publickey)":** this machine's address is outside the key's `from=` (and the firewall), which
   fail closed. The owner reruns the setup script on the peer with the new address, or a network if this machine moves
@@ -24,4 +24,10 @@ Part of the agent-bridge skill ([../SKILL.md](../SKILL.md)); its Rules apply thr
   date from here.
 - **It hangs on Windows:** you're inside an SSH session to that machine; Windows ssh can't connect out from there. The
   Windows client refuses with one line; run it from a normal session, or from the other machine as a job.
-- Every call has a timeout and one retry for connection failures; a command that never ran is safe to repeat.
+- Calls have a timeout and one retry for connection failures (a foreground `job`, `run`, `logs --follow` and a `wait`
+  without `--timeout` run as long as the work does); a command that never ran is safe to repeat.
+- **"rejected message ..." / "refused id=..."**: a message that isn't one, or is from or for the wrong machine, was set
+  aside (`rejected/` here, `refused/` on its sender's machine) with the reason. Report it to the owner; never try to
+  re-send it in another shape.
+- **"this repository tracks files under .claude/agent-bridge/"**: the mailbox never comes from a repository. Don't
+  remove or untrack anything yourself: tell the owner.

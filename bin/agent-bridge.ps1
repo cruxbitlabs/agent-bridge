@@ -134,7 +134,7 @@ if ($Command -in 'discover', 'pair', 'unpair', 'advertise', 'fleet', 'lookup') {
 if (-not $OnWindows) { & chmod 700 $Tmp 2>$null }
 $Here = "$(git rev-parse --show-toplevel 2>$null)"
 if ($LASTEXITCODE -or -not $Here) {   # ping and peers work anywhere; everything else is about a project
-    if (-not @(@($args | Select-Object -First 2) | Where-Object { $_ -in 'ping', 'peers', 'monitor', 'activity' }).Count) {
+    if (-not @(@($args | Select-Object -First 2) | Where-Object { $_ -in 'ping', 'peers', 'monitor', 'activity', 'config' }).Count) {
         if (@($args | Select-Object -First 2) -contains 'watch' -and $args -contains '--quiet') { exit 0 }   # (a plugin monitor in a folder that isn't a repo)
         Say 'run agent-bridge inside the project''s git repo'; exit 2
     }
@@ -1870,7 +1870,7 @@ try {
         'config' {
             if ($Opt.json) { $Cfg | ConvertTo-Json -Depth 8; break }
             "this machine: $Self   project: $Project   session: $Session"
-            "repo: $Main   bridge folder: $Bridge"
+            "repo: $(if ($Main) { $Main } else { '(not in a repository)' })   bridge folder: $(if ($Bridge) { $Bridge } else { '-' })"
             "plugin: $Plugin   (agent-bridge install-cli puts it on your PATH)"
             if ($CfgFiles) { "config files (later ones win): $($CfgFiles -join ' ')" } else { "config files: none (looked for $UserCfg, $Main/.agent-bridge.json, $Main/.agent-bridge.local.json)" }
             "default peer: $(if ($env:AGENT_BRIDGE_PEER) { $env:AGENT_BRIDGE_PEER } else { $Cfg.default_peer })"

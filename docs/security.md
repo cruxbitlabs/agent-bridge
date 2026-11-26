@@ -10,7 +10,8 @@ by you, the owner, at the machine concerned.
 - [Administrator rights](#administrator-rights)
 - [Configuration you didn't write](#configuration-you-didnt-write)
 - [Jobs are contained](#jobs-are-contained)
-- [Messages: a peer speaks only for itself](#messages-a-peer-speaks-only-for-itself)
+- [Messages: checked before anything reads them](#messages-checked-before-anything-reads-them)
+- [What comes back is data](#what-comes-back-is-data)
 - [What agents may and may not do](#what-agents-may-and-may-not-do)
 - [Secrets](#secrets)
 - [Fleet keys](#fleet-keys)
@@ -98,13 +99,40 @@ the installer's any-address firewall rule off.
 - Every job worktree carries an `agent-bridge-job` marker, so other cleanup tools can skip it
   (`agent-bridge is-job <path>`).
 
-## Messages: a peer speaks only for itself
+## Messages: checked before anything reads them
 
-A message that arrives must say it comes from the machine that delivered it, and be for this machine (and be JSON,
-1 MB at most, with the id it was sent under). Anything else, such as a peer speaking for a third machine, is kept in
-`.claude/agent-bridge/rejected/` with the reason in `rejected.log`, and never read, listed or folded into a task.
-Task events are checked on both machines: only the assignee's machine moves a task along, only the creator's cancels
-it.
+A message must look like one before any code prints it, lists it or folds it into a task: its id, `<machine>/<session>`
+addresses, its kind, every number and every field a reader uses are checked against one rule (`lib/msg/check.jq`
+and its PowerShell twin, which must agree: `tests/fixtures/messages`). A message that arrives must also say it comes
+from the machine that delivered it and be for this machine, 1 MB at most. Anything else is kept in
+`.claude/agent-bridge/rejected/` with the reason in `rejected.log`, and never read, listed or folded. The reason
+never quotes the message's own text.
+
+Where the rule runs matters. A message this machine **pulls** is checked by this machine's own code. A message a
+peer **pushes** is checked first by code that peer sent (the peer side travels with each command), which is there
+to tell an honest sender at once what was refused. So this machine's own client checks whatever is in its inbox
+again before it uses it, and reads a task's log line by line, leaving out what isn't a task event. That second check
+is the one a sender can't skip.
+
+What this does and doesn't give you: a message that isn't one can't stop your sessions' live delivery, break a task
+or put made-up lines in front of an agent, and a mix-up of machine names is caught. It does not make a paired
+machine unable to speak for another: a machine you paired has a shell as you on this one (see
+[below](#what-this-doesnt-protect-against)), so it can write any file here, a message "from" a third machine
+included. Task events are checked on both machines: only the assignee's machine moves a task along, only the
+creator's cancels it.
+
+**A mailbox never comes from a repository.** The mailbox is made on each machine, in the project's
+`.claude/agent-bridge/`. A repository that tracks files there could carry planted messages, tasks or counters, so
+both clients and both peer sides refuse such a mailbox and say why. (This covers a clone; a folder unpacked from an
+archive has no index to ask.)
+
+## What comes back is data
+
+Job output, `status`, a peer's answers to `ping`, `doctor` or `clean`, and the mailbox's own files are data. Numbers
+in them are checked to be plain numbers before they are used as numbers (a shell would otherwise run a command
+hidden in one), the words `ping` prints are cut to plain characters, and lines from a peer reach your terminal
+without control characters. This also holds for a machine paired with `--no-accept`, which lets nothing in: the
+machine it connects to can't use its own answers to get in.
 
 ## What agents may and may not do
 
@@ -140,7 +168,10 @@ Anyone with the key can join: treat it like a password, and `fleet init --force`
   protections above keep such a process from *finishing a pairing* or *widening the link* without you, because those
   need you at a prompt; they can't make the user account safe from itself. Read what an administrator prompt says it
   will do before you answer it, and answer only prompts for a pairing you started.
-- **A peer you paired** can run jobs as your user on that machine's copy of the project, by design. Pair only
-  machines you trust as much as the one you're at.
+- **A peer you paired** can run commands as your user on this machine, by design: jobs and `run` are whatever the
+  other side sends, and the key pairing installs is an ordinary login restricted to its addresses, with no
+  forwarding, not a key bound to one program. Such a machine can read and write what you can here, the mailbox
+  included. Pair only machines you trust as much as the one you're at. (A machine paired with `--no-accept` lets
+  nobody in.)
 - **The LAN itself.** The link is encrypted and authenticated end to end by SSH, but discovery is plain mDNS:
   anyone on the LAN can see that agent-bridge machines are there, and their names, addresses and public keys.

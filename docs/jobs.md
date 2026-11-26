@@ -76,11 +76,12 @@ detached on the peer; a done message comes to [your inbox](messages-and-tasks.md
 `back_ssh`, otherwise at your next exchange), and the plugin's monitor shows it in your session.
 
 A job runs detached from the SSH session, so a dropped link never kills it, and it keeps the peer awake while it
-runs (macOS `caffeinate`, Windows `SetThreadExecutionState`). On Windows it runs in PowerShell 7.4+; on macOS and
+runs on macOS (`caffeinate`) and Windows (`SetThreadExecutionState`); a Linux peer is not kept awake, so turn its
+suspend off or keep it on power settings that don't sleep. On Windows it runs in PowerShell 7.4+; on macOS and
 Linux in the peer's login shell (bash or zsh; `shell` in the peer config chooses).
 
 `--expect <path>` names an output the job must produce: it's deleted before the first step, and the job exits 65 if
-it isn't there at the end, so a run that fails early can never leave an old report that looks new. A plain relative
+it isn't there at the end (when a step failed, that step's code comes first), so a run that fails early can never leave an old report that looks new. A plain relative
 path is in the worktree; `@build/<path>` is in the build folder. `--task <id>` makes the job report to a
 [task](messages-and-tasks.md#tasks) (started, progress after each step, done or failed).
 
