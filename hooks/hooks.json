@@ -1,8 +1,9 @@
 {
-  "description": "agent-bridge activity journal: each session's state, tool calls (a short, redacted detail) and the first line of each prompt, for agent-bridge monitor on this machine and its peers. Until this machine has a peer, only the sessions' state. Off with \"activity\": {\"level\": \"off\"} in ~/.config/agent-bridge/peers.json.",
+  "description": "agent-bridge activity journal: each session's state, tool calls (a short, redacted detail) and the first line of each prompt, for agent-bridge monitor on this machine and its peers. Until this machine has a peer, only the sessions' state. Off with \"activity\": {\"level\": \"off\"} in ~/.config/agent-bridge/peers.json. At a session's start one more hook (not in the background) adds one line to the session when unread messages wait in the project's mailbox: their count, never their text.",
   "hooks": {
     "SessionStart": [
-      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/agent-bridge\" hook session-start --agent claude", "async": true, "timeout": 15 } ] }
+      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/agent-bridge\" hook session-start --agent claude", "async": true, "timeout": 15 } ] },
+      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/agent-bridge\" hook mail --agent claude", "timeout": 10 } ] }
     ],
     "UserPromptSubmit": [
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/agent-bridge\" hook prompt --agent claude", "async": true, "timeout": 15 } ] }

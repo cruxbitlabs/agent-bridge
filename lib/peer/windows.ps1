@@ -652,10 +652,24 @@ function Save-Rejected([string]$File, [string]$Id, [string]$From, [string]$Why) 
     [IO.File]::Move($File, "$rd/$Id.json", $true)
     [IO.File]::AppendAllText("$Bridge/rejected.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$Id`t$From`t$Why`n")
 }
+# LIVELIST, then "LIVE <name> <id>" for each agent session that is live here in this project (the activity journal's:
+# not ended, seen in the last day), so a sender learns at once when nobody by the name it wrote to is there
+function Get-LiveLines {
+    if (-not (Get-Command Get-AbjDir -ErrorAction SilentlyContinue)) { return }
+    'LIVELIST'; $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path (Get-AbjDir) 'sessions') -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        $s = try { [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json } catch { $null }
+        if ($null -eq $s -or $s.state -ceq 'ended' -or [string]$s.project -cne $ProjName) { continue }
+        $u = 0L; if (-not [long]::TryParse([string]$s.updated, [ref]$u) -or ($now - $u) -ge 86400) { continue }
+        $n = if ($s.name) { [string]$s.name } else { [string]$s.branch }; if ($n -cnotmatch '\A[A-Za-z0-9._/-]+\z') { $n = '-' }
+        if ([string]$s.session -cmatch '\A[A-Za-z0-9._-]+\z') { "LIVE $n $($s.session)" }
+    }
+}
 function Op-Exchange {
     # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
     if (-not (Test-Repo)) { 'NOREPO'; return }
     Initialize-Bridge
+    Get-LiveLines
     foreach ($line in ((Get-Unb64 $AB_INCOMING) -split "`n")) {
         $parts = $line.Trim() -split "`t", 2
         if ($parts[0] -notmatch '^[A-Za-z0-9-]+$') { continue }

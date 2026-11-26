@@ -41,7 +41,7 @@ only.
 A job gets its own worktree and branch in the peer's clone (`.claude/worktrees/bridge-<origin>-<job>`) and its own
 build folder, so jobs from different machines and the owner's checkout never interfere. The runner
 (`lib/job/runner.sh`, `runner.ps1`) starts detached from the SSH session (on Windows through WMI, outside the
-session), keeps the machine awake (macOS and Windows), runs each step with its own log and exit code, adds a one-line summary
+session), keeps the machine awake, runs each step with its own log and exit code, adds a one-line summary
 (`lib/job/summary.awk`, `summary.ps1`) and a metrics line, honors `max_jobs` with a machine-wide queue, and posts a
 done message when it's a background job. See [Jobs](jobs.md).
 
@@ -95,10 +95,11 @@ November 2026):
 | Path | Anthropic's servers; the transcript is stored there while connected | Machine to machine over SSH; nothing leaves the LAN |
 | Who can use it | Pro, Max, Ultra, Team, Enterprise; not API keys, Bedrock, Vertex, Foundry, ZDR or HIPAA | Anyone: it doesn't touch the model provider |
 | Whose sessions | Your own account's, Claude Code only | Any paired machines; Claude Code, Codex, Gemini, Grok |
-| Addressing | A live session by name, listed as busy, idle or offline | `<machine>/<session>` or `any`, within one project |
+| Addressing | A live session by name, listed as busy, idle or offline | A session by name or id, or `any`, within one project; `sessions` lists who is live (working, waiting for approval, idle), for every agent CLI |
 | Receiver offline | Queued until that machine reconnects | Kept on disk in the outbox; goes with the next exchange |
 | Content | Plain text | Text, a JSON object, attachments with checksums, threads, priority, a due time |
-| Receipts | None documented across machines | Delivered, queued or refused, and a read receipt for requests and new tasks |
+| Receipts | None documented across machines | Queued, delivered or refused; shown to a session; read |
+| "Tell me when it's idle" | On the same machine only | Across machines (`wait-idle`) |
 | Tracked work | None | Tasks with a state both machines agree on; jobs report into them |
 | Receiver's control | Accept, hold for the owner, or refuse; limits on bursts | Everything a paired machine sends arrives, after the one check of what a message is |
 | The owner's view | Phone and web: read, answer, approve permission prompts | `monitor` in a terminal: every machine, session, job and event |

@@ -58,6 +58,9 @@
     task reassign <task> --to <session>; task ls [--mine|--theirs] [--state S] [--all] [--json]; task show <task>
     task wait <task> [--state S] [--timeout S]; job ... --task <task> (the job reports started, progress, done/failed)
   Seeing what every machine and agent does (the activity journal: lib/activity)
+    sessions [<peer>] [--all] [--json]        the agent sessions that are live on every machine (or one), in this
+                                              project: <machine>/<name>, id, CLI, state (the name or id is msg's <to>)
+    wait-idle <session> [--timeout S]         wait until that session is idle or has ended (0; 1 none; 124 timed out)
     monitor [<peer>] [--once] [--json] [--events] [--interval S]   every machine at once: machines, agent sessions,
                                               who is connected where, jobs, the latest events (works outside a repo)
     install-cli [--dry-run|--uninstall|--status]   put agent-bridge on your PATH, kept on the plugin's current folder
@@ -134,7 +137,7 @@ if ($Command -in 'discover', 'pair', 'unpair', 'advertise', 'fleet', 'lookup') {
 if (-not $OnWindows) { & chmod 700 $Tmp 2>$null }
 $Here = "$(git rev-parse --show-toplevel 2>$null)"
 if ($LASTEXITCODE -or -not $Here) {   # ping and peers work anywhere; everything else is about a project
-    if (-not @(@($args | Select-Object -First 2) | Where-Object { $_ -in 'ping', 'peers', 'monitor', 'activity', 'config' }).Count) {
+    if (-not @(@($args | Select-Object -First 2) | Where-Object { $_ -in 'ping', 'peers', 'monitor', 'sessions', 'wait-idle', 'activity', 'config' }).Count) {
         if (@($args | Select-Object -First 2) -contains 'watch' -and $args -contains '--quiet') { exit 0 }   # (a plugin monitor in a folder that isn't a repo)
         Say 'run agent-bridge inside the project''s git repo'; exit 2
     }
@@ -456,6 +459,28 @@ function Get-MsgText([string]$Arg) {
     if ($Arg -ceq '-') { $in = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)); return ($in.ReadToEnd() -replace "`r`n", "`n").TrimEnd("`n") }
     $Arg
 }
+# --- Which session a message is for ---
+# A session is <machine>/<name>: the name is AGENT_BRIDGE_SESSION, else the branch; it also has an id when the agent CLI
+# gives one (Claude Code: CLAUDE_CODE_SESSION_ID). Get-LiveSessions: the agent sessions that are live on this machine in
+# this project (the activity journal's: not ended, seen in the last day).
+$MyId = ([string]$env:CLAUDE_CODE_SESSION_ID) -replace '[^A-Za-z0-9._-]', '-'; if ($MyId.Length -gt 80) { $MyId = $MyId.Substring(0, 80) }
+function Get-LiveSessions {
+    $jb = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }   # (lib/activity/journal.ps1's folder)
+    $d = Join-Path (Join-Path $jb 'activity') 'sessions'; $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $proj = if ($Main) { Split-Path -Leaf $Main } else { '' }
+    foreach ($f in @(Get-ChildItem -LiteralPath $d -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        $s = try { [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json } catch { $null }
+        if ($null -eq $s -or $s.state -ceq 'ended' -or [string]$s.project -cne $proj) { continue }
+        $u = 0L; if (-not [long]::TryParse([string]$s.updated, [ref]$u) -or ($now - $u) -ge 86400) { continue }
+        [pscustomobject]@{ name = $(if ($s.name) { [string]$s.name } elseif ($s.branch) { [string]$s.branch } else { '-' }); id = [string]$s.session }
+    }
+}
+# $true when this session should be shown the message: it is for "any", for this session's name or id, or for a session
+# that isn't live here (mail for a branch nobody is on must not go unseen)
+function Test-ForThisSession($m) {
+    $to = [string]$m.to; $i = $to.IndexOf('/'); $to = if ($i -ge 0) { $to.Substring($i + 1) } else { '' }
+    if (-not $to -or $to -ceq 'any' -or $to -ceq $Session -or ($MyId -and $to -ceq $MyId)) { return $true }
+    -not @(Get-LiveSessions | Where-Object { $_.name -ceq $to -or $_.id -ceq $to }).Count
+}
 function Assert-MsgId([string]$Id) { if ($Id -cnotmatch '\A[A-Za-z0-9-]{1,128}\z') { Stop-Usage "a message id is letters, digits and dashes: '$Id'" } }
 # A message found on this machine, ready to show: one still in the inbox is checked first
 function Get-VettedMsg([string]$Id) {
@@ -626,7 +651,7 @@ function New-MsgJson([string]$Id, [string]$Kind, [string]$To, [string]$Body, [st
     $thread = $X.Thread
     if (-not $thread -and $ReplyTo) { $rf = Find-Msg $ReplyTo; if ($rf) { $rm = Read-Msg $rf; $thread = if ($rm.thread) { [string]$rm.thread } else { [string]$rm.id } } }
     if (-not $thread) { $thread = if ($ReplyTo) { $ReplyTo } else { $Id } }
-    $m = [ordered]@{ protocol = 'agent-bridge/2'; id = $Id; from = "$Self/$Session"; from_host = [Environment]::MachineName; to = $To; kind = $Kind
+    $m = [ordered]@{ protocol = 'agent-bridge/3'; id = $Id; from = "$Self/$Session"; from_host = [Environment]::MachineName; to = $To; kind = $Kind
         reply_to = $(if ($ReplyTo) { $ReplyTo } else { $null }); thread = $thread; seq = (Get-NextSeq); priority = $(if ($Opt.priority) { $Opt.priority } else { 'normal' })
         created_at = (Get-Date -Format o); created_epoch = $(if ($X.Epoch) { [long]$X.Epoch } else { [DateTimeOffset]::Now.ToUnixTimeSeconds() }); subject = $subject; body = $Body; refs = $refs }
     if ($Opt.due) { $m.due_at = $Opt.due }
@@ -644,7 +669,7 @@ function Invoke-Exchange([switch]$Quiet) {
     # offers those messages again, and they are dropped here by id), 3 when the peer has no clone of this project
     # (nothing can be delivered there yet). $script:ExRefused: this machine's messages the peer wouldn't take.
     Initialize-LocalBridge
-    $script:ExGot = @(); $script:ExRefused = @(); $script:ExNoRepo = $false
+    $script:ExGot = @(); $script:ExRefused = @(); $script:ExNoRepo = $false; $script:ExLive = $null   # ExLive: the peer's live sessions, when it listed them
     $ob = "$Bridge/outbox/$Peer"; if (-not (Test-Path -LiteralPath $ob)) { [void](New-Item -ItemType Directory -Force $ob) }
     $lines = foreach ($f in @(Get-ChildItem -LiteralPath $ob -Filter '*.json' -File -ErrorAction SilentlyContinue)) { "$($f.BaseName)`t" + (B64File $f.FullName) }
     $r = Invoke-PeerOp exchange ([ordered]@{ AB_INCOMING = (B64 ((@($lines) -join "`n") + "`n")); AB_MSG_DEFS = $MsgDefs }) 60 -Capture -Quiet:$Quiet
@@ -653,6 +678,8 @@ function Invoke-Exchange([switch]$Quiet) {
     foreach ($line in ($r.Out -split "`n")) {
         $line = $line.TrimEnd()
         if ($line -ceq 'NOREPO') { $script:ExNoRepo = $true }
+        elseif ($line -ceq 'LIVELIST') { $script:ExLive = @() }
+        elseif ($line -cmatch '\ALIVE ([A-Za-z0-9._/-]+) ([A-Za-z0-9._-]+)\z') { $script:ExLive = @($script:ExLive) + [pscustomobject]@{ name = $Matches[1]; id = $Matches[2] } }
         elseif ($line -match '^REJECTED ([A-Za-z0-9-]+) (.*)$') { $rid = $Matches[1]; $rwhy = $Matches[2]; Save-Refused $rid $Peer $rwhy }
         elseif ($line -match '^ACK ([A-Za-z0-9-]+)$') { $id = $Matches[1]; if (Test-Path -LiteralPath "$ob/$id.json") { [IO.File]::Move("$ob/$id.json", "$Bridge/sent/$id.json", $true) } }
         elseif ($line -match '^MSG ([A-Za-z0-9-]+) (\S*)$') {
@@ -730,7 +757,13 @@ function Send-Msg([string]$Kind, [string]$To, [string]$Text, [string]$ReplyTo, [
     $r = Invoke-Exchange -Quiet
     if ($r.Code -eq 0) {
         if ($script:ExRefused -contains $id) { Say "$Peer wouldn't take ${id}: $($script:ExRefusedWhy). It is in $Bridge/refused/, not sent."; return 2 }
-        Say "delivered $id ($Kind to $To)."; Write-Pulled; Import-Received; return 0
+        Say "delivered $id ($Kind to $To)."; Write-Pulled; Import-Received
+        # Nobody by that name is live there right now: it waits in the inbox, and the sender should know
+        $ts = $To.Substring($To.IndexOf('/') + 1)
+        if ($null -ne $script:ExLive -and $ts -cne 'any' -and $Kind -ne 'ack' -and -not @($script:ExLive | Where-Object { $_.name -ceq $ts -or $_.id -ceq $ts }).Count) {
+            Say "note: no agent session '$ts' is live on $Peer right now (agent-bridge sessions $Peer): the message waits in its inbox."
+        }
+        return 0
     }
     if ($r.Code -eq 3) { Say "queued ${id}: $Peer has no clone of '$Project' yet. It goes once there is one."; return 75 }
     Say "queued ${id}: $(if ($r.Reason) { $r.Reason } else { "exit $($r.Code)" }). It goes with the next msg, exchange, watch or wait-reply."
@@ -763,7 +796,10 @@ function Import-ReceivedLocked {
         $why = try { if ($f.Length -gt 1MB) { 'larger than 1 MB' } else { Get-AbMsgReason $raw $f.BaseName '' $Self } } catch { 'not JSON' }
         if ($why -ne 'ok') { try { Save-Rejected $f.FullName $f.BaseName '(found in the inbox)' $why } catch { }; continue }
         $m = try { Read-Msg $f.FullName } catch { continue }
-        if ($m.kind -ceq 'ack') { [void](New-Item -ItemType Directory -Force "$Bridge/acked"); [IO.File]::WriteAllText("$Bridge/acked/$($m.reply_to)", '') }
+        if ($m.kind -ceq 'ack') {   # a "shown" receipt is kept apart from a "read" one
+            if ($m.data.state -ceq 'shown') { [void](New-Item -ItemType Directory -Force "$Bridge/shown"); [IO.File]::WriteAllText("$Bridge/shown/$($m.reply_to)", (Remove-Ctl ([string]$(if ($m.data.session -is [string]) { $m.data.session } else { $m.from }) -split "`n")[0]) + "`n") }
+            else { [void](New-Item -ItemType Directory -Force "$Bridge/acked"); [IO.File]::WriteAllText("$Bridge/acked/$($m.reply_to)", '') }
+        }
         elseif ($m.kind -ceq 'task') {
             try { Add-HistoryFromMsg $m } catch { }
             # A task event JSON can't hold (Read-Msg is lenient, JsonNode isn't) is set aside, not left to stop every ingest
@@ -784,21 +820,30 @@ function Add-TaskEvent([string]$Task, [string]$Json) {
     if ((Test-Path -LiteralPath $f) -and ([IO.File]::ReadAllText($f)).Contains("`"id`":`"$id`"")) { return }
     [IO.File]::AppendAllText($f, "$line`n")
 }
-# A read receipt for a request or a new task, queued for the sender's machine (it goes with the next exchange)
-function Send-ReadAck([string]$Path) {
+# Receipts for a request or a new task, queued for the sender's machine (they go with the next exchange): "read" when
+# read or a task show does it, and "shown" when a session's monitor (watch --quiet or --mine) printed it into a live
+# session, with that session's name. "shown" only answers a message written as agent-bridge/3: an older sender takes
+# every receipt for "read".
+function Send-Ack([string]$Path, [string]$State) {
     $m = Read-Msg $Path
-    if (-not ($m.kind -eq 'request' -or ($m.kind -eq 'task' -and $m.data.event -eq 'created'))) { return }
-    if ([string]$m.id -notmatch '^[A-Za-z0-9-]+$' -or (([string]$m.to -split '/')[0]) -ne $Self) { return }
+    if (-not ($m.kind -ceq 'request' -or ($m.kind -ceq 'task' -and $m.data.event -ceq 'created'))) { return }
+    if ([string]$m.id -notmatch '^[A-Za-z0-9-]+$' -or (([string]$m.to -split '/')[0]) -cne $Self) { return }
+    if ($State -eq 'shown' -and [string]$m.protocol -cne 'agent-bridge/3') { return }
     $mach = ([string]$m.from -split '/')[0]
-    if ((Test-Path -LiteralPath "$Bridge/acks-sent/$($m.id)") -or -not $Peers.Contains($mach)) { return }
-    [void](New-Item -ItemType Directory -Force "$Bridge/acks-sent"); [IO.File]::WriteAllText("$Bridge/acks-sent/$($m.id)", '')
+    $mark = "$Bridge/acks-sent/$(if ($State -eq 'shown') { 'shown-' })$($m.id)"
+    if ((Test-Path -LiteralPath $mark) -or -not $Peers.Contains($mach)) { return }
+    if ($State -eq 'shown' -and (Test-Path -LiteralPath "$Bridge/acks-sent/$($m.id)")) { return }   # (read already: "shown" would be old news)
+    [void](New-Item -ItemType Directory -Force "$Bridge/acks-sent"); [IO.File]::WriteAllText($mark, '')
     $saved = $script:Peer; $script:Peer = $mach
     $ob = "$Bridge/outbox/$mach"; [void](New-Item -ItemType Directory -Force $ob)
     $aid = New-MsgId
     $oldAtt = $script:MsgAtt; $script:MsgAtt = @()
-    Write-Atomic "$ob/$aid.json" (New-MsgJson $aid 'ack' ([string]$m.from) 'read' ([string]$m.id) @{ Subject = "read: $($m.subject)"; Data = $null })
+    $subj = [string]$m.subject; if ($subj.Length -gt 100) { $subj = $subj.Substring(0, 100) }
+    $data = if ($State -eq 'shown') { [ordered]@{ state = 'shown'; session = "$Self/$Session" } } else { $null }
+    Write-Atomic "$ob/$aid.json" (New-MsgJson $aid 'ack' ([string]$m.from) $State ([string]$m.id) @{ Subject = "${State}: $subj"; Data = $data })
     $script:MsgAtt = $oldAtt; $script:Peer = $saved
 }
+function Send-ReadAck([string]$Path) { Send-Ack $Path 'read' }
 
 # A task's state, folded from its events: "created" first, then by time, sequence and id (as lib's jq fold in the bash
 # client). Only the assignee's machine may accept, decline, start, report progress, block, finish or fail it; only the
@@ -1185,13 +1230,13 @@ try {
             $script:LoadNoRepo = $true; Select-Peer
             $rc = (Invoke-PeerOp activity ([ordered]@{ AB_SINCE = [string]$Opt.since }) 30).Code
         }
-        'monitor' {
+        { $_ -in 'monitor', 'sessions', 'wait-idle' } {
             # Every machine at once: this one (its journal, read here) and every peer (or the one named). The first
             # look covers the last hour; then only what's new is fetched. Default: the terminal view, redrawn every
             # --interval seconds (q quits); --once draws it once, --json prints the model, --events one line per event.
             $interval = if ([int]$Opt.interval -ne 15) { [int]$Opt.interval } else { 5 }
-            if (-not $Peer -and $Pos.Count) { if (-not $Peers.Contains([string]$Pos[0])) { Stop-Usage "no peer '$($Pos[0])' in the config (peers: $(@($Peers.Keys) -join ','))" }; $Peer = [string]$Pos[0] }   # monitor <peer>
-            $names = if ($Peer -and $Peer -ne 'auto') { @($Peer) } else { @($Peers.Keys) }
+            if ($Command -ne 'wait-idle' -and -not $Peer -and $Pos.Count) { if (-not $Peers.Contains([string]$Pos[0])) { Stop-Usage "no peer '$($Pos[0])' in the config (peers: $(@($Peers.Keys) -join ','))" }; $Peer = [string]$Pos[0] }   # monitor <peer>
+            $names = if ($Peer -and $Peer -ne 'auto') { @($Peer) } elseif ($Command -eq 'wait-idle') { @() } else { @($Peers.Keys) }
             $since = @{}; $evs = @{}; $start = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
             foreach ($n in @('local') + $names) { $since[$n] = $start - 3600; $evs[$n] = [ordered]@{} }
             $me = (Get-Process -Id $PID).Path
@@ -1224,6 +1269,47 @@ try {
                     [pscustomobject]$o
                 }
                 Get-MonModel @($machines)
+            }
+            $age = { param($s) if ($s -lt 60) { "${s}s" } elseif ($s -lt 3600) { "$([Math]::Floor($s / 60))m" } elseif ($s -lt 86400) { "$([Math]::Floor($s / 3600))h" } else { "$([Math]::Floor($s / 86400))d" } }
+            if ($Command -eq 'sessions') {
+                # The live agent sessions (not ended), in this project unless --all or outside a repository. The first
+                # column (or the id) is what msg and task new --to take.
+                # (a project is its clone's folder on each machine: this one's here, the peer's "repo" there)
+                $M = & $fetch; $proj = if ($Opt.all -or -not $Main) { '' } else { Split-Path -Leaf $Main }; $projOf = @{}
+                if ($proj) { $projOf[$Self] = $proj; foreach ($n in $names) { $r = ([string](Get-PeerMap $n).Repo).TrimEnd('/', '\'); if ($r) { $projOf[$n] = ($r -split '[/\\]')[-1] } } }
+                $ss = @($M.sessions | Where-Object { $_.state -cne 'ended' -and (-not $proj -or [string]$_.project -ceq [string]$projOf[[string]$_.machine]) })
+                if ($Opt.json) { ConvertTo-Json -InputObject $ss -Depth 6; break }
+                if (-not $ss.Count) { "No live agent sessions$(if ($proj) { " in $proj" }) (they show up once the agent-bridge hooks run in them)." }
+                $nowS = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                foreach ($s in $ss) {
+                    $nm = if ($s.name) { $s.name } elseif ($s.branch) { $s.branch } else { '-' }
+                    Remove-Ctl "$($s.machine)/$nm  id=$($s.session)  $($s.agent)  $(if ($s.project) { $s.project } else { '-' })  $($s.state)$(if ($s.state -ceq 'waiting' -and $s.detail) { " ($($s.detail))" })  $(& $age ([Math]::Max(0, $nowS - [long]$s.updated)))"
+                }
+                foreach ($mc in @($M.machines | Where-Object { -not $_.up })) { Remove-Ctl "$($mc.name) down: $($mc.reason)" }
+                break
+            }
+            if ($Command -eq 'wait-idle') {
+                # Until that session is idle or has ended. Its state is the agent CLI's own (the activity hooks): a CLI
+                # whose hooks never say "idle" (Codex, Gemini) is taken as idle once it has done nothing for --interval x 6 seconds.
+                $t = if ($Pos.Count) { [string]$Pos[0] } else { '' }
+                if ($t -cnotmatch '\A[A-Za-z0-9._/-]+\z') { Stop-Usage "wait-idle <session> [--timeout S]   (a session's name or id: agent-bridge sessions)" }
+                $mn = if ($Peer) { $Peer } else { $Self }; $wstart = Get-Date; $said = ''; $rc = $null
+                while ($null -eq $rc) {
+                    $M = & $fetch; $nowS = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                    $mc = @($M.machines | Where-Object { $_.name -ceq $mn })[0]
+                    if ($Peer -and (-not $mc -or -not $mc.up)) { if ($said -ne 'down') { Remove-Ctl "link down: ${mn}: $(if ($mc) { $mc.reason } else { 'no answer' })" }; $said = 'down' }
+                    else {
+                        $ss = @($M.sessions | Where-Object { $_.machine -ceq $mn -and ($(if ($_.name) { [string]$_.name } else { [string]$_.branch }) -ceq $t -or [string]$_.session -ceq $t) })
+                        if (-not $ss.Count) { Say "no live session '$t' on $mn (agent-bridge sessions$(if ($Peer) { " $Peer" }))"; $rc = 1; break }
+                        $busy = @($ss | Where-Object { $_.state -ceq 'working' -and ($_.agent -cin 'claude', 'grok' -or ($nowS - [long]$_.updated) -lt ($interval * 6)) }).Count
+                        $waiting = @($ss | Where-Object { $_.state -ceq 'waiting' })
+                        if (($busy + $waiting.Count) -eq 0) { "idle: $mn/$t"; $rc = 0; break }
+                        if ($waiting.Count -and $said -ne 'waiting') { Remove-Ctl "waiting: $mn/$t needs its owner there: $($waiting[0].detail)"; $said = 'waiting' }
+                    }
+                    if ($Opt.timeout -gt 0 -and ((Get-Date) - $wstart).TotalSeconds -ge $Opt.timeout) { Say "$mn/$t is still at work after $($Opt.timeout)s."; $rc = 124; break }
+                    Start-Sleep -Seconds $interval
+                }
+                break
             }
             if ($Opt.json) { ConvertTo-Json -InputObject (& $fetch) -Depth 8; break }
             if ($Opt.events) {   # one line per new event, and per link change; for Monitor
@@ -1705,6 +1791,12 @@ try {
             Assert-MsgId $Pos[0]; Initialize-LocalBridge
             $f = Get-VettedMsg $Pos[0]
             Show-Msg $f
+            # one of this machine's own: how far it got
+            if ($f -like "$Bridge/outbox/*") { 'state: queued (not delivered yet)' }
+            elseif ($f -like "$Bridge/sent/*") {
+                Import-Received
+                "state: delivered$(if (Test-Path -LiteralPath "$Bridge/shown/$($Pos[0])") { ", shown to $(([IO.File]::ReadAllLines("$Bridge/shown/$($Pos[0])") | Select-Object -First 1))" })$(if (Test-Path -LiteralPath "$Bridge/acked/$($Pos[0])") { ', read' })"
+            }
             if ($f -like "$Bridge/inbox/*") { Set-Read $Pos[0] }
             if ($f -like "$Bridge/inbox/*" -or $f -like "$Bridge/archive/*") { Send-ReadAck $f }
             if ($Opt.out) {   # its attachments, each checked against its SHA-256
@@ -1733,6 +1825,8 @@ try {
             if ($Opt.quiet -and (Test-BridgeTracked)) { "agent-bridge: $BridgeTracked"; break }   # one line for the session, then nothing
             Initialize-LocalBridge
             $start = Get-Date; $last = [datetime]::MinValue; $seen = @{}; $inboxSig = '?'
+            # The plugin's monitor (and watch --mine) shows a session its own mail; watch by hand, or --all, shows everything
+            $mine = ($Opt.quiet -or $Opt.mine) -and -not $Opt.all
             if ($Opt.new) { foreach ($f in Get-InboxFiles) { $seen[$f.BaseName] = 1 } }
             $foldLog = "$Bridge/folded.log"; $foldAt = if (Test-Path -LiteralPath $foldLog) { @([IO.File]::ReadAllLines($foldLog)).Count } else { 0 }
             $rejLog = "$Bridge/rejected.log"; $rejAt = if (Test-Path -LiteralPath $rejLog) { @([IO.File]::ReadAllLines($rejLog)).Count } else { 0 }
@@ -1742,6 +1836,8 @@ try {
             while ($true) {
                 if (((Get-Date) - $last).TotalSeconds -ge $Opt.interval) {
                     $last = Get-Date
+                    # (the session's name is its branch unless AGENT_BRIDGE_SESSION says otherwise: it may have changed)
+                    if ($mine -and -not $env:AGENT_BRIDGE_SESSION) { $b = "$(git -C $Here branch --show-current 2>$null)"; if ($b) { $script:Session = $b -replace '[^A-Za-z0-9._/-]', '-' } }
                     Get-LinkChanges (Invoke-ExchangeAll -Throttle ([Math]::Max(1, [int]$Opt.interval - 1)))
                     # A peer with no clone of this project has no mailbox to reach: said once, and never by the plugin's monitor
                     $nb = $script:ExNoBox -join ' '
@@ -1753,7 +1849,11 @@ try {
                     if ($seen.ContainsKey($f.BaseName) -or (Test-Read $f.BaseName)) { continue }
                     $seen[$f.BaseName] = 1
                     if (-not (Test-InboxFile $f)) { continue }   # (not a message for this machine: a "rejected" line below says so)
-                    try { Format-Event (Read-Msg $f.FullName) } catch { "unreadable id=$($f.BaseName)" }; $found = $true
+                    $wm = try { Read-Msg $f.FullName } catch { $null }
+                    if ($null -eq $wm) { "unreadable id=$($f.BaseName)"; $found = $true; continue }
+                    if ($mine -and -not (Test-ForThisSession $wm)) { continue }   # (for another session that is live here)
+                    try { Format-Event $wm } catch { "unreadable id=$($f.BaseName)" }; $found = $true
+                    if ($mine) { try { Send-Ack $f.FullName 'shown' } catch { } }
                 }
                 # Folding (receipts, task events, the job history) only when the inbox holds other files than at the last
                 # look: an idle watch reads nothing
@@ -1765,7 +1865,7 @@ try {
                     for ($i = $foldAt; $i -lt $fl.Count; $i++) {
                         $id = $fl[$i]; if ($seen.ContainsKey($id)) { continue }; $seen[$id] = 1
                         $af = "$Bridge/archive/$id.json"
-                        if (Test-Path -LiteralPath $af) { try { $m = Read-Msg $af; if ($m.kind -ne 'ack') { Format-Event $m; $found = $true } } catch { } }
+                        if (Test-Path -LiteralPath $af) { try { $m = Read-Msg $af; if ($m.kind -ne 'ack' -and (-not $mine -or (Test-ForThisSession $m))) { Format-Event $m; $found = $true; if ($mine) { Send-Ack $af 'shown' } } } catch { } }
                     }
                     $foldAt = $fl.Count
                 }

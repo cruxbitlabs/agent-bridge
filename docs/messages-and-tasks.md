@@ -11,6 +11,7 @@ In Claude Code, `/agent-bridge:handoff` hands a piece of work to the agent on an
 
 - [Messages](#messages)
 - [Tasks](#tasks)
+- [Sessions: who is there, and whose mail it is](#sessions-who-is-there-and-whose-mail-it-is)
 - [Live delivery](#live-delivery)
 - [Saying what you're doing: status](#saying-what-youre-doing-status)
 - [Where it's kept](#where-its-kept)
@@ -28,7 +29,8 @@ agent-bridge read <id>
 agent-bridge archive --all                                                     # file away what's been read
 ```
 
-The address is a **session** on the peer: an agent's branch name (or `AGENT_BRIDGE_SESSION`), or `any`. `msg`
+The address is a **session** on the peer: its name (the agent's branch, or `AGENT_BRIDGE_SESSION`), its id, or
+`any` ([Sessions](#sessions-who-is-there-and-whose-mail-it-is)). `msg`
 prints the message's id; `reply` answers one; `wait-reply` waits for the answer (`--kind done` for the final one).
 Kinds: `note` (information), `request` (please do this: exact steps and what done means), `reply` (accepted or
 declined), `status` (progress), `done` (finished: what, where, exit codes). A background job sends a `done` by
@@ -102,6 +104,40 @@ by itself: started, progress after each step, done or failed with its exit code,
 The two machines' clocks needn't agree: each event is stamped after everything its writer already held for the
 task, so a cancel sent after seeing "done" can't undo it. Two events that cross on the way (a cancel and a done sent
 at the same moment) are ordered by the clocks; whichever comes first, both machines end with the same state.
+
+## Sessions: who is there, and whose mail it is
+
+```
+agent-bridge sessions            # the agent sessions that are live on every machine, in this project
+agent-bridge sessions buildbox   # on one machine;  --all: every project;  --json: as data
+```
+
+```
+laptop/feat-login  id=7c1e...  claude  app  working  12s
+buildbox/main      id=03af...  claude  app  idle  4m
+buildbox/reviewer  id=9b20...  codex   app  waiting (Codex needs your approval)  1m
+```
+
+A session is `<machine>/<name>`. The name is its branch, or what `AGENT_BRIDGE_SESSION` says; the id is the agent
+CLI's own for the session. Either one, or `any`, is what `msg`, `task new --to` and `task reassign --to` take. The
+list comes from the activity journal's hooks ([Monitor](monitor.md)), so a session shows up once those run in it.
+
+- **The sender is told when nobody is there.** After delivering to a name or an id, `msg` says so when no live
+  session on the peer has it: `note: no agent session 'reviewer' is live on buildbox right now`. The message waits
+  in the inbox there.
+- **A session's monitor shows it its own mail:** what is for its name, for its id, or for `any`, and what is for a
+  session that isn't live on that machine (mail for a branch nobody is on must not go unseen). Mail for another
+  live session is left to that session. `watch --mine` does the same by hand; plain `watch` and `watch --all` show
+  everything, and so does `inbox`.
+- **How far a request got.** `read <id>` on a message you sent ends with its state: `queued`, `delivered`,
+  `shown to buildbox/reviewer` (a session's monitor printed it into that session), `read`. "Shown" is reported for
+  requests and new tasks, between machines that both run this version or a later one.
+- **When the other agent is done.** `agent-bridge buildbox wait-idle reviewer --timeout 600` returns when that
+  session is idle or has ended (0), says once when it is waiting for its owner's approval, and exits 1 when no such
+  session is live, 124 at the timeout. Without a peer it watches a session on this machine. Claude Code and Grok
+  say when they go idle; a CLI that doesn't is taken as idle after it has done nothing for half a minute.
+- **At a session's start,** Claude Code is told in one line how many unread messages wait in the project's mailbox
+  (the count, never their text), so mail that came while no session was open isn't missed.
 
 ## Live delivery
 

@@ -52,7 +52,11 @@ One UTF-8 JSON file, `<id>.json`, written atomically (a temp file, then a rename
   `AGENT_BRIDGE_SESSION`; `any` means whoever is there.
 - `kind`: one of the five below. `reply_to`: the id this answers, or null.
 - `refs`: optional `job`, `branch`; a `done` from a background job also has `log`, `exit` and `peer`.
-- `protocol` is informational: nothing reads it (a background job's `done` still says `agent-bridge/1`).
+- `protocol`: this version writes `agent-bridge/3`, which says one thing to a receiver: "shown" receipts are
+  understood. Nothing else reads it (a background job's `done` still says `agent-bridge/1`, its task events `/2`).
+- The session part of `to` is a name (a branch, or `AGENT_BRIDGE_SESSION`), a session's id, or `any`. With the
+  exchange a peer lists its live sessions (`LIVELIST`, then `LIVE <name> <id>` lines), so the sender can say when
+  nobody has that name; a session's monitor leaves mail for another session that is live there to that session.
 
 **What a message must look like** is one rule, `lib/msg/check.jq` (and `lib/msg/check.ps1`, which gives the same
 answers: `tests/fixtures/messages`). In short: `id`, `reply_to`, `task` are ids (letters, digits, dashes); `from` and
@@ -81,7 +85,7 @@ Version 2 adds optional fields (a v1 reader ignores them; a v2 reader treats the
 | `status` | Progress on a request. | More of the same, then `done`. |
 | `done` | Finished: summary, branch to fetch, exit codes. Background jobs post one automatically. | The asker fetches and reviews. |
 | `task` | One event of a task (`data.event`, below). | Folded into the task by both machines. |
-| `ack` | A read receipt: `reply_to` is the request (or new task) that was read. Sent once by `read`, and by `task show`, `accept` or `decline` for a new task. | Nothing. |
+| `ack` | A receipt: `reply_to` is the request (or new task) it is about. "Read": sent once by `read`, and by a `task` command for a new task. "Shown" (`data.state: "shown"`, `data.session`): sent once when a session's monitor printed it into that session, and only for a message written as `agent-bridge/3` (an older sender takes every receipt for "read"). | Nothing. |
 
 ## Tasks
 

@@ -21,6 +21,7 @@
 # 6b-6d. a peer speaks only for itself; what a peer answers is data; a mailbox never comes from a repository
 # 9. messages and tasks; 9b. the mailbox's rule (tests/fixtures/messages), refusals, damaged files, two pulls of one
 #    message, a peer without the project, the link per peer, task stamps, message text from stdin or a file
+# 9c. sessions: who is live, mail for one session, shown and read, the unread-mail line, wait-idle
 # 10. monitoring and delegation; 11. the activity journal; 12. install-cli and integrate
 # Nothing is written outside a temp folder: the cache and state folders (XDG_CACHE_HOME, XDG_STATE_HOME) point into
 # it. The one test on the real network (an mDNS announcement on this machine) runs only with
@@ -67,7 +68,7 @@ if [ -n "$v_plugin" ] && [ "$v_plugin" = "$v_sh" ] && [ "$v_plugin" = "$v_ps" ];
 check "plugin.json is JSON with a name" jq -e '.name == "agent-bridge"' "$root/.claude-plugin/plugin.json"
 check "marketplace.json lists the plugin" jq -e '.plugins[0].name == "agent-bridge" and .owner.name' "$root/.claude-plugin/marketplace.json"
 for f in "$root"/examples/*.json; do check "example ${f##*/} is JSON" jq -e . "$f"; done
-check "hooks.json runs the activity hook for every event, in the background" jq -e '[.hooks[][] .hooks[]] | length >= 6 and all(.async == true and (.command | test("agent-bridge\" hook ")))' "$root/hooks/hooks.json"
+check "hooks.json runs the activity hook for every event, in the background (the unread-mail line at a session's start aside)" jq -e '[.hooks[][] .hooks[]] | length >= 7 and all((.async == true or (.command | test("hook mail "))) and (.command | test("agent-bridge\" hook ")))' "$root/hooks/hooks.json"
 for f in "$root"/skills/*/SKILL.md "$root"/commands/*.md; do check "frontmatter ${f#"$root"/}" grep -q '^description: ' "$f"; done
 # A command a slash command runs must match its pre-approved rule: the peer goes in --peer, after the command
 check "slash commands name the peer with --peer, after the command" sh -c "! grep -n '\$ARGUMENTS [a-z]' '$root'/commands/*.md"
@@ -994,6 +995,67 @@ jqn() { : > "$T/jqcount/calls"; PATH="$T/jqcount:$PATH" "$AB" beta watch --new -
 c1="$(jqn 3)"; c2="$(jqn 11)"
 if [ "$c1" -gt 0 ] && [ "$c2" -le "$c1" ]; then ok "an idle watch starts no jq ($c1 calls in 3 s, $c2 in 11 s)"; else bad "an idle watch keeps starting jq: $c1 calls in 3 s, $c2 in 11 s"; fi
 "$AB" beta done idle --force > /dev/null 2>&1
+
+echo "== 9c. sessions: who is live, mail for one session, shown and read, unread mail at a session's start, wait-idle"
+sess_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
+  local L=$1 CA=$2 CB=$3 D="$T/ss-$1" hbb m1 m2 m3 m4 m5 x s1="s1-$1" s2="s2-$1"
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+  ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main ); git clone -q -b main "$D/o.git" "$D/peer" 2>/dev/null
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/peer"}}}' "$os" "$D" > "$D/a.json"
+  printf '{"self":"beta","peers":{"alpha":{"ssh":"a","os":"%s","repo":"%s/here"}}}' "$os" "$D" > "$D/b.json"
+  cl() { if [ "$1" = ps ]; then pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" "${@:2}"; else "$AB" "${@:2}"; fi; }
+  A() { ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead cl "$CA" "$@" < /dev/null ) 2>&1; }
+  # B as one of its two sessions: <name> <id> <command...>  (name "" = its branch, main)
+  Bs() { local n=$1 i=$2; shift 2; ( cd "$D/peer" && export AGENT_BRIDGE_CONFIG="$D/b.json" CLAUDE_CODE_SESSION_ID="$i"; if [ -n "$n" ]; then export AGENT_BRIDGE_SESSION="$n"; else unset AGENT_BRIDGE_SESSION; fi; cl "$CB" "$@" < /dev/null ) 2>&1; }
+  hook() { local n=$1 i=$2 e=$3; ( cd "$D/peer" && export AGENT_BRIDGE_CONFIG="$D/b.json"; if [ -n "$n" ]; then export AGENT_BRIDGE_SESSION="$n"; else unset AGENT_BRIDGE_SESSION; fi; printf '{"session_id":"%s","cwd":"%s","prompt":"do it"}' "$i" "$D/peer" | cl "$CB" hook "$e" --agent claude ) > /dev/null 2>&1; }
+  hbb="$D/peer/.claude/agent-bridge"
+  # Two sessions are live on the peer: one on the branch (main), one that calls itself "reviewer"
+  hook "" "$s1" session-start; hook reviewer "$s2" session-start; hook reviewer "$s2" prompt
+  x="$(A sessions)"
+  case $x in *"beta/main  id=$s1  claude  peer  idle"*) ok "$L: sessions lists a peer's session by its branch" ;; *) bad "$L: sessions (the branch one)"; printf '%s\n' "$x" | sed 's/^/      /' | tail -6 ;; esac
+  case $x in *"beta/reviewer  id=$s2  claude  peer  working"*) ok "$L: and one by the name it gave itself, with its state" ;; *) bad "$L: sessions (the named one)"; printf '%s\n' "$x" | sed 's/^/      /' | tail -6 ;; esac
+  expect_out "$L: sessions --json is the same as data" "\"session\": \"$s2\"" A sessions --json
+  # Mail for one session: the sender is told when nobody by that name is live there
+  m1="$(A beta msg reviewer --request "for the reviewer" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  m2="$(A beta msg main "for the branch session" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  m3="$(A beta msg any "for whoever is there" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  x="$(A beta msg nobody "for a session that isn't there")"; m4="$(printf '%s\n' "$x" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  case $x in *"note: no agent session 'nobody' is live on beta"*) ok "$L: msg says when no live session has that name" ;; *) bad "$L: no note for a name nobody has"; printf '%s\n' "$x" | sed 's/^/      /' | tail -4 ;; esac
+  x="$(A beta msg reviewer "again")"; case $x in *"note: no agent session"*) bad "$L: a note though the session is live" ;; *) ok "$L: and says nothing when one has" ;; esac
+  m5="$(A beta msg "$s1" "by its id" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  # Each session's monitor shows it its own mail, what is for anyone, and what is for a session that isn't live
+  x="$(Bs reviewer "$s2" watch --mine --once --timeout 30 | grep '^msg ')"
+  if printf '%s' "$x" | grep -q "$m1" && printf '%s' "$x" | grep -q "$m3" && printf '%s' "$x" | grep -q "$m4" && ! printf '%s' "$x" | grep -q "$m2" && ! printf '%s' "$x" | grep -q "$m5"; then
+    ok "$L: the reviewer's monitor shows its own mail, any's and an absent session's, not the other session's"
+  else bad "$L: the reviewer's monitor"; printf '%s\n' "$x" | sed 's/^/      /' | cut -c1-150; fi
+  x="$(Bs "" "$s1" watch --mine --once --timeout 30 | grep '^msg ')"
+  if printf '%s' "$x" | grep -q "$m2" && printf '%s' "$x" | grep -q "$m5" && printf '%s' "$x" | grep -q "$m3" && ! printf '%s' "$x" | grep -q "$m1"; then
+    ok "$L: the branch session's monitor shows what is for its name and for its id, not the reviewer's"
+  else bad "$L: the branch session's monitor"; printf '%s\n' "$x" | sed 's/^/      /' | cut -c1-150; fi
+  expect_out "$L: watch by hand still shows everything" "$m1" Bs "" "$s1" watch --once --timeout 30
+  # The sender sees how far a request got: delivered, shown to a session, read
+  expect_out "$L: a sent request is 'delivered' at first" "state: delivered" A read "$m1"
+  Bs reviewer "$s2" exchange > /dev/null; A exchange > /dev/null
+  expect_out "$L: then 'shown', with the session whose monitor printed it" "state: delivered, shown to beta/reviewer" A read "$m1"
+  Bs reviewer "$s2" read "$m1" > /dev/null; Bs reviewer "$s2" exchange > /dev/null; A exchange > /dev/null
+  expect_out "$L: then 'read'" "shown to beta/reviewer, read" A read "$m1"
+  # At a session's start: one line with the count of unread mail, and nothing when there is none
+  x="$(cd "$D/peer" && printf '{"cwd":"%s"}' "$D/peer" | AGENT_BRIDGE_CONFIG="$D/b.json" cl "$CB" hook mail --agent claude 2>&1)"
+  case $x in "agent-bridge: "*" unread message(s) from other machines' agents wait"*) ok "$L: the session-start line counts the unread mail" ;; *) bad "$L: hook mail printed: $x" ;; esac
+  if printf '%s' "$x" | grep -q "for the reviewer"; then bad "$L: the session-start line quotes a message"; else ok "$L: and never quotes it"; fi
+  Bs reviewer "$s2" archive --all > /dev/null
+  x="$(cd "$D/peer" && printf '{"cwd":"%s"}' "$D/peer" | AGENT_BRIDGE_CONFIG="$D/b.json" cl "$CB" hook mail --agent claude 2>&1)"
+  if [ -z "$x" ]; then ok "$L: with no unread mail it prints nothing"; else bad "$L: hook mail with an empty inbox printed: $x"; fi
+  # wait-idle: the reviewer is at work (a prompt), the branch session is idle
+  expect_out "$L: wait-idle returns at once for an idle session" "idle: beta/main" A beta wait-idle main --timeout 20
+  expect_rc "$L: it times out while the session works (124)" 124 A beta wait-idle reviewer --timeout 6
+  hook reviewer "$s2" stop
+  expect_rc "$L: and returns 0 once it has stopped" 0 A beta wait-idle "$s2" --timeout 20
+  expect_rc "$L: a session nobody has is exit 1" 1 A beta wait-idle nosuch --timeout 6
+  hook "" "$s1" session-end; hook reviewer "$s2" session-end
+}
+sess_flow sessions-bash sh sh
+if [ -n "$have_pwsh" ]; then sess_flow sessions-mixed sh ps; sess_flow sessions-pwsh ps ps; fi
 
 echo "== 10. monitoring and delegation"
 deleg_flow() { # <label> <client: sh|ps>

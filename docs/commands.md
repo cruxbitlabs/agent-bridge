@@ -58,10 +58,10 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `reply <id> ("<text>" \| - \| --body-file <file>) [--kind status\|done]` | Answer a message. |
 | `wait-reply <id> [--timeout S] [--kind done\|any]` | Wait for the answer. |
 | `inbox [--unread] [--kind K] [--to S] [--thread ID] [--json] [--pull]` | The local mailbox. |
-| `read <id> [--out <dir>]` | Show a message, mark it read (a request sends a read receipt); `--out` saves its attachments. |
+| `read <id> [--out <dir>]` | Show a message, mark it read (a request sends a read receipt); `--out` saves its attachments. For one you sent: how far it got (queued, delivered, shown to a session, read). |
 | `archive [<id>…] [--all]` | File away read messages. |
 | `exchange` | Deliver queued messages both ways now. |
-| `watch [--once] [--new] [--interval S] [--timeout S] [--quiet]` | One line per new message, task event or link change (`link down: <peer>: <why>`, `link up: <peer>`), and per message rejected here or refused there. `--once`: stop at the first event. `--quiet` (the plugin's monitor): silent where there is nothing to watch. |
+| `watch [--once] [--new] [--interval S] [--timeout S] [--quiet] [--mine\|--all]` | One line per new message, task event or link change (`link down: <peer>: <why>`, `link up: <peer>`), and per message rejected here or refused there. `--once`: stop at the first event. `--quiet` (the plugin's monitor): silent where there is nothing to watch, and only this session's own mail (as `--mine`; `--all` shows everything). |
 | `task new "<title>" [--to S] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B] [--priority P] [--due ISO]` | A task for the peer's agent; prints its id. |
 | `task accept\|decline\|start\|block\|done\|fail\|cancel\|note <task> ["<text>"] [--exit N]` | Move a task along (the assignee's machine), or cancel it (the creator's). |
 | `task progress <task> <0-100> ["<text>"]`, `task reassign <task> --to S` | Report progress; hand it to another session. |
@@ -71,6 +71,8 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 
 | Command | What it does |
 |---|---|
+| `sessions [<peer>] [--all] [--json]` | The agent sessions that are live on every machine (or one), in this project: `<machine>/<name>`, id, CLI, state ([Sessions](messages-and-tasks.md#sessions-who-is-there-and-whose-mail-it-is)). |
+| `wait-idle <session> [--timeout S]` | Wait until that session (a name or an id; on the peer, or here without one) is idle or has ended. 0 then, 1 no such session, 124 timed out. |
 | `monitor [<peer>] [--once] [--json] [--events] [--interval S] [--timeout S]` | Every machine, agent session, connection and job at once ([Monitor](monitor.md)). |
 | `integrate <codex\|antigravity\|gemini\|grok> [--dry-run\|--uninstall]`, `integrate --status` | Set agent-bridge up for another agent CLI ([Other agent CLIs](other-clis.md)). |
 | `hook <event> [--agent <cli>]` | Run by the agent CLIs' hooks: a session's activity into this machine's journal. |

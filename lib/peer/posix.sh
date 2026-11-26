@@ -674,10 +674,27 @@ ab_accept() { # <decoded file> <id>
   printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "$pfx" "$why" >> "$bridge/rejected.log"
   echo "REJECTED $id $why"
 }
+# LIVELIST, then "LIVE <name> <id>" for each agent session that is live here in this project (the activity journal's:
+# not ended, seen in the last day), so a sender learns at once when nobody by the name it wrote to is there
+ab_live() {
+  declare -F abj_dir >/dev/null || return 0
+  local f now; now=$(date +%s); echo LIVELIST
+  for f in "$(abj_dir)"/sessions/*.json; do
+    awk -v now="$now" -v p="${repo##*/}" '
+      function val(k,   r) { if (match($0, "\"" k "\":\"[^\"]*\"")) return substr($0, RSTART + length(k) + 4, RLENGTH - length(k) - 5); return "" }
+      { if ($0 ~ /"state":"ended"/) next
+        u = 0; if (match($0, /"updated":[0-9]+/)) u = substr($0, RSTART + 10, RLENGTH - 10) + 0
+        if (now - u >= 86400 || val("project") != p) next
+        n = val("name"); if (n == "") n = val("branch"); i = val("session")
+        if (n !~ /^[A-Za-z0-9._\/-]+$/) n = "-"
+        if (i ~ /^[A-Za-z0-9._-]+$/) print "LIVE " n " " i }' "$f" 2>/dev/null
+  done
+}
 op_exchange() {
   # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
   if ! { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; }; then echo NOREPO; return 0; fi
   ab_init
+  ab_live
   local id b64 out="$bridge/outbox/$pfx" f b
   while IFS="$(printf '\t')" read -r id b64; do
     case $id in ''|*[!A-Za-z0-9-]*) continue ;; esac

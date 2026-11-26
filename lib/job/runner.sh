@@ -4,7 +4,7 @@
 #
 # Each step gets its own log (steps/NN-name.log) and exit code (steps/NN-name.exit), copied live into log.txt, and a
 # one-line summary (summary.awk). The job's exit code is the first failing step's. With fail_fast the rest are
-# skipped after a failure. macOS stays awake meanwhile (caffeinate). A background job then posts a done message to the
+# skipped after a failure. The machine stays awake meanwhile (macOS: caffeinate; Linux: systemd-inhibit, where allowed). A background job then posts a done message to the
 # machine that started it: pushed at once when back_ssh works, otherwise it waits in the outbox for the next exchange.
 jd=$1
 . "$jd/job.env"
@@ -15,7 +15,10 @@ echo $$ > "$jd/pid"
 ABJ_MACHINE="$job_peer"
 jj() { if declare -F abj_job >/dev/null; then abj_job "$job_origin" "${job_project:-}" "$job_name" "$@" session "$job_session"; fi; return 0; }
 je() { if declare -F abj_add >/dev/null; then abj_add job "$@" origin "$job_origin" session "$job_session" project "${job_project:-}" job "$job_name"; fi; return 0; }
-if command -v caffeinate >/dev/null 2>&1; then caffeinate -i -w $$ >/dev/null 2>&1 & fi
+if command -v caffeinate >/dev/null 2>&1; then caffeinate -i -w $$ >/dev/null 2>&1 &
+elif command -v systemd-inhibit >/dev/null 2>&1; then   # Linux: a sleep lock for as long as this runner lives (where the system grants one)
+  systemd-inhibit --what=idle:sleep --who=agent-bridge --why="agent-bridge job $job_name" --mode=block sh -c "while kill -0 $$ 2>/dev/null; do sleep 15; done" </dev/null >/dev/null 2>&1 &
+fi
 
 tag="[$job_peer job $job_name]"
 log() { printf '%s\n' "$*" >> "$jd/log.txt"; }

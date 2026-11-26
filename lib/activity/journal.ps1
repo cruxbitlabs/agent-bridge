@@ -62,7 +62,7 @@ function Set-AbjSession([string]$Agent, [string]$Sid, [string]$State, [hashtable
         if ($Sid -notmatch '^[A-Za-z0-9._-]{1,80}$' -or $Agent -notmatch '^[a-z0-9-]{1,20}$') { return }
         $d = Join-Path (Get-AbjDir) 'sessions'; if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Force $d) }
         $s = [ordered]@{ agent = $Agent; session = $Sid; machine = $(if ($script:AbjMachine) { $script:AbjMachine } else { '?' }); state = $State; updated = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
-        foreach ($k in 'project', 'branch', 'cwd', 'tool', 'detail', 'prompt') { if ($X[$k]) { $s[$k] = [string]$X[$k] } }
+        foreach ($k in 'project', 'branch', 'name', 'cwd', 'tool', 'detail', 'prompt') { if ($X[$k]) { $s[$k] = [string]$X[$k] } }
         if ($X.started) { $s.started = [long]$X.started }
         Write-AbjFile (Join-Path $d "$Agent-$Sid.json") ($s | ConvertTo-Json -Compress)
     } catch { }

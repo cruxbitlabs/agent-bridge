@@ -49,6 +49,7 @@ Linux. Write `-c` for the peer, not for this machine; quoting rules: [references
 | `<peer> wait \| logs \| fetch \| done <job>` | Wait for it; its log; bring its commits back as `from-<peer>/<job>`; remove it. |
 | `<peer> task new "<title>" -d "<steps>"` / `task wait` / `task ls` | A tracked task for the agent there (W5). |
 | `inbox --unread --pull` / `watch --new` | Messages and task events for this machine; one line per event (for Monitor). |
+| `sessions [<peer>]` / `<peer> wait-idle <session>` | Who is live where (the name or id is what `msg` takes); wait until a session is idle. |
 
 Every command, option and exit code, steps and summaries, quoting: [references/commands.md](references/commands.md).
 
@@ -83,7 +84,8 @@ release order with the owner's checkpoint (W6) and the end of a session (W7) are
 
 ### W5. Hand a task to the other agent
 
-1. **Look first:** `status` (load, `who=`). Publish yours with `status --set`.
+1. **Look first:** `status` (load, `who=`) and `agent-bridge sessions <peer>`: which agent sessions are live there
+   (`<machine>/<name>`, working, waiting or idle). Publish yours with `status --set`.
 2. **Ask:** `sync <job> <branch>`, then
    `tid=$(agent-bridge buildbox task new "<title>" -d "<exact steps, and what done means>" --job <job> --branch <branch>)`.
    One task each; split a big one with `--parent <tid>`, and order them with `--after <tid>,...`.
@@ -124,7 +126,9 @@ One JSON file per message in `.claude/agent-bridge/` on each machine; writes are
 if the peer is unreachable (or has no clone of the project yet) the message waits in the outbox (exit 75) until the next `msg`, `exchange`, `watch` or
 `wait-reply`, or until the other side pulls it. A message the other side won't take is not sent (exit 2, and a
 `refused id=...` line): report it, don't re-send it in another shape. Duplicates are dropped by id. Kinds: `note`, `request`, `reply`,
-`status`, `done`. `<to>` is the other agent's session name (its branch, or `AGENT_BRIDGE_SESSION`) or `any`. The
+`status`, `done`. `<to>` is the other agent's session name (its branch, or `AGENT_BRIDGE_SESSION`), its id, or `any`; `msg` notes when
+no live session has that name. `read <id>` on a message you sent says how far it got (delivered, shown to a session,
+read). In Claude Code the monitor shows a session only its own mail, `any`'s, and mail for a session that isn't live. The
 format and the full protocol: [references/protocol.md](references/protocol.md).
 
 ```bash
