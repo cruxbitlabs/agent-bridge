@@ -1,0 +1,27 @@
+# agent-bridge: the smoke test (tests/smoke.sh) on Linux and macOS, with both clients (bash and PowerShell 7).
+# It needs no second machine and no network: the peer is this runner, and a folder stands in for the LAN.
+name: tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools (git, jq, PowerShell 7 and shellcheck)
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install jq shellcheck > /dev/null; fi
+          git config --global user.email ci@example.com
+          git config --global user.name CI
+          git config --global init.defaultBranch main
+          git --version; jq --version; pwsh --version; shellcheck --version | sed -n 2p; bash --version | head -1
+      - name: tests/smoke.sh
+        run: bash tests/smoke.sh
