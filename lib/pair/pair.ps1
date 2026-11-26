@@ -678,6 +678,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     $script:Pubs += Start-Publish "${Self}_ok" $PT @('v=1', "name=$Self", "to=$peer", "af=$(if ($hk -eq '-') { '-' } else { $from })") $life
     $script:OkAt = [DateTime]::UtcNow
     Set-State 'applied' @("peer=$peer", "sshd=$sshdLine")
+    $sshdKeep = @(if ($sshdLine) { "sshd=$sshdLine" })   # still there in the final state, for pair --status
 
     Out-Line $(if ($fleetOk) { "Waiting for $peer to finish..." } else { "Waiting for ${peer}'s owner to confirm there too..." })
     $until = [DateTime]::UtcNow.AddSeconds(120)
@@ -685,13 +686,13 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         Assert-NotCancelled
         $ok = (Get-Seen $script:Watch)["${peer}_ok"]
         if ($ok -and $ok.Txt.to -eq $Self) { break }
-        if ([DateTime]::UtcNow -gt $until) { Set-State 'done' @("peer=$peer", "link=unknown: $peer didn't confirm within 2 minutes (run pair again on both if it was refused there)"); Out-Line "$peer didn't confirm within 2 minutes."; return }
+        if ([DateTime]::UtcNow -gt $until) { Set-State 'done' (@("peer=$peer", "link=unknown: $peer didn't confirm within 2 minutes (run pair again on both if it was refused there)") + $sshdKeep); Out-Line "$peer didn't confirm within 2 minutes."; return }
         Start-Sleep 1
     }
     $af = [string]$ok.Txt.af
     if ($t.hk -ne '-' -and $af -and $af -ne '-' -and (Test-List { param($x) Test-Cidr $x } $af)) { Set-Config $peer $t.os $t.host $t.ip $(if ($hk -ne '-') { "bridge-$Self" } else { '' }) $af }
-    if ($t.hk -eq '-') { Set-State 'done' @("peer=$peer", "link=$peer connects to this machine; this machine doesn't connect to it (it paired with --no-accept)"); Out-Line "Paired: $peer can now reach $Self."; return }
-    if ($env:AGENT_BRIDGE_PAIR_PING -eq 'skip') { Set-State 'done' @("peer=$peer", 'link=not checked'); Out-Line "Paired with $peer."; return }
+    if ($t.hk -eq '-') { Set-State 'done' (@("peer=$peer", "link=$peer connects to this machine; this machine doesn't connect to it (it paired with --no-accept)") + $sshdKeep); Out-Line "Paired: $peer can now reach $Self."; return }
+    if ($env:AGENT_BRIDGE_PAIR_PING -eq 'skip') { Set-State 'done' (@("peer=$peer", 'link=not checked') + $sshdKeep); Out-Line "Paired with $peer."; return }
     $client = Join-Path $Root 'bin/agent-bridge.ps1'; $out = ''; $rc = 1
     for ($k = 0; $k -lt 12; $k++) {
         $env:AGENT_BRIDGE_DISCOVERY = 'off'
@@ -700,8 +701,8 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         if ($rc -eq 0) { break }; Start-Sleep 5
     }
     $last = ($out -split "`n")[-1]
-    if ($rc -eq 0) { Set-State 'done' @("peer=$peer", 'link=up', "ping=$last"); Out-Line "Paired, and the link works: $last"; Out-Line "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)." }
-    else { Set-State 'done' @("peer=$peer", "link=down: $last"); Out-Line "Paired, but $peer doesn't answer over SSH yet: $last"; Out-Line "Check on $peer that its SSH server lets this machine in (its pair output says), then: agent-bridge $peer doctor" }
+    if ($rc -eq 0) { Set-State 'done' (@("peer=$peer", 'link=up', "ping=$last") + $sshdKeep); Out-Line "Paired, and the link works: $last"; Out-Line "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)." }
+    else { Set-State 'done' (@("peer=$peer", "link=down: $last") + $sshdKeep); Out-Line "Paired, but $peer doesn't answer over SSH yet: $last"; Out-Line "Check on $peer that its SSH server lets this machine in (its pair output says), then: agent-bridge $peer doctor" }
 }
 
 # --- unpair ---

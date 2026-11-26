@@ -18,8 +18,10 @@ Each one is a pipeline to follow step by step. Replace the example commands with
    owner** types the code the other machine shows; tell them it's there. Never try to answer it, compute the code,
    or confirm on the owner's behalf. If it says the codes differ, something else answered: say so and stop. If it
    says there is no desktop, the owner runs `agent-bridge pair --confirm` in a terminal on this machine.
-4. The owner confirms on the other machine too. `pair --status` ends with `phase=done` and `link=up`; a `sshd:` line
-   that says NOT updated gives the one command the owner runs (sudo, or an elevated PowerShell on Windows).
+4. The owner confirms on the other machine too. `pair --status` ends with `phase=done` and `link=up`. Its `sshd:` line
+   says what happened there: a command to run (NOT updated, or the hardening) is for the owner (sudo, or an elevated
+   PowerShell on Windows); "Remote Login is off" / "nothing listens on port 22" means the owner turns the SSH server
+   on (System Settings > General > Sharing on macOS).
 5. Inside the project: `agent-bridge <peer> doctor` (the repo there is found by itself).
 
 ### W2. Check a commit on the other OS (every release; after big refactors or dependency updates)

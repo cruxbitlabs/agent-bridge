@@ -19,7 +19,8 @@
 #   earlier line for the same key (a symlinked ~/.ssh or authorized_keys is refused).
 # It needs an sshd that reads sshd_config.d (Debian 11+, Ubuntu 20.04+, Fedora, Arch): it stops otherwise. It doesn't
 # install the server (apt install openssh-server, or your distribution's package) or open a firewall port.
-# To undo: delete the drop-in and reload sshd. Safe to run again.
+# To undo: delete the drop-in and reload sshd. Safe to run again. Exit 3: all of the above is in place, but nothing
+# listens on port 22 (start the SSH server).
 set -euo pipefail
 
 add=""; if [[ ${1:-} == --add ]]; then add=1; shift; fi
@@ -111,4 +112,9 @@ echo "ADDRESSES: $(ip -4 -o addr show 2>/dev/null | awk '{ sub("/.*", "", $4); i
 echo "HOST KEY: $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo 'none')"
 if command -v loginctl >/dev/null 2>&1 && [ "$(loginctl show-user "$user" -p Linger 2>/dev/null)" != Linger=yes ]; then
   echo "Note: background jobs may stop when the SSH session ends; 'loginctl enable-linger $user' keeps them (your call)."
+fi
+listening=""; for _ in 1 2 3 4 5; do (exec 3<>/dev/tcp/127.0.0.1/22) 2>/dev/null && { listening=1; break; }; sleep 1; done
+if [[ -z $listening ]]; then
+  echo "Nothing listens on port 22: start the SSH server (systemctl enable --now ssh, or sshd); everything else is in place." >&2
+  exit 3
 fi

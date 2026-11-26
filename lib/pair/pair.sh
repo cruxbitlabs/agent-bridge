@@ -272,20 +272,49 @@ cfg_rm_peer() {
 }
 
 # sshd must let the peer in from its addresses: setup/enable-ssh-<os>.sh --add (needs sudo, so the owner's password)
-sshd_allows() { # <from list>: the drop-in's AllowUsers already has <user>@<each>
-  local d=/etc/ssh/sshd_config.d/010-agent-bridge.conf x
+sshd_etc="${AGENT_BRIDGE_SSHD_ETC:-/etc/ssh}"   # (the tests point it elsewhere; it's only ever read)
+# Nothing in sshd's config limits who logs in (AllowUsers, AllowGroups, DenyUsers, DenyGroups outside agent-bridge's
+# drop-in), and on macOS Remote Login isn't limited to a list without this user. A file it can't read: can't tell, so no.
+sshd_unlimited() {
+  local d="$sshd_etc/sshd_config.d/010-agent-bridge.conf" f
+  for f in "$sshd_etc/sshd_config" "$sshd_etc"/sshd_config.d/*.conf; do
+    [ "$f" != "$d" ] && [ -e "$f" ] || continue
+    [ -r "$f" ] || return 1
+    ! grep -qiE '^[[:space:]]*(AllowUsers|AllowGroups|DenyUsers|DenyGroups)[[:space:]]' "$f" || return 1
+  done
+  if [ "$my_os" = macos ] && [ -z "${AGENT_BRIDGE_SSHD_ETC:-}" ] && dseditgroup -o read com.apple.access_ssh >/dev/null 2>&1; then
+    dseditgroup -o checkmember -m "$my_user" com.apple.access_ssh >/dev/null 2>&1 || return 1
+  fi
+}
+# The drop-in already has <user>@<each source>: on its AllowUsers line (when the server limits logins), or on its
+# sources line (when it doesn't, so nothing else may limit them either)
+sshd_allows() { # <from list>
+  local d="$sshd_etc/sshd_config.d/010-agent-bridge.conf" x
   [ -r "$d" ] || return 1
   IFS=, read -ra xs <<< "$1"
-  for x in "${xs[@]}"; do awk -v e="$my_user@$x" '$1 == "AllowUsers" { for (i = 2; i <= NF; i++) if ($i == e) f = 1 } END { exit !f }' "$d" || return 1; done
+  for x in "${xs[@]}"; do
+    awk -v e="$my_user@$x" '$1 == "AllowUsers" || ($1 == "#" && $2 == "agent-bridge-sources:") { for (i = 2; i <= NF; i++) if ($i == e) f = 1 } END { exit !f }' "$d" || return 1
+  done
+  grep -q '^AllowUsers ' "$d" || sshd_unlimited
 }
-sshd_allow() { # <from list>; prints one line: what happened
-  local s="$plugin/setup/enable-ssh-$my_os.sh"
+port_open() { (exec 3<>/dev/tcp/127.0.0.1/22) 2>/dev/null; }
+sshd_off() { if [ "$my_os" = macos ]; then echo "Remote Login is off: turn it on in System Settings > General > Sharing > Remote Login"; else echo "nothing listens on port 22: start the SSH server (sudo systemctl enable --now ssh, or sshd)"; fi; }
+sshd_allow() { # <from list>; prints one line: what happened (the explanations for a sudo prompt go to stderr)
+  local s="$plugin/setup/enable-ssh-$my_os.sh" rc
   if [ "${AGENT_BRIDGE_PAIR_SSHD:-}" = skip ]; then echo "sshd: left as it is (AGENT_BRIDGE_PAIR_SSHD=skip)"; return 0; fi
-  if sshd_allows "$1"; then echo "sshd: already allows $my_user from $1"; return 0; fi
+  if sshd_allows "$1" && port_open; then echo "sshd: already allows $my_user from $1"; return 0; fi
   if is_tty && [ -z "${PAIR_BG:-}" ]; then
-    echo "sshd must allow $my_user from $1: running sudo $s --add $1 $my_user (your password)"
-    if sudo "$s" --add "$1" "$my_user" >&2; then echo "sshd: allows $my_user from $1"; return 0; fi
-  elif sudo -n "$s" --add "$1" "$my_user" >/dev/null 2>&1; then echo "sshd: allows $my_user from $1"; return 0; fi
+    say "sshd must allow $my_user from $1: running sudo $s --add $1 $my_user (your password)"
+    sudo "$s" --add "$1" "$my_user" >&2; rc=$?
+  else sudo -n "$s" --add "$1" "$my_user" >/dev/null 2>&1; rc=$?; fi
+  case $rc in
+    0) echo "sshd: allows $my_user from $1"; return 0 ;;
+    3) echo "sshd: allows $my_user from $1, but $(sshd_off)"; return 1 ;;
+  esac
+  if sshd_unlimited && port_open; then   # not updated, but nothing here keeps the peer out: only the hardening is missing
+    echo "sshd: lets $my_user in already (nothing here limits who logs in); to add the hardening for these logins (key only, no forwarding), the owner runs, on this machine: sudo '$s' --add $1 $my_user"
+    return 0
+  fi
   echo "sshd: NOT updated. The owner runs, on this machine: sudo '$s' --add $1 $my_user"
   return 1
 }
@@ -688,24 +717,24 @@ pair_run() {
     check_cancel
     ok_line="$(latest "${peer}_ok")"
     [ -n "$ok_line" ] && [ "$(ds_get "$ok_line" to)" = "$self" ] && break
-    (( $(date +%s) < wait_until )) || { st "done" "peer=$peer" "link=unknown: $peer didn't confirm within 2 minutes (run pair again on both if it was refused there)"; echo "$peer didn't confirm within 2 minutes."; return 0; }
+    (( $(date +%s) < wait_until )) || { st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=unknown: $peer didn't confirm within 2 minutes (run pair again on both if it was refused there)"; echo "$peer didn't confirm within 2 minutes."; return 0; }
     sleep 1
   done
   af="$(ds_get "$ok_line" af)"
   if [ "$p_hk" != - ] && [ -n "$af" ] && [ "$af" != - ] && valid_list valid_cidr "$af"; then cfg_set_peer "$peer" "$p_os" "$p_host" "$p_ip" "$( [ "$hk" != - ] && echo "bridge-$self")" "$af"; fi
-  if [ "$p_hk" = - ]; then st "done" "peer=$peer" "link=$peer connects to this machine; this machine doesn't connect to it (it paired with --no-accept)"; echo "Paired: $peer can now reach $self."; return 0; fi
-  if [ "${AGENT_BRIDGE_PAIR_PING:-}" = skip ]; then st "done" "peer=$peer" "link=not checked"; echo "Paired with $peer."; return 0; fi
+  if [ "$p_hk" = - ]; then st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=$peer connects to this machine; this machine doesn't connect to it (it paired with --no-accept)"; echo "Paired: $peer can now reach $self."; return 0; fi
+  if [ "${AGENT_BRIDGE_PAIR_PING:-}" = skip ]; then st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=not checked"; echo "Paired with $peer."; return 0; fi
   local rc=1 out=""
   for _ in $(seq 1 12); do
     out="$(AGENT_BRIDGE_DISCOVERY=off "$plugin/bin/agent-bridge" "$peer" ping 2>&1)" && { rc=0; break; }
     sleep 5
   done
   if (( rc == 0 )); then
-    st "done" "peer=$peer" "link=up" "ping=$(tail -1 <<< "$out")"
+    st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=up" "ping=$(tail -1 <<< "$out")"
     echo "Paired, and the link works: $(tail -1 <<< "$out")"
     echo "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)."
   else
-    st "done" "peer=$peer" "link=down: $(tail -1 <<< "$out")"
+    st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=down: $(tail -1 <<< "$out")"
     echo "Paired, but $peer doesn't answer over SSH yet: $(tail -1 <<< "$out")"
     echo "Check on $peer that its SSH server lets this machine in (its pair output says), then: agent-bridge $peer doctor"
   fi
@@ -844,5 +873,6 @@ case $cmd in
   fleet) do_fleet "$@" ;;
   lookup) do_lookup "$@" ;;
   _crypto) do_selftest "$@" ;;
+  _sshd_allows) if sshd_allows "${1:?}"; then echo allows; else echo "doesn't allow"; fi ;;   # (for the tests)
   *) die "pair.sh: discover | pair | unpair | advertise" ;;
 esac

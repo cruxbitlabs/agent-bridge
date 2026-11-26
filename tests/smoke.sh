@@ -525,6 +525,33 @@ tamper_flow() { # <client>
 }
 tamper_flow sh
 [ -z "$have_pwsh" ] || tamper_flow ps
+# sshd: does the drop-in already let the peer in? (a re-pair that changes nothing then needs no sudo)
+E="$T/sshetc"; mkdir -p "$E/sshd_config.d"; printf 'Include /etc/ssh/sshd_config.d/*.conf\n' > "$E/sshd_config"
+printf '# agent-bridge-sources: ualpha@192.0.2.20\nMatch User ualpha Address 192.0.2.20\n  PasswordAuthentication no\nMatch all\n' > "$E/sshd_config.d/010-agent-bridge.conf"
+sa() { env AGENT_BRIDGE_SSHD_ETC="$E" AGENT_BRIDGE_USER=ualpha AGENT_BRIDGE_SELF=alpha bash "$root/lib/pair/pair.sh" _sshd_allows "$@"; }
+expect_out "sshd: the drop-in's sources line counts when nothing else limits logins" "allows" sa 192.0.2.20
+expect_out "sshd: a source it doesn't name doesn't" "doesn't allow" sa 192.0.2.30
+printf 'AllowUsers bob\n' >> "$E/sshd_config"
+expect_out "sshd: an AllowUsers elsewhere means the sources line isn't enough" "doesn't allow" sa 192.0.2.20
+printf 'AllowUsers bob ualpha@192.0.2.20\n' >> "$E/sshd_config.d/010-agent-bridge.conf"
+expect_out "sshd: the drop-in's own AllowUsers counts then" "allows" sa 192.0.2.20
+sed '$d' "$E/sshd_config.d/010-agent-bridge.conf" > "$E/x" && mv "$E/x" "$E/sshd_config.d/010-agent-bridge.conf"; printf 'Port 22\n' > "$E/sshd_config"
+if [ "$(id -u)" != 0 ]; then chmod 000 "$E/sshd_config"; expect_out "sshd: a config it can't read means it can't tell" "doesn't allow" sa 192.0.2.20; chmod 644 "$E/sshd_config"; fi
+# The setup script ran, but the SSH server isn't listening (exit 3): pairing says so instead of "allows"
+mkdir -p "$T/sudo3"; printf '#!/bin/sh\nexit 3\n' > "$T/sudo3/sudo"; chmod +x "$T/sudo3/sudo"
+sshd3_flow() {
+  local A="$T/pair-sshd3/alpha" B="$T/pair-sshd3/beta" code i
+  side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20; mkdir -p "$T/sshetc-empty"
+  ( export PATH="$T/sudo3:$PATH" AB_ENV="AGENT_BRIDGE_PAIR_SSHD=run AGENT_BRIDGE_SSHD_ETC=$T/sshetc-empty"; as "$A" sh pair --bg ) > /dev/null & as "$B" sh pair --bg > /dev/null &
+  wait
+  code="$(net_code "$T/pair-sshd3/net")"
+  owner_types "$code" "$A" sh pair --confirm > /dev/null & owner_types "$code" "$B" sh pair --confirm > /dev/null &
+  wait
+  for i in $(seq 1 20); do grep -qE '^phase=(done|failed)' "$A/cache/agent-bridge/pair/state" && break; sleep 1; done
+  if [ "$os" = macos ]; then expect_out "sshd: exit 3 from the setup script means Remote Login is off" "but Remote Login is off" cat "$A/cache/agent-bridge/pair/state"
+  else expect_out "sshd: exit 3 from the setup script means nothing listens" "but nothing listens on port 22" cat "$A/cache/agent-bridge/pair/state"; fi
+}
+sshd3_flow
 # A pairing that can't start says why, at once, and pair --status keeps the reason
 bgfail() { # <client> <label> <env> <reason>
   local D="$T/pair-bgfail-$1-$2/alpha" t0 rc=0 out

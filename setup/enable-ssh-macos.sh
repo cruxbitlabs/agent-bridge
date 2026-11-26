@@ -23,7 +23,8 @@
 #
 # Remote Login does NOT get Full Disk Access: leave "Allow full disk access for remote users" off in System Settings >
 # General > Sharing > Remote Login. To turn it all off: `sudo systemsetup -setremotelogin off` (or that switch), and
-# delete the drop-in. Safe to run again.
+# delete the drop-in. Safe to run again. Exit 3: all of the above is in place, but Remote Login is still off (turn it
+# on in System Settings > General > Sharing).
 set -euo pipefail
 
 add=""; if [[ ${1:-} == --add ]]; then add=1; shift; fi
@@ -100,9 +101,10 @@ if dseditgroup -o read com.apple.access_ssh >/dev/null 2>&1; then   # "only thes
   dseditgroup -o edit -a "$user" -t user com.apple.access_ssh
 fi
 systemsetup -setremotelogin on >/dev/null 2>&1 || true   # needs Full Disk Access for the terminal on newer macOS
-if ! nc -z -G 2 127.0.0.1 22 2>/dev/null; then
+if ! nc -z -G 2 127.0.0.1 22 2>/dev/null; then   # without it, launchd can still start the SSH server
   launchctl enable system/com.openssh.sshd 2>/dev/null || true
-  launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
+  launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist 2>/dev/null \
+    || launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || true
 fi
 for _ in 1 2 3 4 5 6 7 8; do
   nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1 && break; sleep 1
@@ -113,3 +115,7 @@ echo "Remote Login: $(nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1 && echo on || echo
 echo "Allowed (user@source):$allow; key only$( [[ -z $other_allow ]] || echo ", added to the server's AllowUsers")"
 echo "ADDRESSES: $(ifconfig | awk '$1 == "inet" && $2 != "127.0.0.1" { print $2 }' | paste -sd, -)"
 echo "HOST KEY: $(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || echo 'not created yet (Remote Login is off)')"
+if ! nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1; then
+  echo "Remote Login is still off: turn it on in System Settings > General > Sharing > Remote Login (everything else is in place)." >&2
+  exit 3
+fi
