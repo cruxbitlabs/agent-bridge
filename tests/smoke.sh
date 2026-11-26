@@ -818,6 +818,14 @@ for L in bash pwsh; do
   expect_out "$L: a peer without a repo gets its clone found by the first commit" "found here on beta" pe "${C[@]}" beta ls
   check "$L: and kept in the config" test "$(jq -r '.peers.beta.repos.here' "$T/user7-$L.json")" = "$T/ph/src/here"
   [ $L = pwsh ] || check "$L: which stays readable by the user only" test "$(ls -l "$T/user7-$L.json" | cut -c1-10)" = "-rw-------"
+  # Right after pairing a peer has no repo for this project: doctor still checks the link, then says the clone is missing
+  cp "$T/user6.json" "$T/user8-$L.json"; mkdir -p "$T/ph-empty"
+  rc=0; out="$(env AGENT_BRIDGE_CONFIG="$T/user8-$L.json" HOME="$T/ph-empty" "${C[@]}" beta doctor 2>&1)" || rc=$?
+  if [ "$rc" = 1 ] && grep -q "^FAIL  no clone of 'here' found on beta" <<< "$out" && grep -q '^ok    clocks agree' <<< "$out"; then ok "$L: doctor with no clone there: the link's checks, then one FAIL for the clone"
+  else bad "$L: doctor with no clone there (exit $rc)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -12; fi
+  check "$L: and the peer side made nothing at a path from an empty repo" sh -c "! grep -q -e '/.claude' -e 'no git repo at' <<'OUT'
+$out
+OUT"
 done
 export AGENT_BRIDGE_CONFIG="$T/user.json"
 

@@ -269,21 +269,27 @@ load_peer() {
   if [ -n "${need_repo_later:-}" ]; then need_repo_later=""; locate_repo; fi
 }
 root_commit() { git -C "$here" rev-list --max-parents=0 HEAD 2>/dev/null | tail -1; }
-# The peer has no "repo" for this project: look for its clone there (the same first commit) and keep what's found
-locate_repo() {
+# The peer has no "repo" for this project: look for its clone there (the same first commit) and keep what's found.
+# try_locate_repo: 0 with p_repo set, or 1 with the reason in LOCATE_WHY (doctor reports it and goes on); locate_repo
+# stops with it.
+LOCATE_WHY=""
+try_locate_repo() {
   local save="${1:-}" n
-  [ -n "$here" ] || die "peer '$peer' has no repo for this project, and this isn't a repository to look for"
+  [ -n "$here" ] || { LOCATE_WHY="peer '$peer' has no repo for this project, and this isn't a repository to look for"; return 1; }
   say "peer '$peer' has no repo for project '$project': looking for its clone there (the same first commit)..."
-  peer_op 120 locate_repo AB_ROOT_COMMIT "$(root_commit)" AB_PROJECT "$project" AB_CHECK "$save" > "$tmpd/locate" || die "couldn't look on $peer (the line above says why)"
+  peer_op 120 locate_repo AB_ROOT_COMMIT "$(root_commit)" AB_PROJECT "$project" AB_CHECK "$save" > "$tmpd/locate" \
+    || { LOCATE_WHY="couldn't look on $peer for this project's clone (the line above says why)"; return 1; }
   strip_cr "$tmpd/locate"
   n="$(grep -c '^REPO ' "$tmpd/locate" || true)"
   if [ "$n" = 1 ]; then
     p_repo="$(sed -n 's/^REPO //p' "$tmpd/locate")"
     case $p_repo in "~/"*) p_scp_repo="${p_repo#\~/}" ;; *) p_scp_repo="$p_repo" ;; esac
-    save_repo "$p_repo"
-  elif [ "$n" = 0 ]; then die "no clone of '$project' found on $peer (in its usual source folders). Clone it there, or set \"repos\": {\"$project\": \"<path>\"} for $peer in $user_cfg"
-  else die "more than one clone of '$project' on $peer: $(sed -n 's/^REPO //p' "$tmpd/locate" | paste -sd, - | sed 's/,/, /g'). Pick one: agent-bridge $peer locate-repo --save <path>"; fi
+    save_repo "$p_repo"; return 0
+  elif [ "$n" = 0 ]; then LOCATE_WHY="no clone of '$project' found on $peer (in its usual source folders). Clone it there, or set \"repos\": {\"$project\": \"<path>\"} for $peer in $user_cfg"
+  else LOCATE_WHY="more than one clone of '$project' on $peer: $(sed -n 's/^REPO //p' "$tmpd/locate" | paste -sd, - | sed 's/,/, /g'). Pick one: agent-bridge $peer locate-repo --save <path>"; fi
+  return 1
 }
+locate_repo() { try_locate_repo || die "$LOCATE_WHY"; }
 save_repo() {
   local c='{}' t="$user_cfg.tmp-$$"
   [ -f "$user_cfg" ] && c="$(cat "$user_cfg")"
@@ -1130,10 +1136,12 @@ case "$cmd" in
     ;;
 
   doctor)
-    pick_peer
+    # The link first: finding the project's clone there needs the link, so a missing clone is one FAIL line below,
+    # not a stop before anything is checked
+    LOAD_NO_REPO=1 pick_peer
     fails=0
     ok() { echo "ok    $*"; }; bad() { echo "FAIL  $*"; fails=$((fails + 1)); }; warn() { echo "warn  $*"; }
-    ok "this machine: $self, project $project, session $session, peer $peer ($p_os) at $p_repo"
+    ok "this machine: $self, project $project, session $session, peer $peer ($p_os) at ${p_repo:-(its clone not found yet)}"
     if (( ${#cfg_files[@]} )); then ok "config: ${cfg_files[*]}"; else bad "no config file (see agent-bridge config)"; fi
     sshg="$(ssh -G ${CONN[@]+"${CONN[@]}"} -- "$p_ssh" 2>/dev/null || true)"
     hn="$(awk '$1 == "hostname" { print $2 }' <<< "$sshg")"; user="$(awk '$1 == "user" { print $2 }' <<< "$sshg")"
@@ -1164,6 +1172,9 @@ case "$cmd" in
     fi
     if test_local || run_limited 5 bash -c "exec 3<>/dev/tcp/$hn/$port" 2>/dev/null; then
       test_local || ok "port $port on $hn answers"
+      if [ -z "$p_repo" ]; then
+        if try_locate_repo; then ok "found $project on $peer at $p_repo (kept in the config)"; else bad "$LOCATE_WHY"; fi
+      fi
       if peer_op 90 doctor AB_ROOT_COMMIT "$(git -C "$here" rev-list --max-parents=0 HEAD 2>/dev/null | tail -1)" > "$tmpd/doctor"; then
         strip_cr "$tmpd/doctor"
         grep -vE '^(EPOCH|OUTBOXES)=' "$tmpd/doctor" || true

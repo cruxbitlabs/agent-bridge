@@ -266,16 +266,24 @@ function Select-Peer {
 }
 $script:LoadNoRepo = $false
 function Get-RootCommit { "$(git -C $Here rev-list --max-parents=0 HEAD 2>$null | Select-Object -Last 1)" }
-# The peer has no "repo" for this project: look for its clone there (the same first commit) and keep what's found
-function Find-PeerRepo {
-    if (-not $Here) { Stop-Usage "peer '$Peer' has no repo for this project, and this isn't a repository to look for" }
-    Say "peer '$Peer' has no repo for project '$Project': looking for its clone there (the same first commit)..."
-    $r = Invoke-PeerOp locate_repo ([ordered]@{ AB_ROOT_COMMIT = (Get-RootCommit); AB_PROJECT = $Project }) -Timeout 120 -Capture
-    if ($r.Code) { Stop-Usage "couldn't look on $Peer (the line above says why)" }
-    $found = @(($r.Out -split "`n") | Where-Object { $_.StartsWith('REPO ') } | ForEach-Object { $_.Substring(5).Trim() })
-    if ($found.Count -eq 1) { Save-PeerRepo $found[0] }
-    elseif (-not $found.Count) { Stop-Usage "no clone of '$Project' found on $Peer (in its usual source folders). Clone it there, or set `"repos`": {`"$Project`": `"<path>`"} for $Peer in $UserCfg" }
-    else { Stop-Usage "more than one clone of '$Project' on ${Peer}: $($found -join ', '). Pick one: agent-bridge $Peer locate-repo --save <path>" }
+# The peer has no "repo" for this project: look for its clone there (the same first commit) and keep what's found.
+# -NoStop: return the reason instead of stopping ($null when found), for doctor, which reports it and goes on.
+function Find-PeerRepo([switch]$NoStop) {
+    $why = $null
+    if (-not $Here) { $why = "peer '$Peer' has no repo for this project, and this isn't a repository to look for" }
+    else {
+        Say "peer '$Peer' has no repo for project '$Project': looking for its clone there (the same first commit)..."
+        $r = Invoke-PeerOp locate_repo ([ordered]@{ AB_ROOT_COMMIT = (Get-RootCommit); AB_PROJECT = $Project }) -Timeout 120 -Capture
+        if ($r.Code) { $why = "couldn't look on $Peer for this project's clone (the line above says why)" }
+        else {
+            $found = @(($r.Out -split "`n") | Where-Object { $_.StartsWith('REPO ') } | ForEach-Object { $_.Substring(5).Trim() })
+            if ($found.Count -eq 1) { Save-PeerRepo $found[0] }
+            elseif (-not $found.Count) { $why = "no clone of '$Project' found on $Peer (in its usual source folders). Clone it there, or set `"repos`": {`"$Project`": `"<path>`"} for $Peer in $UserCfg" }
+            else { $why = "more than one clone of '$Project' on ${Peer}: $($found -join ', '). Pick one: agent-bridge $Peer locate-repo --save <path>" }
+        }
+    }
+    if ($why -and -not $NoStop) { Stop-Usage $why }
+    $why
 }
 function Save-PeerRepo([string]$Path) {
     $c = if (Test-Path -LiteralPath $UserCfg) { Read-Json $UserCfg } else { [ordered]@{} }
@@ -1160,9 +1168,11 @@ try {
             if ($rc -eq 0) { Initialize-LocalBridge; "This machine ($Self) inbox: $(@(Get-InboxFiles | Where-Object { -not (Test-Read $_.BaseName) }).Count) unread (agent-bridge inbox)" }
         }
         'doctor' {
-            Select-Peer
+            # The link first: finding the project's clone there needs the link, so a missing clone is one FAIL line
+            # below, not a stop before anything is checked
+            $script:LoadNoRepo = $true; Select-Peer
             $fails = 0
-            "ok    this machine: $Self, project $Project, session $Session, peer $Peer ($($P.Os)) at $($P.Repo)"
+            "ok    this machine: $Self, project $Project, session $Session, peer $Peer ($($P.Os)) at $(if ($P.Repo) { $P.Repo } else { '(its clone not found yet)' })"
             if ($PSVersionTable.PSVersion -lt [version]'7.4') { "FAIL  PowerShell $($PSVersionTable.PSVersion) here: agent-bridge needs 7.4 or later (winget upgrade Microsoft.PowerShell)"; $fails++ }
             if ($CfgFiles) { "ok    config: $($CfgFiles -join ' ')" } else { "FAIL  no config file (see agent-bridge config)"; $fails++ }
             $hn = $P.Ssh; $port = 22
@@ -1199,6 +1209,10 @@ try {
             if (-not $open) { $tcp = [Net.Sockets.TcpClient]::new(); $open = try { $tcp.ConnectAsync($hn, $port).Wait(4000) -and $tcp.Connected } catch { $false } finally { $tcp.Dispose() } }
             if ($open) {
                 if (-not (Test-LocalMode)) { "ok    port $port on $hn answers" }
+                if (-not $P.Repo) {
+                    $why = Find-PeerRepo -NoStop
+                    if ($why) { "FAIL  $why"; $fails++ } else { "ok    found $Project on $Peer at $($P.Repo) (kept in the config)" }
+                }
                 $root = "$(git -C $Here rev-list --max-parents=0 HEAD 2>$null | Select-Object -Last 1)"
                 $r = Invoke-PeerOp doctor ([ordered]@{ AB_ROOT_COMMIT = $root }) 90 -Capture
                 if ($r.Code -eq 0) {

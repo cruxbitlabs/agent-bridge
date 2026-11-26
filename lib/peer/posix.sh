@@ -324,6 +324,9 @@ op_check() {
 op_doctor() {
   say() { printf '%-5s %s\n' "$1" "$2"; }
   say ok "login as $USER on $(hostname -s 2>/dev/null || hostname), bash $BASH_VERSION, $(uname -sr)"
+  # No repo for this project here yet (the client says why): nothing below may be made at a path built from an empty one
+  if [ -z "${AB_REPO:-}" ]; then say warn "no repo for this project on $AB_PEER yet: its repo, bridge folder, build folder and outbox aren't checked"
+  else
   if [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; then
     say ok "repo $repo: $(git -C "$repo" log --oneline -1)"
     if [ -n "${AB_ROOT_COMMIT:-}" ] && ! git -C "$repo" cat-file -e "$AB_ROOT_COMMIT^{commit}" 2>/dev/null; then
@@ -340,6 +343,7 @@ op_doctor() {
   free="$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }')"
   if [ -z "$free" ]; then say FAIL "build folder $root isn't usable"
   elif [ "$free" -lt 20 ]; then say warn "only $free GB free for builds ($root)"; else say ok "build folder $root: $free GB free"; fi
+  fi
   local t
   for t in git ssh base64 awk; do command -v "$t" > /dev/null && say ok "has $t" || say FAIL "missing $t"; done
   command -v jq > /dev/null || say warn "no jq: the status of agents on $AB_PEER can't be shown (and a client here needs it)"
@@ -352,9 +356,11 @@ op_doctor() {
       || say warn "systemd may stop background jobs when the SSH session ends; 'loginctl enable-linger $USER' keeps them (owner's OK first)"
   fi
   local n=0 f d names=""
-  for f in "$bridge"/outbox/*/*.json; do n=$((n + 1)); done
-  [ "$n" -gt 0 ] && say warn "$n message(s) wait in $AB_PEER's outbox (agent-bridge $AB_PEER exchange)" || say ok "outbox empty"
-  for d in "$bridge"/outbox/*/; do d="${d%/}"; names="$names ${d##*/}"; done
+  if [ -n "${AB_REPO:-}" ]; then
+    for f in "$bridge"/outbox/*/*.json; do n=$((n + 1)); done
+    [ "$n" -gt 0 ] && say warn "$n message(s) wait in $AB_PEER's outbox (agent-bridge $AB_PEER exchange)" || say ok "outbox empty"
+    for d in "$bridge"/outbox/*/; do d="${d%/}"; names="$names ${d##*/}"; done
+  fi
   echo "OUTBOXES=$names"
   if [ -n "${AB_BACK_SSH:-}" ]; then
     local log; log="$(mktemp "${TMPDIR:-/tmp}/agent-bridge-doctor.XXXXXX")"

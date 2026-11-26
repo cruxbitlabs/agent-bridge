@@ -304,7 +304,11 @@ function Op-Doctor {
     function Say([string]$s, [string]$m) { '{0,-5} {1}' -f $s, $m }
     Say ok "login as $env:USERNAME on $env:COMPUTERNAME, pwsh $($PSVersionTable.PSVersion)"
     if ($PSVersionTable.PSVersion -lt [version]'7.4') { Say FAIL "PowerShell $($PSVersionTable.PSVersion) here: jobs need 7.4 or later (before it, a failing native command doesn't stop a step). winget upgrade Microsoft.PowerShell" }
-    if (Test-Repo) {
+    # No repo for this project here yet (the client says why): nothing below may be made at a path built from an empty
+    # one (that would be C:\.claude)
+    $noRepo = -not $AB_REPO
+    if ($noRepo) { Say warn "no repo for this project on $AB_PEER yet: its repo, bridge folder, build folder and outbox aren't checked" }
+    elseif (Test-Repo) {
         Say ok "repo ${Repo}: $(git -C $Repo log --oneline -1)"
         if ($AB_ROOT_COMMIT) { git -C $Repo cat-file -e "$AB_ROOT_COMMIT^{commit}" 2>$null; if ($LASTEXITCODE) { Say FAIL "the repo at $Repo doesn't have this project's first commit: it's another project, or a shallow clone" } }
         git -C $Repo check-ignore -q ".claude/worktrees/bridge-$Pfx-x" 2>$null
@@ -312,11 +316,13 @@ function Op-Doctor {
         $ac = "$(git -C $Repo config core.autocrlf)"
         if ($ac -eq 'true') { Say warn "core.autocrlf=true here: files check out with CRLF; a test that compares committed files byte for byte needs '-text' in .gitattributes" }
     } else { Say FAIL "no git repo at $Repo (the peer's `"repo`" in the agent-bridge config)" }
-    try { Initialize-Bridge; $t = "$Bridge/.doctor-$PID"; [IO.File]::WriteAllText($t, 'x'); Remove-Item -LiteralPath $t; Say ok "bridge folder writable: $Bridge" } catch { Say FAIL "can't write ${Bridge}: $_" }
-    $root = Get-BuildRoot
-    try { [void](New-Item -ItemType Directory -Force $root); $free = Get-DriveFree $root
-        if ($free -lt 20GB) { Say warn "only $(Gb $free) GB free for builds ($root)" } else { Say ok "build folder ${root}: $(Gb $free) GB free" }
-    } catch { Say FAIL "build folder $root isn't usable: $_" }
+    if (-not $noRepo) {
+        try { Initialize-Bridge; $t = "$Bridge/.doctor-$PID"; [IO.File]::WriteAllText($t, 'x'); Remove-Item -LiteralPath $t; Say ok "bridge folder writable: $Bridge" } catch { Say FAIL "can't write ${Bridge}: $_" }
+        $root = Get-BuildRoot
+        try { [void](New-Item -ItemType Directory -Force $root); $free = Get-DriveFree $root
+            if ($free -lt 20GB) { Say warn "only $(Gb $free) GB free for builds ($root)" } else { Say ok "build folder ${root}: $(Gb $free) GB free" }
+        } catch { Say FAIL "build folder $root isn't usable: $_" }
+    }
     foreach ($t in 'git', 'ssh') { if (Get-Command $t -ErrorAction SilentlyContinue) { Say ok "has $t" } else { Say FAIL "missing $t" } }
     $shell = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction SilentlyContinue).DefaultShell
     if ($shell -like '*pwsh*') { Say ok "sshd's default shell: $shell" } else { Say warn "sshd's default shell isn't pwsh ($shell); setup/enable-ssh-windows.ps1 sets it" }
@@ -325,9 +331,11 @@ function Op-Doctor {
     $st = powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 2>$null | Select-String 'Current AC' | ForEach-Object { [Convert]::ToInt32(($_.Line -split ':')[1].Trim(), 16) }
     $hi = powercfg /query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 2>$null | Select-String 'Current AC' | ForEach-Object { [Convert]::ToInt32(($_.Line -split ':')[1].Trim(), 16) }
     foreach ($x in @(@('sleeps', $st), @('hibernates', $hi))) { if ($x[1]) { Say warn "$AB_PEER $($x[0]) after $([int]($x[1] / 60)) min idle (on AC); jobs keep it awake while they run, but between jobs it may be unreachable" } }
-    $n = Get-OutboxCount
-    if ($n) { Say warn "$n message(s) wait in $AB_PEER's outbox (agent-bridge $AB_PEER exchange)" } else { Say ok 'outbox empty' }
-    "OUTBOXES=" + ((@(Get-ChildItem -LiteralPath "$Bridge/outbox" -Directory -ErrorAction SilentlyContinue) | ForEach-Object Name) -join ' ')
+    if (-not $noRepo) {
+        $n = Get-OutboxCount
+        if ($n) { Say warn "$n message(s) wait in $AB_PEER's outbox (agent-bridge $AB_PEER exchange)" } else { Say ok 'outbox empty' }
+    }
+    "OUTBOXES=" + $(if ($noRepo) { '' } else { (@(Get-ChildItem -LiteralPath "$Bridge/outbox" -Directory -ErrorAction SilentlyContinue) | ForEach-Object Name) -join ' ' })
     if ($AB_BACK_SSH) {
         # From a process outside this SSH session: Windows ssh.exe hangs inside one
         $tmp = Join-Path $env:TEMP "agent-bridge-doctor-$PID"
