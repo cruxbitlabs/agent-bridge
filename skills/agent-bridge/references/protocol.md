@@ -137,8 +137,9 @@ still prints every event.
 
 ## Delivery
 
-- **Push:** `msg` and `reply` write to `outbox/<peer>/` and run an exchange at once. The exchange sends every queued
-  message for that peer in one SSH call; the peer stores each one in its inbox (unless that id is already in its
+- **Push:** `msg` and `reply` write to `outbox/<peer>/` and run an exchange at once. The exchange sends the queued
+  messages for that peer in one SSH call (50 messages or 8 MB a call, the oldest first, and call after call while
+  more wait); the peer stores each one in its inbox (unless that id is already in its
   inbox or archive) and acknowledges it; acknowledged messages move to `sent/`. Exit 75 means it's queued (the peer
   is unreachable, or has no clone of the project: it then answers `NOREPO` and makes nothing). A message the peer
   won't take moves to `refused/` instead, with a line in `refused.log`, and the command exits 2.

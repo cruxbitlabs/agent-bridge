@@ -1218,13 +1218,14 @@ mach_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
 #!/usr/bin/env bash
 for a in "\$@"; do [ "\$a" = -G ] && { echo "hostname 192.0.2.66"; echo "user smoke"; exit 0; }; done
 n=\$#; host="\${@:n-1:1}"; rcmd="\${@:n:1}"
-case \$host in a) export XDG_STATE_HOME="$D/sa" ;; b) export XDG_STATE_HOME="$D/sb" ;; *) exit 255 ;; esac
+case \$host in a) export XDG_STATE_HOME="$D/sa" ;; b) export XDG_STATE_HOME="$D/sb" ;; *) cat > /dev/null; exit 255 ;; esac
+echo call >> "$D/calls"
 cd "$D/nowhere" && exec bash -c "\$rcmd"
 FAKE
   chmod +x "$D/bin/ssh"
   cl() { if [ "$1" = ps ]; then pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" "${@:2}"; else "$AB" "${@:2}"; fi; }
   # <folder> <command...>: alpha, or beta, in that folder
-  A() { local d=$1; shift; ( cd "$d" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$D/bin:$PATH" XDG_CACHE_HOME="$D/cache" XDG_STATE_HOME="$D/sa" AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead && cl "$CA" "$@" < /dev/null ) 2>&1; }
+  A() { local d=$1; shift; ( cd "$d" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$D/bin:$PATH" XDG_CACHE_HOME="$D/cache" XDG_STATE_HOME="$D/sa" AGENT_BRIDGE_CONFIG="${ACFG:-$D/a.json}" AGENT_BRIDGE_SESSION=lead && cl "$CA" "$@" < /dev/null ) 2>&1; }
   B() { local d=$1; shift; ( cd "$d" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$D/bin:$PATH" XDG_CACHE_HOME="$D/cache" XDG_STATE_HOME="$D/sb" AGENT_BRIDGE_CONFIG="$D/b.json" AGENT_BRIDGE_SESSION=worker && cl "$CB" "$@" < /dev/null ) 2>&1; }
   m1="$(A "$D/here" beta msg any --request "not about a project" --machine | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
   check "$L: msg --machine is delivered into the other machine's own mailbox" test -n "$m1" -a -f "$bb/inbox/$m1.json"
@@ -1244,6 +1245,13 @@ FAKE
   r1="$(A "$D/here" beta msg any "the next one" --machine | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
   expect_out "$L: watch --machine shows what arrives there" "msg id=$r1" B "$D/peer" watch --machine --timeout 6
   x="$(B "$D/nowhere" watch --new --quiet --timeout 3)"; if [ -z "$x" ]; then ok "$L: the project's monitor in a folder that isn't a repository stays silent"; else bad "$L: it printed: $x"; fi
+  # A backlog goes in batches: seven messages queued while the peer was away, three a call
+  jq '.peers.beta.ssh = "away"' "$D/a.json" > "$D/a-away.json"
+  local i; for i in 1 2 3 4 5 6 7; do ACFG="$D/a-away.json" A "$D/nowhere" beta msg any "queued $i" > /dev/null; done
+  check "$L: seven messages wait while the peer is away" test "$(ls "$ba/outbox/beta" | wc -l | tr -d ' ')" = 7
+  : > "$D/calls"; AGENT_BRIDGE_TEST_BATCH=3 A "$D/nowhere" exchange > /dev/null
+  check "$L: the backlog is delivered, all of it" test "$(grep -ls 'queued ' "$bb"/inbox/*.json | wc -l | tr -d ' ')" = 7 -a "$(ls "$ba/outbox/beta" | wc -l | tr -d ' ')" = 0
+  check "$L: in batches (three calls for seven messages, three a call)" test "$(wc -l < "$D/calls" | tr -d ' ')" = 3
 }
 mach_flow machine-bash sh sh
 if [ -n "$have_pwsh" ]; then mach_flow machine-mixed sh ps; mach_flow machine-pwsh ps ps; fi

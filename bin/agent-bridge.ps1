@@ -772,14 +772,37 @@ function New-MsgJson([string]$Id, [string]$Kind, [string]$To, [string]$Body, [st
 # Push this machine's outbox for the peer and pull its outbox for this machine, in one call (two when something came
 # back). Duplicates are dropped by id, so a retry never doubles a message. Returns the ssh result.
 $script:ExGot = @()
+# The outbox goes in batches (50 messages or 8 MB a call, the oldest first), so a backlog after a long outage drains
+# call by call instead of failing whole on one call's time limit
 function Invoke-Exchange([switch]$Quiet) {
+    $got = @(); $ref = @(); $rounds = 0; $ob = "$Mail/outbox/$Peer"
+    $count = { @(Get-ChildItem -LiteralPath $ob -Filter '*.json' -File -ErrorAction SilentlyContinue).Count }
+    while ($true) {
+        $before = & $count
+        $r = Invoke-ExchangeOnce -Quiet:$Quiet
+        if ($r.Code) { return $r }
+        $got += @($script:ExGot); $ref += @($script:ExRefused); $rounds++
+        # (more is queued, and that call took some of it: the next batch)
+        if (-not ($script:ExMore -and $rounds -lt 40 -and (& $count) -lt $before)) { break }
+    }
+    $script:ExGot = $got; $script:ExRefused = $ref
+    $r
+}
+$script:ExMore = $false
+function Invoke-ExchangeOnce([switch]$Quiet) {
     # Returns the ssh result; Code is 0 when the exchange was made (a confirm that then fails changes nothing: the peer
     # offers those messages again, and they are dropped here by id), 3 when the peer has no clone of this project
     # (nothing can be delivered there yet). $script:ExRefused: this machine's messages the peer wouldn't take.
     Initialize-LocalBridge
-    $script:ExGot = @(); $script:ExRefused = @(); $script:ExNoRepo = $false; $script:ExLive = $null   # ExLive: the peer's live sessions, when it listed them
+    $script:ExGot = @(); $script:ExRefused = @(); $script:ExNoRepo = $false; $script:ExLive = $null; $script:ExMore = $false   # ExLive: the peer's live sessions, when it listed them
     $ob = "$Mail/outbox/$Peer"; if (-not (Test-Path -LiteralPath $ob)) { [void](New-Item -ItemType Directory -Force $ob) }
-    $lines = foreach ($f in @(Get-ChildItem -LiteralPath $ob -Filter '*.json' -File -ErrorAction SilentlyContinue)) { "$($f.BaseName)`t" + (B64File $f.FullName) }
+    $max = 50; if ($env:AGENT_BRIDGE_TEST_BATCH -match '^\d{1,6}$') { $max = [int]$env:AGENT_BRIDGE_TEST_BATCH }
+    $n = 0; $bytes = 0L
+    $lines = foreach ($f in @(Get-ChildItem -LiteralPath $ob -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($n -ge $max -or $bytes -gt 8000000) { $script:ExMore = $true; break }
+        $n++; $bytes += $f.Length
+        "$($f.BaseName)`t" + (B64File $f.FullName)
+    }
     $r = Invoke-PeerOp exchange ([ordered]@{ AB_INCOMING = (B64 ((@($lines) -join "`n") + "`n")); AB_MSG_DEFS = $MsgDefs }) 60 -Capture -Quiet:$Quiet
     if ($r.Code) { return $r }
     $got = @(); $bad = @(); $waits = $null

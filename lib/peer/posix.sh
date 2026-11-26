@@ -715,7 +715,7 @@ ab_live() {
       function val(k,   r) { if (match($0, "\"" k "\":\"[^\"]*\"")) return substr($0, RSTART + length(k) + 4, RLENGTH - length(k) - 5); return "" }
       { if ($0 ~ /"state":"ended"/) next
         u = 0; if (match($0, /"updated":[0-9]+/)) u = substr($0, RSTART + 10, RLENGTH - 10) + 0
-        if (now - u >= 86400 || (all == "" && val("project") != p)) next   # (the machine's mailbox: every project's sessions)
+        if (now - u >= 86400 || (all == "" && val("project") != p)) next   # (for the machine mailbox: the sessions of every project)
         n = val("name"); if (n == "") n = val("branch"); i = val("session")
         if (n !~ /^[A-Za-z0-9._\/-]+$/) n = "-"
         if (i !~ /^[A-Za-z0-9._-]+$/) next

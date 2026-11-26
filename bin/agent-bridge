@@ -806,12 +806,34 @@ refuse_out() { # <id> <by> <why>: out of the outbox into refused/, with a line i
   EX_REFUSED+=" $1"
   say "$2 rejected message $1: $3 (it is in $mail/refused/, not sent)"
 }
+# The outbox goes in batches (50 messages or 8 MB a call, the oldest first), so a backlog after a long outage drains
+# call by call instead of failing whole on one call's time limit
+outbox_n() { local a=( "$mail/outbox/$peer"/*.json ); echo "${#a[@]}"; }
 exchange() {
+  local got="" ref="" rounds=0 before
+  while :; do
+    before="$(outbox_n)"
+    exchange_once || return $?
+    got+="$EX_GOT"; ref+="$EX_REFUSED"; rounds=$(( rounds + 1 ))
+    # (more is queued, and that call took some of it: the next batch)
+    [ -n "$EX_MORE" ] && (( rounds < 40 )) && (( $(outbox_n) < before )) || break
+  done
+  EX_GOT="$got"; EX_REFUSED="$ref"
+  return 0
+}
+EX_MORE=""
+exchange_once() {
   init_bridge
-  local incoming="" f id line got="" bad="" t waits=""
-  EX_GOT=""; EX_REFUSED=""; EX_NOREPO=""; EX_LIVE=""
+  local incoming="" f id line got="" bad="" t waits="" n=0 bytes=0 sz max="${AGENT_BRIDGE_TEST_BATCH:-50}"
+  EX_GOT=""; EX_REFUSED=""; EX_NOREPO=""; EX_LIVE=""; EX_MORE=""
+  is_num "$max" || max=50
   mkdir -p "$mail/outbox/$peer"
-  for f in "$mail/outbox/$peer"/*.json; do id="${f##*/}"; id="${id%.json}"; incoming+="$id"$'\t'"$(b64 "$f")"$'\n'; done
+  for f in "$mail/outbox/$peer"/*.json; do
+    if (( n >= 10#$max || bytes > 8000000 )); then EX_MORE=1; break; fi
+    sz="$(wc -c < "$f" 2>/dev/null | tr -d ' ')" || sz=0; is_num "$sz" || sz=0
+    n=$(( n + 1 )); bytes=$(( bytes + 10#$sz ))
+    id="${f##*/}"; id="${id%.json}"; incoming+="$id"$'\t'"$(b64 "$f")"$'\n'
+  done
   peer_op 60 exchange AB_INCOMING "$(printf '%s' "$incoming" | b64)" AB_MSG_DEFS "$MSG_DEFS" > "$tmpd/ex.out" || return $?
   strip_cr "$tmpd/ex.out"
   while IFS= read -r line; do
