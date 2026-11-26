@@ -508,6 +508,23 @@ codewin_flow() { # <client>
 }
 codewin_flow sh
 [ -z "$have_pwsh" ] || codewin_flow ps
+# An agent can rewrite the state file the dialog reads: if what the owner was shown about who gets in isn't what the
+# pairing would let in, the worker refuses
+tamper_flow() { # <client>
+  local c=$1 L="tamper ($1)" A="$T/pair-tamper-$1/alpha" B="$T/pair-tamper-$1/beta" code f i
+  side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20
+  as "$A" "$c" pair --bg --network 192.0.2.0/24 > /dev/null & as "$B" "$c" pair --bg > /dev/null &
+  wait
+  code="$(net_code "$T/pair-tamper-$c/net")"
+  f="$A/cache/agent-bridge/pair/state"; sed 's#^accept_from=.*#accept_from=192.0.2.20#' "$f" > "$f.t" && mv -f "$f.t" "$f"
+  owner_types "$code" "$A" "$c" pair --confirm > /dev/null
+  for i in $(seq 1 15); do grep -q '^phase=failed' "$f" && break; sleep 1; done
+  expect_out "$L: what the dialog showed isn't what pairing would let in: refused" "the state file changed under the dialog" as "$A" "$c" pair --status
+  check "$L: and nothing was written" test ! -e "$A/ssh/authorized_keys"
+  as "$B" "$c" pair --cancel > /dev/null
+}
+tamper_flow sh
+[ -z "$have_pwsh" ] || tamper_flow ps
 pair_flow bash-bash sh sh
 pair_flow wrong-code sh sh wrong
 if [ -n "$have_pwsh" ]; then pair_flow bash-pwsh sh ps; pair_flow pwsh-pwsh ps ps; fi

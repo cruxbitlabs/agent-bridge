@@ -387,6 +387,7 @@ function Read-OwnerCode {
     $t = Get-StateText
     $kv = { param($k) if ($t -match "(?m)^$k=(.*)$") { $Matches[1].Trim() } else { '' } }
     $peerName = & $kv 'peer'; $from = & $kv 'accept_from'
+    $script:ShownFrom = if ($from) { $from } else { '-' }   # what the owner is told about who gets in, for the worker to check
     $msg = "Pairing $Self with $peerName ($(& $kv 'peer_addresses')), host key $(& $kv 'peer_host_key')."
     if ($from -and $from -ne '-') { $msg += " $peerName will be let in here from $from." }
     $msg += " Type the 6-digit code that $peerName shows (the other machine's screen, not this one's):"
@@ -440,7 +441,9 @@ function Invoke-Pair([string[]]$A) {
                 $c = Read-OwnerCode
                 if ($null -eq $c) { Stop-Usage "no console or desktop here to ask the owner: run 'agent-bridge pair --confirm' in a terminal on this machine" }
                 if (-not $c) { Stop-Usage 'not confirmed (cancelled, timed out, or not a 6-digit code): the pairing still waits; run pair --confirm again, or pair --cancel' }
-                Write-Atomic (Join-Path $StateDir 'confirm') $c
+                # The code, and what the owner was shown about who gets in: the worker checks both, so a state file
+                # changed under the dialog can't make the owner approve something else
+                Write-Atomic (Join-Path $StateDir 'confirm') "$c`nshown=$($script:ShownFrom)`n"
                 for ($k = 0; $k -lt 30; $k++) { Start-Sleep 1; if ((Get-StateText) -match '(?m)^phase=(applying|applied|done|failed)') { break } }
                 Out-Line (Get-StateText).TrimEnd(); return
             }
@@ -635,8 +638,12 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         while ($true) {
             Assert-NotCancelled; if ([DateTime]::UtcNow -gt $deadline) { Stop-Failed "not confirmed within ${timeout}s. Nothing was written" }
             if ((Test-Path -LiteralPath $cf) -and (Get-Item -LiteralPath $cf).Length) {
-                $got = ([IO.File]::ReadAllText($cf)) -replace '[^0-9]', ''; Remove-Item -LiteralPath $cf
+                $lines = @([IO.File]::ReadAllLines($cf)); Remove-Item -LiteralPath $cf
+                $got = ([string]$lines[0]) -replace '[^0-9]', ''
+                $shown = @($lines | Where-Object { $_.StartsWith('shown=') } | ForEach-Object { $_.Substring(6) }) | Select-Object -First 1
                 if ($got -ne $code) { Stop-Failed "the code entered isn't this machine's: the two sides don't see the same thing. Nothing was written" }
+                $want = if ($hk -eq '-') { '-' } else { $from }
+                if ($shown -cne $want) { Stop-Failed "the owner was shown that $peer would be let in from '$shown', but this pairing lets it in from '$want' (the state file changed under the dialog). Nothing was written" }
                 break
             }
             Start-Sleep 1

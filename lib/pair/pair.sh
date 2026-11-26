@@ -356,10 +356,12 @@ do_pair() {
       --confirm) case ${2:-} in ""|-*) ;; *) die "pair --confirm takes no code: run it, and the owner types the code the OTHER machine shows into the prompt or dialog it opens here (an agent can't)" ;; esac
         worker_alive || die "no pairing is waiting here (agent-bridge pair --status)"
         grep -q '^phase=code' "$st_file" 2>/dev/null || die "this pairing isn't waiting for a code (agent-bridge pair --status)"
-        local c rc=0; c="$(ask_owner_code)" || rc=$?
+        local out rc=0; out="$(ask_owner_code)" || rc=$?
         (( rc != 2 )) || die "no terminal or desktop here to ask the owner: run 'agent-bridge pair --confirm' in a terminal on this machine"
         (( rc == 0 )) || die "not confirmed (cancelled, timed out, or not a 6-digit code): the pairing still waits; run pair --confirm again, or pair --cancel"
-        printf '%s\n' "$c" > "$state_dir/confirm"
+        # The code, and what the owner was shown about who gets in: the worker checks both, so a state file changed
+        # under the dialog can't make the owner approve something else
+        { sed -n 1p <<< "$out"; printf 'shown=%s\n' "$(sed -n 2p <<< "$out")"; } > "$state_dir/confirm"
         local _i; for _i in $(seq 1 30); do sleep 1; grep -qE '^phase=(applying|applied|done|failed)' "$st_file" 2>/dev/null && break; done
         cat "$st_file"; exit 0 ;;
       --cancel) worker_alive || { echo "No pairing is running."; exit 0; }; touch "$state_dir/cancel"; echo "Cancelling."; exit 0 ;;
@@ -429,7 +431,8 @@ pair_cleanup() {
 }
 # The code from the owner, for pair --confirm: typed at this terminal, or into a dialog on this machine's desktop.
 # Never from an argument, a pipe or a file, so an agent can't confirm a pairing in the owner's place.
-# 0 and the code; 1 not confirmed; 2 no terminal and no desktop to ask on.
+# 0 and two lines: the code, and the addresses the owner was told the peer would be let in from; 1 not confirmed;
+# 2 no terminal and no desktop to ask on.
 ask_owner_code() {
   local peer addr fp from msg c=""
   st_kv() { sed -n "s/^$1=//p" "$st_file" | head -1; }
@@ -448,7 +451,7 @@ ask_owner_code() {
   else return 2; fi
   c="$(printf '%s' "$c" | tr -dc 0-9)"
   [[ $c =~ ^[0-9]{6}$ ]] || return 1
-  printf '%s\n' "$c"
+  printf '%s\n%s\n' "$c" "${from:--}"
 }
 # This machine's code, for the owner to type on the OTHER machine (an agent session has no terminal to print it on): a
 # window on this machine's desktop that stays until the pairing ends, since a notification is easily missed. Its text
@@ -636,8 +639,11 @@ pair_run() {
     while :; do
       check_cancel; (( $(date +%s) < deadline )) || fail "not confirmed within ${timeout}s. Nothing was written"
       if [ -s "$state_dir/confirm" ]; then
-        local got; got="$(tr -dc 0-9 < "$state_dir/confirm")"; rm -f "$state_dir/confirm"
+        local got shown want; got="$(head -1 "$state_dir/confirm" | tr -dc 0-9)"; shown="$(sed -n 's/^shown=//p' "$state_dir/confirm" | head -1)"
+        rm -f "$state_dir/confirm"
         [ "$got" = "$code" ] || fail "the code entered isn't this machine's: the two sides don't see the same thing. Nothing was written"
+        want="$( [ "$hk" = - ] && echo - || echo "$from")"
+        [ "$shown" = "$want" ] || fail "the owner was shown that $peer would be let in from '$shown', but this pairing lets it in from '$want' (the state file changed under the dialog). Nothing was written"
         break
       fi
       sleep 1
