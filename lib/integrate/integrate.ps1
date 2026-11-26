@@ -4,24 +4,103 @@
 # this machine. The owner runs it: it changes that CLI's own files, and prints every one.
 #
 #   agent-bridge integrate <codex|antigravity|gemini|grok> [--dry-run] | <cli> --uninstall | --status
+#   agent-bridge install-cli [--dry-run | --uninstall | --status]        the CLI on your PATH (the owner's OK)
 #
-# The same as integrate.sh, with two differences on Windows: the skill is copied (links need administrator rights or
-# developer mode there; run integrate again after updating the plugin), and the CLI goes on PATH as
-# %LOCALAPPDATA%\agent-bridge\bin\agent-bridge.cmd, that folder added to the user's PATH.
+# The same as integrate.sh, with these differences on Windows: the skill is copied (links need administrator rights or
+# developer mode there; run integrate again after updating the plugin); install-cli writes
+# %LOCALAPPDATA%\agent-bridge\bin\agent-bridge.cmd (and an "agent-bridge" for Git Bash), that folder added to the
+# user's PATH, which run the plugin from the folder named in %LOCALAPPDATA%\agent-bridge\current.txt; the plugin's
+# session hook keeps that file on the plugin's current folder when Claude Code updates it.
 $ErrorActionPreference = 'Stop'
 $Plugin = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
+if (-not $OnWindows) { $Plugin = (& sh -c 'cd "$1" && pwd -P' _ $Plugin) }   # its real folder, not a link to it
 function Stop-Usage([string]$m) { [Console]::Error.WriteLine("agent-bridge: $m"); exit 2 }
+$what = if ($args.Count) { [string]$args[0] } else { '' }   # "integrate" or "install-cli"
 $cli = ''; $mode = 'install'
-foreach ($a in $args) { switch ($a) { '--dry-run' { $mode = 'dry' } '--uninstall' { $mode = 'uninstall' } '--status' { $mode = 'status' } default { if ($a.StartsWith('-')) { Stop-Usage 'integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status' }; $cli = $a } } }
+foreach ($a in @($args | Select-Object -Skip 1)) { switch ($a) { '--dry-run' { $mode = 'dry' } '--uninstall' { $mode = 'uninstall' } '--status' { $mode = 'status' } default { if ($a.StartsWith('-')) { Stop-Usage 'integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status | install-cli [--dry-run|--uninstall|--status]' }; $cli = $a } } }
 $H = $HOME
+$dry = $mode -eq 'dry'
+function Say-Did([string]$m) { if ($mode -eq 'dry') { "would: $m" } else { $m } }
+
+# --- install-cli: the CLI on PATH, run from the plugin's current folder (kept there by the plugin's session hook) ---
+$WrapperMark = 'written by agent-bridge install-cli'
+if ($OnWindows) {
+    $AbData = Join-Path $env:LOCALAPPDATA 'agent-bridge'; $CurFile = Join-Path $AbData 'current.txt'
+    $CliBin = Join-Path $AbData 'bin'; $Wrapper = Join-Path $CliBin 'agent-bridge.cmd'; $ShWrapper = Join-Path $CliBin 'agent-bridge'
+    $Cur = $null
+} else {
+    $Cur = "$(if ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } else { "$H/.local/share" })/agent-bridge/current"
+    $CliBin = "$H/.local/bin"; $Wrapper = "$CliBin/agent-bridge"
+}
+function Test-Ours([string]$f) { (Test-Path -LiteralPath $f) -and -not (Get-Item -LiteralPath $f -Force).LinkType -and [IO.File]::ReadAllText($f).Contains($WrapperMark) }
+function Get-CmdWrapper { "@echo off`r`nrem agent-bridge on your PATH ($WrapperMark; agent-bridge install-cli --uninstall removes it). It runs the`r`nrem plugin wherever Claude Code keeps it now: the plugin's session hook keeps current.txt pointing there.`r`nsetlocal`r`nset `"AB_ROOT=`"`r`nset /p AB_ROOT=<`"%LOCALAPPDATA%\agent-bridge\current.txt`"`r`nif not exist `"%AB_ROOT%\bin\agent-bridge.ps1`" (echo agent-bridge: no plugin at `"%AB_ROOT%`": start a Claude Code session once, or run install-cli from the plugin 1>&2& exit /b 2)`r`npwsh -NoProfile -ExecutionPolicy Bypass -File `"%AB_ROOT%\bin\agent-bridge.ps1`" %*`r`nexit /b %ERRORLEVEL%`r`n" }
+function Get-ShWrapper {
+    if ($OnWindows) {   # for Git Bash, which doesn't run a .cmd by its bare name
+        "#!/bin/sh`n# agent-bridge on your PATH for Git Bash ($WrapperMark)`nd=`"`$LOCALAPPDATA`"; command -v cygpath >/dev/null 2>&1 && d=`"`$(cygpath -u `"`$d`")`"`nr=`"`$(head -1 `"`$d/agent-bridge/current.txt`" 2>/dev/null | tr -d '\r')`"; command -v cygpath >/dev/null 2>&1 && [ -n `"`$r`" ] && r=`"`$(cygpath -u `"`$r`")`"`n[ -x `"`$r/bin/agent-bridge`" ] || { echo `"agent-bridge: no plugin at `$r: start a Claude Code session once, or run install-cli from the plugin`" >&2; exit 2; }`nexec `"`$r/bin/agent-bridge`" `"`$@`"`n"
+    } else {
+        "#!/bin/sh`n# agent-bridge on your PATH ($WrapperMark; agent-bridge install-cli --uninstall removes it). It runs`n# the plugin wherever Claude Code keeps it now: the plugin's session hook keeps the link below pointing there.`nc='$($Cur.Replace("'", "'\''"))'/bin/agent-bridge`n[ -x `"`$c`" ] || { echo `"agent-bridge: no plugin at `$c: start a Claude Code session once (its hook finds the plugin again), or run install-cli from the plugin`" >&2; exit 2; }`nexec `"`$c`" `"`$@`"`n"
+    }
+}
+# The user PATH, edited in the registry as it is, so entries like %USERPROFILE%\bin stay unexpanded
+function Add-UserPath([string]$Dir) {
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    try {
+        $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if (@($raw -split ';') -contains $Dir) { return $false }
+        if ($dry) { return $true }
+        $k.SetValue('Path', ($(if ($raw) { "$($raw.TrimEnd(';'));" } else { '' }) + $Dir), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    } finally { $k.Close() }
+    [Environment]::SetEnvironmentVariable('AGENT_BRIDGE_PATH_CHANGED', '1', 'User'); [Environment]::SetEnvironmentVariable('AGENT_BRIDGE_PATH_CHANGED', $null, 'User')   # (tells open programs)
+    $true
+}
+function Install-Cli {
+    foreach ($w in @($Wrapper) + $(if ($OnWindows) { @($ShWrapper) } else { @() })) {
+        if ((Test-Path -LiteralPath $w) -and -not (Get-Item -LiteralPath $w -Force).LinkType -and -not (Test-Ours $w) -and -not ($OnWindows -and $w -eq $Wrapper -and [IO.File]::ReadAllText($w).Contains('agent-bridge.ps1'))) { Stop-Usage "$w exists and isn't agent-bridge's: move it away first" }
+    }
+    if ($OnWindows) {
+        if (-not (Test-Path -LiteralPath $CurFile) -or [IO.File]::ReadAllText($CurFile).Trim() -ne $Plugin) { Say-Did "write $CurFile ($Plugin)"; if (-not $dry) { [void](New-Item -ItemType Directory -Force $AbData); [IO.File]::WriteAllText($CurFile, $Plugin) } }
+        foreach ($x in @(@($Wrapper, (Get-CmdWrapper)), @($ShWrapper, (Get-ShWrapper)))) {
+            if (-not (Test-Path -LiteralPath $x[0]) -or [IO.File]::ReadAllText($x[0]) -cne $x[1]) { Say-Did "write $($x[0])"; if (-not $dry) { [void](New-Item -ItemType Directory -Force $CliBin); [IO.File]::WriteAllText($x[0], $x[1]) } }
+        }
+        if (Add-UserPath $CliBin) { Say-Did "add $CliBin to your user PATH (new terminals see it)" }
+    } else {
+        $t = if (Test-Path -LiteralPath $Cur) { (Get-Item -LiteralPath $Cur -Force).LinkTarget } else { '' }
+        if ($t -ne $Plugin) { Say-Did "link $Cur -> $Plugin"; if (-not $dry) { [void](New-Item -ItemType Directory -Force (Split-Path $Cur)); [void](New-Item -ItemType SymbolicLink -Force -Path $Cur -Target $Plugin) } }
+        $text = Get-ShWrapper
+        if (-not (Test-Ours $Wrapper) -or [IO.File]::ReadAllText($Wrapper) -cne $text) {
+            Say-Did "write $Wrapper (runs $Cur/bin/agent-bridge)"
+            if (-not $dry) { [void](New-Item -ItemType Directory -Force $CliBin); Remove-Item -LiteralPath $Wrapper -Force -ErrorAction SilentlyContinue; [IO.File]::WriteAllText($Wrapper, $text); & chmod 755 $Wrapper }
+        }
+        if (@($env:PATH -split ':') -notcontains $CliBin) { "note: $CliBin isn't on your PATH: add it in your shell's profile (export PATH=`"`$HOME/.local/bin:`$PATH`"), then open a new terminal" }
+    }
+}
+if ($what -eq 'install-cli') {
+    switch ($mode) {
+        'status' {
+            "plugin: $Plugin"
+            if ($OnWindows) { "current: $(if (Test-Path -LiteralPath $CurFile) { "$CurFile -> $([IO.File]::ReadAllText($CurFile).Trim())" } else { 'none (agent-bridge install-cli makes it)' })" }
+            else { "link: $(if (Test-Path -LiteralPath $Cur) { "$Cur -> $((Get-Item -LiteralPath $Cur -Force).LinkTarget)" } else { 'none (agent-bridge install-cli makes it)' })" }
+            "command: $(if (Test-Ours $Wrapper) { $Wrapper } else { 'none (agent-bridge install-cli)' })"
+            "on PATH: $(if (Get-Command agent-bridge -ErrorAction SilentlyContinue) { "yes ($((Get-Command agent-bridge).Source))" } else { 'no' })"
+        }
+        'uninstall' {
+            foreach ($w in @($Wrapper) + $(if ($OnWindows) { @($ShWrapper) } else { @() })) { if (Test-Ours $w) { Say-Did "remove $w"; if (-not $dry) { Remove-Item -LiteralPath $w -Force } } }
+            if ($OnWindows) { if (Test-Path -LiteralPath $CurFile) { Say-Did "remove $CurFile"; if (-not $dry) { Remove-Item -LiteralPath $CurFile -Force } } }
+            elseif (Test-Path -LiteralPath $Cur) { Say-Did "remove $Cur"; if (-not $dry) { Remove-Item -LiteralPath $Cur -Force } }
+            '(other agent CLIs set up with integrate use them too: run integrate <cli> --uninstall for those)'
+        }
+        default { Install-Cli; if (-not $dry) { "Done: 'agent-bridge' runs this plugin from any terminal on this machine (agent-bridge pair, agent-bridge peers...)." } }
+    }
+    exit 0
+}
 function Get-SkillsDir([string]$c) { switch ($c) { 'codex' { "$H/.agents/skills" } 'antigravity' { "$H/.gemini/config/skills" } 'gemini' { "$H/.gemini/skills" } 'grok' { "$H/.grok/skills" } } }
 function Get-HookFile([string]$c) { switch ($c) { 'codex' { "$H/.codex/hooks.json" } 'gemini' { "$H/.gemini/settings.json" } 'grok' { "$H/.grok/hooks/agent-bridge.json" } default { '' } } }
 $Mark = '.agent-bridge-integrate'
-function Say-Did([string]$m) { if ($mode -eq 'dry') { "would: $m" } else { $m } }
 function Write-Text([string]$Path, [string]$Text) { [void](New-Item -ItemType Directory -Force (Split-Path $Path)); [IO.File]::WriteAllText($Path, $Text) }
+# Each hook runs the plugin through install-cli's command or link, so a plugin update doesn't break it
 function Get-HookCmd([string]$ev, [string]$c) {
-    if ($OnWindows) { "pwsh -NoProfile -File `"$Plugin\bin\agent-bridge.ps1`" hook $ev --agent $c" } else { "`"$Plugin/bin/agent-bridge`" hook $ev --agent $c" }
+    if ($OnWindows) { "`"$Wrapper`" hook $ev --agent $c" } else { "`"$Cur/bin/agent-bridge`" hook $ev --agent $c" }
 }
 function Get-Hooks([string]$c) {
     $e = { param($cmd, [bool]$m) $x = [ordered]@{ hooks = @([ordered]@{ type = 'command'; command = $cmd }) }; if ($m) { $x = [ordered]@{ matcher = '*' } + $x }; , @($x) }
@@ -67,32 +146,19 @@ if ($mode -eq 'uninstall') {
         if ($cli -eq 'grok') { Say-Did "remove $hf"; Remove-Item -LiteralPath $hf -Force }
         else { $c = try { [IO.File]::ReadAllText($hf) | ConvertFrom-Json -AsHashtable } catch { $null }; if ($c -is [Collections.IDictionary]) { Say-Did "remove agent-bridge's hooks from $hf"; [IO.File]::WriteAllText($hf, ((Remove-OurHooks $c) | ConvertTo-Json -Depth 30)) } }
     }
-    '(agent-bridge on PATH stays: other CLIs may use it)'
+    '(agent-bridge on PATH stays: other CLIs may use it; agent-bridge install-cli --uninstall removes it)'
     exit 0
 }
-$dry = $mode -eq 'dry'
-# 1. On PATH
-if ($OnWindows) {
-    $bin = Join-Path $env:LOCALAPPDATA 'agent-bridge\bin'; $cmd = Join-Path $bin 'agent-bridge.cmd'
-    Say-Did "write $cmd"
-    if (-not $dry) { Write-Text $cmd "@echo off`r`npwsh -NoProfile -ExecutionPolicy Bypass -File `"$Plugin\bin\agent-bridge.ps1`" %*`r`nexit /b %ERRORLEVEL%`r`n" }
-    $up = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (-not (@($up -split ';') -contains $bin)) { Say-Did "add $bin to your user PATH (new terminals see it)"; if (-not $dry) { [Environment]::SetEnvironmentVariable('Path', ($(if ($up) { "$up;" } else { '' }) + $bin), 'User') } }
-} else {
-    $lb = "$H/.local/bin"; $l = "$lb/agent-bridge"
-    if (-not ((Test-Path -LiteralPath $l) -and (Get-Item -LiteralPath $l -Force).Target -eq "$Plugin/bin/agent-bridge")) {
-        if ((Test-Path -LiteralPath $l) -and -not (Get-Item -LiteralPath $l -Force).LinkType) { Stop-Usage "$l exists and isn't a link: move it away first" }
-        Say-Did "link $l -> $Plugin/bin/agent-bridge"; if (-not $dry) { [void](New-Item -ItemType Directory -Force $lb); [void](New-Item -ItemType SymbolicLink -Force -Path $l -Target "$Plugin/bin/agent-bridge") }
-    }
-}
+# 1. On PATH (install-cli)
+Install-Cli
 # 2. The skill (a copy on Windows, a link elsewhere)
 if ($OnWindows) {
     if ((Test-Path -LiteralPath $skillDst) -and -not (Test-Path -LiteralPath (Join-Path $skillDst $Mark))) { Stop-Usage "$skillDst exists and isn't agent-bridge's: move it away first" }
     Say-Did "copy the skill to $skillDst"
     if (-not $dry) { Remove-Item -LiteralPath $skillDst -Recurse -Force -ErrorAction SilentlyContinue; Copy-Item -Recurse -LiteralPath "$Plugin/skills/agent-bridge" -Destination $skillDst; [IO.File]::WriteAllText((Join-Path $skillDst $Mark), '') }
-} elseif (-not ((Test-Path -LiteralPath $skillDst) -and (Get-Item -LiteralPath $skillDst -Force).Target -eq "$Plugin/skills/agent-bridge")) {
+} elseif (-not ((Test-Path -LiteralPath $skillDst) -and (Get-Item -LiteralPath $skillDst -Force).Target -eq "$Cur/skills/agent-bridge")) {
     if ((Test-Path -LiteralPath $skillDst) -and -not (Get-Item -LiteralPath $skillDst -Force).LinkType) { Stop-Usage "$skillDst exists and isn't a link: move it away first" }
-    Say-Did "link $skillDst -> $Plugin/skills/agent-bridge"; if (-not $dry) { [void](New-Item -ItemType Directory -Force $sd); [void](New-Item -ItemType SymbolicLink -Force -Path $skillDst -Target "$Plugin/skills/agent-bridge") }
+    Say-Did "link $skillDst -> $Cur/skills/agent-bridge"; if (-not $dry) { [void](New-Item -ItemType Directory -Force $sd); [void](New-Item -ItemType SymbolicLink -Force -Path $skillDst -Target "$Cur/skills/agent-bridge") }
 }
 # 3. The slash commands
 $cmds = @(Get-ChildItem -LiteralPath "$Plugin/commands" -Filter '*.md' -File | Sort-Object Name)

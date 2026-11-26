@@ -18,6 +18,12 @@ ev="${1:-}"; shift || true
 agent=claude
 while (( $# )); do case $1 in --agent) agent="${2:-claude}"; shift 2 ;; *) shift ;; esac; done
 [[ $agent =~ ^[a-z0-9-]{1,20}$ ]] || agent=other
+# Claude Code moves the plugin when it updates it: keep install-cli's link on the folder this hook runs from (only once
+# install-cli made it, and only from Claude Code's own hook, which always runs the plugin's current copy)
+if [ "$ev" = session-start ] && [ "$agent" = claude ]; then
+  ab_cur="${XDG_DATA_HOME:-$HOME/.local/share}/agent-bridge/current"; ab_root="$(cd "$here_dir/../.." && pwd -P)"
+  if [ -L "$ab_cur" ] && [ "$(readlink "$ab_cur")" != "$ab_root" ] && [ -x "$ab_root/bin/agent-bridge" ]; then ln -sfn "$ab_root" "$ab_cur" 2>/dev/null || true; fi
+fi
 jq="$(command -v jq || echo /usr/bin/jq)"; [ -x "$jq" ] || exit 0
 payload="$(head -c 1048576)"
 user_cfg="${AGENT_BRIDGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/peers.json}"

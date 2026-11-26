@@ -134,7 +134,12 @@ your own git credentials, so `git clone` of it must work for you first. Install 
 runs on both). Once paired, a machine that only acts as a peer needs nothing but SSH, git and its shell at run time,
 and a peer set up by hand (below) needs no plugin at all.
 
-Then run `/agent-bridge:setup` and follow it, or do the steps below by hand.
+Then run `/agent-bridge:setup` and follow it, or do the steps below by hand. Inside Claude Code the plugin's
+`agent-bridge` is on the PATH; for your own terminal (pairing runs there, on both machines), `agent-bridge
+install-cli` puts it on your shell's PATH: `~/.local/bin/agent-bridge`, or `%LOCALAPPDATA%\agent-bridge\bin` on
+Windows (added to your user PATH). It keeps working when Claude Code updates the plugin and moves its folder: the
+plugin's session hook keeps it pointed at the new one. Ask Claude to run it, or run it once with the full path
+`agent-bridge config` prints (`plugin:`).
 
 **Requirements.** macOS or Linux client: bash 3.2+, git, jq (`/usr/bin/jq` ships with macOS 15+), OpenSSH; for
 pairing on Linux, avahi-utils (`apt install avahi-utils`, `dnf install avahi-tools`) or PowerShell 7. Windows client:
@@ -147,7 +152,8 @@ machine still needs before it can pair (read-only), with what to do about each.
 On each machine, at about the same time, in any folder:
 
 ```
-agent-bridge pair            # Windows: pwsh -File <plugin>/bin/agent-bridge.ps1 pair
+agent-bridge pair --check    # what this machine still needs, if anything (read-only)
+agent-bridge pair            # (agent-bridge install-cli first, for a terminal; or /agent-bridge:pair in Claude Code)
 ```
 
 Each finds the other on the LAN (name it, `agent-bridge pair buildbox`, when more than two are pairing), and both
@@ -233,7 +239,7 @@ twice with the roles swapped. Names and addresses below are examples: the client
 5. **agent-bridge config, on the client:** `~/.config/agent-bridge/peers.json` (see [Configuration](#configuration)).
 6. **The peer's repo:** a clone of the same project. Add `.claude/worktrees/` to its `.gitignore` (or
    `.git/info/exclude`) so job worktrees don't show up in the owner's `git status` there; `doctor` warns otherwise.
-7. **Check:** `agent-bridge buildbox doctor` (Windows: `pwsh -File <plugin>/bin/agent-bridge.ps1 buildbox doctor`).
+7. **Check:** `agent-bridge buildbox doctor` (in Claude Code, or in a terminal after `agent-bridge install-cli`).
 
 ## Configuration
 
@@ -302,9 +308,9 @@ files it came from; `config --json` the merged JSON.
 
 ## Commands
 
-On macOS/Linux the plugin puts `agent-bridge` on Claude's PATH; from your own shell use
-`<plugin>/bin/agent-bridge`. On Windows: `pwsh -NoProfile -File <plugin>/bin/agent-bridge.ps1`. Both take the same
-commands and options: `agent-bridge [<peer>] <command> [options]`, inside the project's repo. `agent-bridge help`
+Inside Claude Code the plugin puts `agent-bridge` on the PATH; `agent-bridge install-cli` puts it on your own
+shell's (on Windows, as `agent-bridge.cmd`, which runs `bin/agent-bridge.ps1` in PowerShell 7). Both clients take the
+same commands and options: `agent-bridge [<peer>] <command> [options]`, inside the project's repo. `agent-bridge help`
 prints the full list.
 
 | Command | What it does |
@@ -350,7 +356,8 @@ prints the full list.
 | `monitor [<peer>] [--once] [--json] [--events] [--interval S]` | Every machine at once (see [Monitor](#monitor-every-machine-and-agent)): MACHINES, AGENTS, CONNECTED, JOBS, FEED, redrawn every 5 s (`q` quits); `--once`, `--json` for one look, `--events` one line per event (for Monitor). Works outside a repo. |
 | `integrate <codex\|antigravity\|gemini\|grok> [--dry-run\|--uninstall]`, `integrate --status` | Make agent-bridge usable from another agent CLI (see [Other agent CLIs](#other-agent-clis-codex-gemini-grok)). |
 | `hook <event> [--agent <cli>]` | Run by the agent CLIs' hooks: what a session does, into this machine's activity journal. |
-| `config [--json]`, `is-job <path>`, `version`, `help` | |
+| `install-cli [--dry-run\|--uninstall\|--status]` | Put `agent-bridge` on your shell's PATH (see [Install](#install)); it follows the plugin when Claude Code updates it. |
+| `config [--json]`, `is-job <path>`, `version`, `help` | `config` also shows the plugin's folder. |
 
 Exit codes: the job's own; 2 usage or a refusal; 65 an expected output is missing; 75 message queued; 124 timed out;
 125 the job ended without an exit code; 143 stopped; 255 the SSH link failed (one line says why).
@@ -414,8 +421,8 @@ agent-bridge integrate --status
 agent-bridge integrate codex --uninstall
 ```
 
-It puts `agent-bridge` on PATH (`~/.local/bin/agent-bridge`; on Windows `%LOCALAPPDATA%\agent-bridge\bin`, added to
-your user PATH), links the skill into that CLI's skills folder (Codex `~/.agents/skills`, Antigravity
+It puts `agent-bridge` on PATH (`install-cli`: `~/.local/bin/agent-bridge`; on Windows
+`%LOCALAPPDATA%\agent-bridge\bin`, added to your user PATH), links the skill into that CLI's skills folder (Codex `~/.agents/skills`, Antigravity
 `~/.gemini/config/skills`, Gemini CLI `~/.gemini/skills`, Grok `~/.grok/skills`; copied on Windows), turns each slash
 command into a skill that runs only when asked by name (`agent-bridge-offload`, `agent-bridge-handoff`, ...; for Gemini
 CLI, TOML commands `/agent-bridge:<name>`), and adds the activity hooks where the CLI's hook format is known: Codex

@@ -561,7 +561,7 @@ admin_flow() { # the plugin in a folder whose path holds a space and a quote: th
   owner_types "$code" "$A" sh pair --confirm > /dev/null & owner_types "$code" "$B" sh pair --confirm > /dev/null &
   wait
   for i in $(seq 1 20); do grep -qE '^phase=(done|failed)' "$A/cache/agent-bridge/pair/state" && break; sleep 1; done
-  check "admin dialog: the setup script's path arrives whole, as one argument" grep -qxF "$(cd "$P" && pwd)/setup/enable-ssh-$os.sh" "$T"/rec-admin/arg.*
+  check "admin dialog: the setup script's path arrives whole, as one argument" grep -qxF "$(cd "$P" && pwd -P)/setup/enable-ssh-$os.sh" "$T"/rec-admin/arg.*
   check "admin dialog: and the addresses and user, each as its own" sh -c "grep -qx 192.0.2.20 '$T'/rec-admin/arg.* && grep -qx ualpha '$T'/rec-admin/arg.*"
   check "admin dialog: the AppleScript text holds no value" sh -c "! grep -h -e argv -e 'do shell script' '$T'/rec-admin/arg.* | grep -q -e 'plug in' -e 192.0.2"
   expect_out "admin dialog: the owner's password let the peer in" "sshd=sshd: allows ualpha from 192.0.2.20" cat "$A/cache/agent-bridge/pair/state"
@@ -884,6 +884,29 @@ for c in sh ${have_pwsh:+ps}; do
   "${M[@]}" beta done mon --force > /dev/null 2>&1
 done
 unset XDG_STATE_HOME
+
+echo "== 12. the CLI on PATH (install-cli), and other agent CLIs (integrate)"
+abv="$("$AB" version)"
+for c in sh ${have_pwsh:+ps}; do
+  if [ "$c" = ps ]; then IC=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else IC=("$AB"); fi
+  F="$T/cli-$c"; mkdir -p "$F"; cur="$F/.local/share/agent-bridge/current"
+  ic() { env HOME="$F" XDG_DATA_HOME= XDG_STATE_HOME="$F/state" PATH="$F/.local/bin:$PATH" "$@"; }
+  ic "${IC[@]}" install-cli > /dev/null
+  expect_out "install-cli ($c): agent-bridge runs from any folder" "$abv" ic sh -c 'cd / && agent-bridge version'
+  check "install-cli ($c): again, nothing to do" test -z "$(ic "${IC[@]}" install-cli | grep -E '^(write|link) ')"
+  # A plugin update moves its folder: the next Claude Code session's hook (from the new folder) points the link there
+  V2="$T/cli-$c-v2/plugin"; mkdir -p "$V2"; cp -R "$root/bin" "$root/lib" "$root/skills" "$root/commands" "$root/setup" "$V2/"; V2="$(cd "$V2" && pwd -P)"
+  if [ "$c" = ps ]; then echo '{}' | ic pwsh -NoProfile -File "$V2/bin/agent-bridge.ps1" hook session-start --agent claude; else echo '{}' | ic "$V2/bin/agent-bridge" hook session-start --agent claude; fi
+  check "install-cli ($c): a session from the moved plugin points the link at it" test "$(readlink "$cur")" = "$V2"
+  expect_out "install-cli ($c): and the command follows it" "plugin: $V2" ic sh -c "cd '$T/here' && agent-bridge config"
+  echo '{}' | ic "$root/bin/agent-bridge" hook session-start --agent codex
+  check "install-cli ($c): another CLI's hook leaves it alone" test "$(readlink "$cur")" = "$V2"
+  ic "${IC[@]}" integrate codex > /dev/null
+  check "integrate ($c): codex's skill goes through the link" test "$(readlink "$F/.agents/skills/agent-bridge")" = "$cur/skills/agent-bridge"
+  check "integrate ($c): and its hooks too" grep -qF "$cur/bin/agent-bridge" "$F/.codex/hooks.json"
+  ic "${IC[@]}" install-cli --uninstall > /dev/null
+  check "install-cli --uninstall ($c): the command and the link are gone" test ! -e "$F/.local/bin/agent-bridge" -a ! -L "$cur"
+done
 
 echo
 echo "$pass passed, $fail failed"

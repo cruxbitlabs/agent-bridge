@@ -48,7 +48,7 @@ shopt -s nullglob
 
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
-plugin="$(cd "$(dirname "$src")/../.." && pwd)"
+plugin="$(cd "$(dirname "$src")/../.." && pwd -P)"
 . "$plugin/lib/discovery/dnssd.sh"
 
 # The background worker (pair --bg) also records why it stopped, so pair --bg and pair --status can say it

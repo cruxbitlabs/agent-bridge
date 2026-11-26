@@ -92,6 +92,8 @@
 # Seeing what every machine and agent does (the activity journal: lib/activity)
 #   monitor [<peer>] [--once] [--json] [--events] [--interval S]   every machine at once: machines, agent sessions,
 #                                             who is connected where, jobs, the latest events (works outside a repo)
+#   install-cli [--dry-run|--uninstall|--status]   put agent-bridge on your shell's PATH (~/.local/bin), kept on the
+#                                             plugin's current folder when Claude Code updates it
 #   integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status
 #                                             make agent-bridge usable from another agent CLI here (skill, commands,
 #                                             activity hooks); hook <event> [--agent <cli>] is what those hooks run
@@ -118,7 +120,7 @@ shopt -s nullglob
 AB_VERSION=0.3.0
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
-plugin="$(cd "$(dirname "$src")/.." && pwd)"
+plugin="$(cd "$(dirname "$src")/.." && pwd -P)"   # the plugin's real folder (not install-cli's link to it, which can move)
 case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*)   # Git Bash on Windows: the PowerShell client is the Windows one
   pw="$(command -v pwsh || command -v pwsh.exe || true)"
   [ -n "$pw" ] || { echo "agent-bridge: on Windows it runs in PowerShell 7: winget install Microsoft.PowerShell" >&2; exit 2; }
@@ -159,7 +161,7 @@ fi
 # an agent CLI's hook (into the activity journal)
 case "${1:-}" in discover|pair|unpair|advertise|fleet|lookup) rm -rf "$tmpd"; exec bash "$plugin/lib/pair/pair.sh" "$@" ;; esac
 [ "${1:-}" != hook ] || { shift; rm -rf "$tmpd"; exec bash "$plugin/lib/activity/hook.sh" "$@"; }
-[ "${1:-}" != integrate ] || { rm -rf "$tmpd"; exec bash "$plugin/lib/integrate/integrate.sh" "$@"; }   # other agent CLIs
+case "${1:-}" in integrate|install-cli) rm -rf "$tmpd"; exec bash "$plugin/lib/integrate/integrate.sh" "$@" ;; esac   # PATH, other agent CLIs
 # The plugin's monitor (watch --quiet) runs in every session: without jq there's nothing it can watch, so it stays silent
 case " $* " in *" watch "*) case " $* " in *" --quiet "*) [ -n "$jq" ] && [ -x "$jq" ] || exit 0 ;; esac ;; esac
 [ -n "$jq" ] && [ -x "$jq" ] || die "jq is needed (macOS 15+ ships /usr/bin/jq; on Linux install it with your package manager)"
@@ -1782,6 +1784,7 @@ case "$cmd" in
     if [ -n "$opt_json" ]; then "$jq" . <<< "$CFG"; exit 0; fi
     echo "this machine: $self   project: $project   session: $session"
     echo "repo: $main   bridge folder: $bridge"
+    echo "plugin: $plugin   (agent-bridge install-cli puts it on your shell's PATH)"
     if (( ${#cfg_files[@]} )); then echo "config files (later ones win): ${cfg_files[*]}"; else echo "config files: none (looked for $user_cfg, $main/.agent-bridge.json, $main/.agent-bridge.local.json)"; fi
     echo "default peer: ${AGENT_BRIDGE_PEER:-$(cfg .default_peer)}"
     for p in $(peer_names); do

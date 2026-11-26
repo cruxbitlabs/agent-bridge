@@ -8,6 +8,11 @@ machines run `agent-bridge pair`, the user confirms the same code on each, and e
 Use it when both machines have the plugin (or PowerShell 7 / bash and the plugin files) and share a LAN where mDNS
 works. Run `agent-bridge discover` first: if the other machine shows up when it runs `pair`, pair.
 
+Pairing runs `agent-bridge pair` in a terminal on the other machine, or `/agent-bridge:pair` in Claude Code there. For
+a terminal, `agent-bridge install-cli --status` there says whether `agent-bridge` is on the shell's PATH; if not, offer
+`agent-bridge install-cli` (it writes `~/.local/bin/agent-bridge`, or `%LOCALAPPDATA%\agent-bridge\bin` on Windows; the
+user's OK first). Do the same here if the user wants to run it in their own terminal.
+
 Otherwise (mDNS blocked, the peer has no plugin, or the user prefers it), walk the user through the manual steps
 below. Use the agent-bridge skill and the README's "Setup by hand" section. Go one step at a time, show each command
 before it runs, and wait for the user where a step happens on the other machine or needs their eyes. Never print,

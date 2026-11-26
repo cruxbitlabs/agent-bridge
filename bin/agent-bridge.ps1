@@ -60,6 +60,7 @@
   Seeing what every machine and agent does (the activity journal: lib/activity)
     monitor [<peer>] [--once] [--json] [--events] [--interval S]   every machine at once: machines, agent sessions,
                                               who is connected where, jobs, the latest events (works outside a repo)
+    install-cli [--dry-run|--uninstall|--status]   put agent-bridge on your PATH, kept on the plugin's current folder
     integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status   another agent CLI here;
                                               hook <event> [--agent <cli>] is what its hooks run; watch ... --quiet
   Other: config [--json]; locate-repo [--save <path>] (find this project's clone on the peer; a peer without "repo"
@@ -120,7 +121,7 @@ if ($Command -eq 'is-job') {
     if ($LASTEXITCODE -or -not $gd -or -not (Test-Path -LiteralPath "$gd/agent-bridge-job")) { exit 1 }
     ((Get-Content -LiteralPath "$gd/agent-bridge-job") -join ' '); exit 0
 }
-if ($Command -eq 'integrate') { $intArgs = @($args | Select-Object -Skip 1); & "$Plugin/lib/integrate/integrate.ps1" @intArgs; exit $LASTEXITCODE }   # other agent CLIs
+if ($Command -in 'integrate', 'install-cli') { & "$Plugin/lib/integrate/integrate.ps1" @args; exit $LASTEXITCODE }   # PATH, other agent CLIs
 if ($Command -eq 'hook') { $hookArgs = @($args | Select-Object -Skip 1); & "$Plugin/lib/activity/hook.ps1" @hookArgs; exit 0 }   # an agent CLI's hook: into the activity journal
 if ($Command -in 'discover', 'pair', 'unpair', 'advertise', 'fleet', 'lookup') {   # machine-wide, no repo needed
     & (Get-Process -Id $PID).Path -NoProfile -File "$Plugin/lib/pair/pair.ps1" @args; exit $LASTEXITCODE
@@ -1719,6 +1720,7 @@ try {
             if ($Opt.json) { $Cfg | ConvertTo-Json -Depth 8; break }
             "this machine: $Self   project: $Project   session: $Session"
             "repo: $Main   bridge folder: $Bridge"
+            "plugin: $Plugin   (agent-bridge install-cli puts it on your PATH)"
             if ($CfgFiles) { "config files (later ones win): $($CfgFiles -join ' ')" } else { "config files: none (looked for $UserCfg, $Main/.agent-bridge.json, $Main/.agent-bridge.local.json)" }
             "default peer: $(if ($env:AGENT_BRIDGE_PEER) { $env:AGENT_BRIDGE_PEER } else { $Cfg.default_peer })"
             foreach ($n in @($Peers.Keys)) {

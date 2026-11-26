@@ -15,6 +15,20 @@ try {
     $agent = 'claude'
     for ($i = 1; $i -lt $args.Count; $i++) { if ($args[$i] -eq '--agent' -and $i + 1 -lt $args.Count) { $agent = [string]$args[++$i] } }
     if ($agent -cnotmatch '^[a-z0-9-]{1,20}$') { $agent = 'other' }
+    # Claude Code moves the plugin when it updates it: keep install-cli's pointer on the folder this hook runs from (only
+    # once install-cli made it, and only from Claude Code's own hook, which always runs the plugin's current copy)
+    if ($ev -eq 'session-start' -and $agent -eq 'claude') {
+        $abRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+        if ($IsWindows) {
+            $abCur = Join-Path $env:LOCALAPPDATA 'agent-bridge\current.txt'
+            if ((Test-Path -LiteralPath $abCur) -and [IO.File]::ReadAllText($abCur).Trim() -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge.ps1")) { [IO.File]::WriteAllText($abCur, $abRoot) }
+        } else {
+            $abRoot = (& sh -c 'cd "$1" && pwd -P' _ $abRoot)
+            $abCur = "$(if ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } else { "$HOME/.local/share" })/agent-bridge/current"
+            $l = Get-Item -LiteralPath $abCur -Force -ErrorAction SilentlyContinue
+            if ($l -and $l.LinkType -and $l.LinkTarget -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge")) { [void](New-Item -ItemType SymbolicLink -Force -Path $abCur -Target $abRoot) }
+        }
+    }
     $payload = [Console]::In.ReadToEnd()
     if ($payload.Length -gt 1MB) { exit 0 }
     $cfgPath = if ($env:AGENT_BRIDGE_CONFIG) { $env:AGENT_BRIDGE_CONFIG } else { Join-Path (Join-Path $(if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HOME '.config' }) 'agent-bridge') 'peers.json' }
