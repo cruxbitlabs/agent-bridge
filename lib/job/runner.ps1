@@ -45,13 +45,22 @@ function New-MsgId { (Get-Date -Format 'yyyyMMddTHHmmss') + "-$($job.peer)-" + [
 $outDir = "$($job.bridge)/outbox/$($job.origin)"
 foreach ($d in $outDir, "$($job.bridge)/sent") { if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Force $d) } }
 # A task event for the job's task (job --task), into the outbox for the machine that started the job
+# Its stamp comes after the newest event the starting machine held for the task (task_floor) and after this job's own
+# earlier ones, whatever this machine's clock says: the fold orders by the stamp. It also goes into this machine's own
+# log of the task, so both boards show what the job did. One line of JSON.
+$script:TsLast = 0L; if ([string]$job.task_floor -cmatch '\A[0-9]{1,10}\z') { $script:TsLast = [long]$job.task_floor }
 function Write-TaskEvent([string]$Id, [string]$Subject, [string]$Body, $Data, [int]$Seq) {
+    $n = [DateTimeOffset]::Now.ToUnixTimeSeconds(); if ($n -le $script:TsLast) { $n = $script:TsLast + 1 }; $script:TsLast = $n
+    [IO.File]::WriteAllText("$jd/task-epoch", "$n`n")
     $msg = [ordered]@{ protocol = 'agent-bridge/2'; id = $Id; from = "$($job.peer)/job-$($job.name)"; from_host = $env:COMPUTERNAME
         to = "$($job.origin)/$($job.session)"; kind = 'task'; task = $job.task; thread = $job.task; reply_to = $job.task; seq = $Seq
-        created_at = (Get-Date -Format o); created_epoch = [DateTimeOffset]::Now.ToUnixTimeSeconds(); subject = $Subject; body = $Body; data = $Data
+        created_at = (Get-Date -Format o); created_epoch = $n; subject = $Subject; body = $Body; data = $Data
         refs = [ordered]@{ job = $job.name; branch = "bridge/$($job.origin)/$($job.name)-wt"; log = $log; peer = $job.peer } }
     $file = "$outDir/$Id.json"
-    [IO.File]::WriteAllText("$file.tmp-$PID", ($msg | ConvertTo-Json -Depth 5)); [IO.File]::Move("$file.tmp-$PID", $file, $true)
+    $line = $msg | ConvertTo-Json -Depth 5 -Compress
+    [IO.File]::WriteAllText("$file.tmp-$PID", "$line`n"); [IO.File]::Move("$file.tmp-$PID", $file, $true)
+    $tl = "$($job.bridge)/tasks/$($job.task).events"; [void](New-Item -ItemType Directory -Force "$($job.bridge)/tasks")
+    if (-not ((Test-Path -LiteralPath $tl) -and ([IO.File]::ReadAllText($tl)).Contains("`"id`":`"$Id`""))) { [IO.File]::AppendAllText($tl, "$line`n") }
 }
 # Push one outbox message to the machine that started the job, when back_ssh works (else the next exchange takes it)
 function Send-Back([string]$Id) {
@@ -131,7 +140,7 @@ foreach ($s in @($job.steps)) {
     if ($code -ne 0 -and $first -eq 0) { $first = $code }
     $si++
     # Progress waits in the outbox (the starting machine's watch or next exchange takes it): no push between steps
-    if ($job.task -and $si -lt $nsteps) { Write-TaskEvent (New-MsgId) "$($job.peer) job $($job.name): step $si/$nsteps" $line ([ordered]@{ event = 'progress'; pct = [int](100 * $si / $nsteps); step = $s; exit = $code }) $si }
+    if ($job.task -and $si -lt $nsteps) { Write-TaskEvent (New-MsgId) "$($job.peer) job $($job.name): step $si/$nsteps" $line ([ordered]@{ event = 'progress'; pct = [int][Math]::Floor(100 * $si / $nsteps); step = $s; exit = $code }) $si }
 }
 foreach ($p in $expect) {
     if (Test-Path -LiteralPath (Get-ExpectPath $p)) { $line = "expected output: $p" }

@@ -263,7 +263,7 @@ function Op-JobStart {
     $envMap = [ordered]@{}
     foreach ($kv in ((Get-Unb64 $AB_ENV_B64) -split "`n")) { if ($kv -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { $envMap[$Matches[1]] = $Matches[2] } }
     $job = [ordered]@{ name = $Name; origin = $Pfx; peer = $AB_PEER; wt = $wt; build = (Get-BuildDir $Name); bridge = $Bridge
-        bg = ($AB_BG -eq '1'); session = $AB_SESSION; reply_to = $AB_REPLY_TO; fail_fast = ($AB_FAIL_FAST -eq '1'); task = $AB_TASK; max_jobs = $AB_MAX_JOBS
+        bg = ($AB_BG -eq '1'); session = $AB_SESSION; reply_to = $AB_REPLY_TO; fail_fast = ($AB_FAIL_FAST -eq '1'); task = $AB_TASK; task_floor = $(if (Get-Variable AB_TASK_FLOOR -ErrorAction SilentlyContinue) { [string]$AB_TASK_FLOOR } else { '0' }); max_jobs = $AB_MAX_JOBS
         back_ssh = $AB_BACK_SSH; back_recv = $AB_BACK_RECV; steps = @($steps | ForEach-Object Id); env = $envMap
         cargo_target = ($AB_CARGO_TARGET -ne '0'); jobs = $AB_JOBS; started = (Get-Date -Format o); project = $ProjName
         expect = @((Get-Unb64 $AB_EXPECT_B64) -split "`n" | Where-Object { $_ }) }
@@ -537,11 +537,16 @@ function Op-Stop {
         $job = [IO.File]::ReadAllText("$jd/job.json") | ConvertFrom-Json
         if ($job.task -match '^[A-Za-z0-9-]+$') {
             $id = (Get-Date -Format 'yyyyMMddTHHmmss') + "-$AB_PEER-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
-            $out = "$Bridge/outbox/$($job.origin)"; [void](New-Item -ItemType Directory -Force $out)
+            $out = "$Bridge/outbox/$($job.origin)"; [void](New-Item -ItemType Directory -Force $out); [void](New-Item -ItemType Directory -Force "$Bridge/tasks")
+            # Stamped after the job's own last event (task-epoch, the runner's), whatever this machine's clock says
+            $now = [DateTimeOffset]::Now.ToUnixTimeSeconds(); $te = try { [IO.File]::ReadAllText("$jd/task-epoch").Trim() } catch { '' }
+            if ($te -cmatch '\A[0-9]{1,10}\z' -and [long]$te -ge $now) { $now = [long]$te + 1 }
             $m = [ordered]@{ protocol = 'agent-bridge/2'; id = $id; from = "$AB_PEER/job-$Name"; from_host = $env:COMPUTERNAME; to = "$($job.origin)/$($job.session)"; kind = 'task'
-                task = $job.task; thread = $job.task; reply_to = $job.task; seq = 99999; created_at = (Get-Date -Format o); created_epoch = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+                task = $job.task; thread = $job.task; reply_to = $job.task; seq = 99999; created_at = (Get-Date -Format o); created_epoch = $now
                 subject = "$AB_PEER job ${Name}: stopped"; body = "Job $Name on $AB_PEER was stopped (agent-bridge stop): exit 143."; data = [ordered]@{ event = 'failed'; exit = 143; pct = 100; job = $Name } }
-            [IO.File]::WriteAllText("$out/.tmp-$id", ($m | ConvertTo-Json -Depth 4)); [IO.File]::Move("$out/.tmp-$id", "$out/$id.json", $true)
+            $line = $m | ConvertTo-Json -Depth 4 -Compress
+            [IO.File]::WriteAllText("$out/.tmp-$id", "$line`n"); [IO.File]::Move("$out/.tmp-$id", "$out/$id.json", $true)
+            [IO.File]::AppendAllText("$Bridge/tasks/$($job.task).events", "$line`n")   # this machine's own copy: its board shows the job stopped
         }
     } catch { }
     $global:LASTEXITCODE = 0

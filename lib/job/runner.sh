@@ -34,20 +34,22 @@ if [ -s "$jd/expect.txt" ]; then
 fi
 
 new_id() { printf '%s-%s-%s' "$(date +%Y%m%dT%H%M%S)" "$job_peer" "$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | grep -E '^[0-9a-f]{8}$' || printf '%04x%04x' $RANDOM $RANDOM)"; }
-# A task event for the job's task (job --task): into the outbox for the machine that started the job
+# A task event for the job's task (job --task): into the outbox for the machine that started the job, and into this
+# machine's own log of the task, so both boards show what the job did. One line of JSON.
+# Its stamp comes after the newest event the starting machine held for the task (job_task_floor) and after this job's
+# own earlier ones, whatever this machine's clock says: the fold orders by the stamp. Call stamp before each post.
+ts_last="${job_task_floor:-0}"; [[ $ts_last =~ ^[0-9]{1,10}$ ]] || ts_last=0
+stamp() { local n; n=$(date +%s); if (( n <= ts_last )); then n=$(( ts_last + 1 )); fi; ts_last=$n; echo "$n" > "$jd/task-epoch"; }
 post() { # <id> task <subject> <body> <data json> <seq>
-  local out="$job_bridge/outbox/$job_origin"
-  mkdir -p "$out" "$job_bridge/sent"
-  {
-    printf '{\n  "protocol": "agent-bridge/2",\n  "id": %s,\n  "from": %s,\n  "from_host": %s,\n' \
-      "$(json_str "$1")" "$(json_str "$job_peer/job-$job_name")" "$(json_str "$(hostname -s 2>/dev/null || hostname)")"
-    printf '  "to": %s,\n  "kind": "task",\n  "task": %s,\n  "thread": %s,\n  "reply_to": %s,\n  "seq": %s,\n' \
-      "$(json_str "$job_origin/$job_session")" "$(json_str "$job_task")" "$(json_str "$job_task")" "$(json_str "$job_task")" "$6"
-    printf '  "created_at": %s,\n  "created_epoch": %s,\n  "subject": %s,\n  "body": %s,\n  "data": %s,\n' \
-      "$(json_str "$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/')")" "$(date +%s)" "$(json_str "$3")" "$(json_str "$4")" "$5"
-    printf '  "refs": {"job": %s, "branch": %s, "log": %s, "peer": %s}\n}\n' "$(json_str "$job_name")" \
-      "$(json_str "bridge/$job_origin/$job_name-wt")" "$(json_str "$jd/log.txt")" "$(json_str "$job_peer")"
-  } > "$out/.tmp-$1" && mv -f "$out/.tmp-$1" "$out/$1.json"
+  local out="$job_bridge/outbox/$job_origin" line
+  mkdir -p "$out" "$job_bridge/sent" "$job_bridge/tasks"
+  line="$(printf '{"protocol":"agent-bridge/2","id":%s,"from":%s,"from_host":%s,"to":%s,"kind":"task","task":%s,"thread":%s,"reply_to":%s,"seq":%s,"created_at":%s,"created_epoch":%s,"subject":%s,"body":%s,"data":%s,"refs":{"job":%s,"branch":%s,"log":%s,"peer":%s}}' \
+    "$(json_str "$1")" "$(json_str "$job_peer/job-$job_name")" "$(json_str "$(hostname -s 2>/dev/null || hostname)")" \
+    "$(json_str "$job_origin/$job_session")" "$(json_str "$job_task")" "$(json_str "$job_task")" "$(json_str "$job_task")" "$6" \
+    "$(json_str "$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/')")" "$ts_last" "$(json_str "$3")" "$(json_str "$4")" "$5" \
+    "$(json_str "$job_name")" "$(json_str "bridge/$job_origin/$job_name-wt")" "$(json_str "$jd/log.txt")" "$(json_str "$job_peer")")"
+  printf '%s\n' "$line" > "$out/.tmp-$1" && mv -f "$out/.tmp-$1" "$out/$1.json"
+  grep -qF "\"id\":$(json_str "$1")" "$job_bridge/tasks/$job_task.events" 2>/dev/null || printf '%s\n' "$line" >> "$job_bridge/tasks/$job_task.events"
 }
 # Push one outbox message to the machine that started the job, when back_ssh works (else the next exchange takes it)
 push() {
@@ -102,7 +104,7 @@ step_metrics() { # <step> <start epoch>: one "metrics" line for result.txt
     END { printf "metrics %s: duration_s=%d peak_cpu=%d min_ram_free_gb=%s\n", s, b - a, p, (m == "" ? "-" : m) }' "$jd/metrics.tsv"
 }
 # "started" once it holds a slot (a queued job is not running yet)
-[ -z "${job_task:-}" ] || { tid="$(new_id)"; post "$tid" task "$job_peer job $job_name: started" "Job $job_name started on $job_peer ($nsteps step(s))." '{"event": "started", "pct": 0}' 0; push "$tid" & }
+[ -z "${job_task:-}" ] || { tid="$(new_id)"; stamp; post "$tid" task "$job_peer job $job_name: started" "Job $job_name started on $job_peer ($nsteps step(s))." '{"event": "started", "pct": 0}' 0; push "$tid" & }
 start=$(date +%s); first=0; : > "$jd/result.txt"
 jj running steps "$nsteps" started "$start"; je started "$job_name" "$(paste -sd, - < "$jd/steps.txt")"
 while IFS= read -r s; do
@@ -125,7 +127,7 @@ while IFS= read -r s; do
   if [ "$code" -ne 0 ] && [ "$first" -eq 0 ]; then first=$code; fi
   si=$(( si + 1 ))
   if [ -n "${job_task:-}" ] && (( si < nsteps )); then
-    tid="$(new_id)"
+    tid="$(new_id)"; stamp
     post "$tid" task "$job_peer job $job_name: step $si/$nsteps" "$line" "{\"event\": \"progress\", \"pct\": $(( 100 * si / nsteps )), \"step\": $(json_str "$s"), \"exit\": $code}" "$si"
     push "$tid" &
   fi
@@ -155,7 +157,7 @@ Last lines:
 $(tail -n 15 "$jd/log.txt")"
 if [ -n "${job_task:-}" ]; then
   ev="done"; [ "$first" -eq 0 ] || ev=failed
-  post "$id" task "$job_peer job $job_name: $ev, exit $first after $min min" "$body" "{\"event\": \"$ev\", \"exit\": $first, \"pct\": 100, \"job\": $(json_str "$job_name")}" $(( nsteps + 1 ))
+  stamp; post "$id" task "$job_peer job $job_name: $ev, exit $first after $min min" "$body" "{\"event\": \"$ev\", \"exit\": $first, \"pct\": 100, \"job\": $(json_str "$job_name")}" $(( nsteps + 1 ))
   push "$id"
   exit "$first"
 fi

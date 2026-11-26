@@ -269,7 +269,7 @@ op_job_start() {
     ab_q job_name "$name"; ab_q job_origin "$pfx"; ab_q job_peer "$AB_PEER"; ab_q job_wt "$wt"; ab_q job_build "$(bd_of "$name")"
     ab_q job_bridge "$bridge"; ab_q job_bg "$AB_BG"; ab_q job_session "$AB_SESSION"; ab_q job_reply_to "${AB_REPLY_TO:-}"
     ab_q job_fail_fast "$AB_FAIL_FAST"; ab_q job_shell "$(ab_login_shell)"; ab_q job_back_ssh "${AB_BACK_SSH:-}"
-    ab_q job_back_recv "${AB_BACK_RECV:-}"; ab_q job_task "${AB_TASK:-}"; ab_q job_max "${AB_MAX_JOBS:-}"
+    ab_q job_back_recv "${AB_BACK_RECV:-}"; ab_q job_task "${AB_TASK:-}"; ab_q job_task_floor "${AB_TASK_FLOOR:-0}"; ab_q job_max "${AB_MAX_JOBS:-}"
     ab_q job_project "${repo##*/}"
   } > "$jd/job.env"
   # The runner writes the job's progress into this machine's activity journal with the same functions
@@ -549,16 +549,20 @@ op_stop() {
 }
 # A stopped job that works for a task: its task fails (exit 143), so the creator's task wait ends; into the outbox
 ab_stop_event() {
-  local task origin session id out
+  local task origin session id out e now line
   task="$(sed -n "s/^job_task=//p" "$1/job.env" | tr -d "'")"; [[ $task =~ ^[A-Za-z0-9-]+$ ]] || return 0
   origin="$(sed -n "s/^job_origin=//p" "$1/job.env" | tr -d "'")"; session="$(sed -n "s/^job_session=//p" "$1/job.env" | tr -d "'")"
   js() { printf '%s' "$1" | awk 'BEGIN { ORS = ""; printf "\"" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); if (NR > 1) printf "\\n"; printf "%s", $0 } END { printf "\"" }'; }
   id="$(date +%Y%m%dT%H%M%S)-$AB_PEER-$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | grep -E '^[0-9a-f]{8}$' || printf '%04x%04x' $RANDOM $RANDOM)"
-  out="$bridge/outbox/$origin"; mkdir -p "$out"
-  printf '{"protocol": "agent-bridge/2", "id": %s, "from": %s, "from_host": %s, "to": %s, "kind": "task", "task": %s, "thread": %s, "reply_to": %s, "seq": 99999, "created_at": %s, "created_epoch": %s, "subject": %s, "body": %s, "data": {"event": "failed", "exit": 143, "pct": 100, "job": %s}}\n' \
+  out="$bridge/outbox/$origin"; mkdir -p "$out" "$bridge/tasks"
+  # Stamped after the job's own last event (task-epoch, the runner's), whatever this machine's clock says
+  e="$(cat "$1/task-epoch" 2>/dev/null)"; now="$(date +%s)"
+  case $e in ''|*[!0-9]*) ;; *) [ "$e" -lt "$now" ] || now=$((e + 1)) ;; esac
+  line="$(printf '{"protocol":"agent-bridge/2","id":%s,"from":%s,"from_host":%s,"to":%s,"kind":"task","task":%s,"thread":%s,"reply_to":%s,"seq":99999,"created_at":%s,"created_epoch":%s,"subject":%s,"body":%s,"data":{"event":"failed","exit":143,"pct":100,"job":%s}}' \
     "$(js "$id")" "$(js "$AB_PEER/job-$name")" "$(js "$(hostname -s 2>/dev/null || hostname)")" "$(js "$origin/$session")" "$(js "$task")" "$(js "$task")" "$(js "$task")" \
-    "$(js "$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/')")" "$(date +%s)" "$(js "$AB_PEER job $name: stopped")" "$(js "Job $name on $AB_PEER was stopped (agent-bridge stop): exit 143.")" "$(js "$name")" \
-    > "$out/.tmp-$id" && mv -f "$out/.tmp-$id" "$out/$id.json"
+    "$(js "$(date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/')")" "$now" "$(js "$AB_PEER job $name: stopped")" "$(js "Job $name on $AB_PEER was stopped (agent-bridge stop): exit 143.")" "$(js "$name")")"
+  printf '%s\n' "$line" > "$out/.tmp-$id" && mv -f "$out/.tmp-$id" "$out/$id.json"
+  printf '%s\n' "$line" >> "$bridge/tasks/$task.events"   # this machine's own copy: its board shows the job stopped
 }
 
 op_ls() {
