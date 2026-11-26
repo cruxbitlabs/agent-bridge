@@ -1,0 +1,1 @@
+{"protocol":"agent-bridge/1","id":"ID","from":"beta/job-tests","from_host":"h","to":"alpha/main","kind":"done","reply_to":null,"created_at":"2026-11-26T10:15:00+01:00","created_epoch":1795000000,"subject":"s","body":"b","refs":{"job":"tests","branch":"bridge/alpha/tests-wt","log":"/x/log.txt","exit":0,"peer":"beta"}}

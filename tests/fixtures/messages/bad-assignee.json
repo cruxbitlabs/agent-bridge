@@ -1,0 +1,1 @@
+{"id":"ID","task":"t1","from":"beta/x","to":"alpha/any","kind":"task","created_epoch":101,"subject":"s","body":"","data":{"event":"reassigned","assignee":"nowhere"}}

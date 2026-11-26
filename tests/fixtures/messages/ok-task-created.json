@@ -1,0 +1,1 @@
+{"id":"ID","task":"ID","thread":"ID","reply_to":null,"seq":3,"priority":"high","from":"beta/lead","to":"alpha/any","kind":"task","created_epoch":100,"subject":"[task] x","body":"b","refs":{},"data":{"event":"created","title":"T","after":["t0"],"parent":"t9","job":"tests","branch":"feat/x"}}

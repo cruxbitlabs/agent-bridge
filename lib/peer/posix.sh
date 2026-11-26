@@ -655,29 +655,32 @@ op_run() {
   "$(ab_login_shell)" -lc "$code" < /dev/null
 }
 
-# A message from the client must be from the client's machine and for this one: a client can't speak for a third
-# machine. Without jq here, nothing on this machine folds or reads the inbox anyway (its client needs jq).
-AB_MSG_CHECK='def m: if type == "string" then split("/")[0] else null end;
-  if type != "object" then "not a JSON object" elif .id != $id then "its id is not \($id)"
-  elif (.from | m) != $from then "it says it is from \(.from | tostring), but \($from) delivered it"
-  elif (.to | m) != $to then "it is for \(.to | tostring), not \($to)" else "ok" end'
+# A message from the client must be from the client's machine, for this one, and look like a message: the client sends
+# the rule (AB_MSG_DEFS, lib/msg/check.jq) with the exchange. This is a first look for the sender's sake (it is told
+# at once what was refused): the code is the sender's, so this machine's own client checks its inbox again before it
+# uses anything in it. Without jq here only the size is checked.
+AB_MSG_ONE=' if length != 1 then "not JSON" else .[0] | msg_reason($id; $from; $to) end'
 ab_accept() { # <decoded file> <id>
-  local t=$1 id=$2 why=ok jq; jq="$(command -v jq || true)"
+  local t=$1 id=$2 why=ok jq dst="$bridge/inbox/$2.json"; jq="$(command -v jq || true)"
   if [ "$(wc -c < "$t" | tr -d ' ')" -gt 1048576 ]; then why="larger than 1 MB"
-  elif [ -n "$jq" ]; then why="$("$jq" -r --arg id "$id" --arg from "$pfx" --arg to "$AB_PEER" "$AB_MSG_CHECK" "$t" 2>/dev/null)" || why="not JSON"; fi
-  if [ "$why" = ok ]; then mv -f "$t" "$bridge/inbox/$id.json"; return 0; fi
+  elif [ -n "$jq" ] && [ -n "${AB_MSG_DEFS:-}" ]; then why="$("$jq" -r -s --arg id "$id" --arg from "$pfx" --arg to "$AB_PEER" "$AB_MSG_DEFS$AB_MSG_ONE" "$t" 2>/dev/null)" || why="not JSON"; fi
+  # The first one wins: a hard link never replaces a file that is there
+  if [ "$why" = ok ]; then ln "$t" "$dst" 2>/dev/null || { [ -e "$dst" ] || mv -f "$t" "$dst"; }; return 0; fi
   mkdir -p "$bridge/rejected"; mv -f "$t" "$bridge/rejected/$id.json"
   printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "$pfx" "$why" >> "$bridge/rejected.log"
   echo "REJECTED $id $why"
 }
 op_exchange() {
+  # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
+  if ! { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; }; then echo NOREPO; return 0; fi
   ab_init
   local id b64 out="$bridge/outbox/$pfx" f b
   while IFS="$(printf '\t')" read -r id b64; do
     case $id in ''|*[!A-Za-z0-9-]*) continue ;; esac
-    [ -n "$b64" ] || continue
-    if [ ! -e "$bridge/inbox/$id.json" ] && [ ! -e "$bridge/archive/$id.json" ]; then
-      ab_unb64 "$b64" > "$bridge/inbox/.tmp-$id-$$" && ab_accept "$bridge/inbox/.tmp-$id-$$" "$id"
+    if [ -e "$bridge/rejected/$id.json" ]; then echo "REJECTED $id it was rejected before (see rejected.log there)"
+    elif [ ! -e "$bridge/inbox/$id.json" ] && [ ! -e "$bridge/archive/$id.json" ]; then
+      ab_unb64 "$b64" > "$bridge/inbox/.tmp-$id-$$" || : > "$bridge/inbox/.tmp-$id-$$"   # (not base64: an empty file, rejected)
+      ab_accept "$bridge/inbox/.tmp-$id-$$" "$id"
       rm -f "$bridge/inbox/.tmp-$id-$$"
     fi
     echo "ACK $id"
@@ -686,8 +689,16 @@ $(ab_unb64 "${AB_INCOMING:-}")
 EOF
   for f in "$out"/*.json; do b="${f##*/}"; echo "MSG ${b%.json} $(base64 < "$f" | tr -d '\n')"; done
 }
+# What the client took goes to sent/; what it wouldn't take (AB_REFUSED) goes to refused/, with a line in refused.log
+# for this machine's watch
 op_confirm() {
   local id
+  for id in ${AB_REFUSED:-}; do
+    case $id in *[!A-Za-z0-9-]*) continue ;; esac
+    [ -f "$bridge/outbox/$pfx/$id.json" ] || continue
+    mkdir -p "$bridge/refused"; mv -f "$bridge/outbox/$pfx/$id.json" "$bridge/refused/$id.json"
+    printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "$pfx" "it isn't a message $pfx reads (its rejected.log says why)" >> "$bridge/refused.log"
+  done
   for id in $AB_IDS; do
     case $id in *[!A-Za-z0-9-]*) continue ;; esac
     [ -f "$bridge/outbox/$pfx/$id.json" ] && mv -f "$bridge/outbox/$pfx/$id.json" "$bridge/sent/$id.json"

@@ -417,21 +417,57 @@ $PosixRun = 'bash -c ''f=$(mktemp) && base64 --decode > $f && bash $f < /dev/nul
 # The command a peer runs (ssh <back_ssh> <this>) to drop a done message into this machine's inbox ("<id>`t<b64>")
 # A message that arrives must come from the machine that delivered it, for this machine: anything else (a peer
 # speaking for a third machine, a message for someone else, not JSON) is kept in rejected/ and never folded or read
+# A message that arrives must come from the machine that delivered it, for this machine, and look like a message
+# (lib/msg/check.ps1, the twin of lib/msg/check.jq: the one rule, here and on the peer side). Anything else is kept in
+# rejected/ and never folded or read. A message this machine pulls is checked here; one a peer pushes is checked by
+# code that peer sent, so this machine's own client checks whatever is in its inbox again before it uses it
+# (Test-InboxFile).
+. "$Plugin/lib/msg/check.ps1"
+$MsgDefs = [IO.File]::ReadAllText("$Plugin/lib/msg/check.jq") -replace "`r", ''   # the same rule as jq, for macOS/Linux peers
+$MsgOne = ' if length != 1 then "not JSON" else .[0] | msg_reason($id; $from; $to) end'
 function Test-Msg([string]$Path, [string]$Id, [string]$From, [string]$To) {
     if ([IO.FileInfo]::new($Path).Length -gt 1MB) { return 'larger than 1 MB' }   # (not Get-Item: it doesn't see dotfiles off Windows)
-    try { $m = [IO.File]::ReadAllText($Path) | ConvertFrom-Json -AsHashtable } catch { return 'not JSON' }
-    if ($m -isnot [Collections.IDictionary]) { return 'not a JSON object' }
-    if ([string]$m['id'] -cne $Id) { return "its id is not $Id" }
-    $fm = if ($m['from'] -is [string]) { ($m['from'] -split '/', 2)[0] } else { $null }
-    if ($fm -cne $From) { return "it says it is from $($m['from']), but $From delivered it" }
-    $tm = if ($m['to'] -is [string]) { ($m['to'] -split '/', 2)[0] } else { $null }
-    if ($tm -cne $To) { return "it is for $($m['to']), not $To" }
-    'ok'
+    Get-AbMsgReason ([IO.File]::ReadAllText($Path)) $Id $From $To
 }
 function Save-Rejected([string]$File, [string]$Id, [string]$From, [string]$Why) {
     $rd = "$Bridge/rejected"; if (-not (Test-Path -LiteralPath $rd)) { [void](New-Item -ItemType Directory -Force $rd) }
-    [IO.File]::Move($File, "$rd/$Id.json", $true)
+    try { [IO.File]::Move($File, "$rd/$Id.json", $true) } catch { Remove-Item -LiteralPath $File -Force -ErrorAction SilentlyContinue }
     [IO.File]::AppendAllText("$Bridge/rejected.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$Id`t$From`t$Why`n")
+}
+# Into the inbox unless that id is already there or filed away. The first one wins (a move that never replaces a
+# file), so two processes that pulled the same message leave one copy and reject nothing.
+function Add-ToInbox([string]$Temp, [string]$Id) {
+    $dst = "$Bridge/inbox/$Id.json"
+    if (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Bridge/archive/$Id.json")) { try { [IO.File]::Move($Temp, $dst, $false) } catch { } }
+    Remove-Item -LiteralPath $Temp -Force -ErrorAction SilentlyContinue
+}
+# This machine's own look at a file in its inbox, before anything prints or folds it: $true when it is a message for
+# this machine; otherwise it goes to rejected/ (watch says so)
+function Test-InboxFile($File) {
+    $why = try { Test-Msg $File.FullName $File.BaseName '' $Self } catch { 'not JSON' }
+    if ($why -eq 'ok') { return $true }
+    try { Save-Rejected $File.FullName $File.BaseName '(found in the inbox)' $why } catch { }
+    $false
+}
+function Assert-MsgId([string]$Id) { if ($Id -cnotmatch '\A[A-Za-z0-9-]{1,128}\z') { Stop-Usage "a message id is letters, digits and dashes: '$Id'" } }
+# A message found on this machine, ready to show: one still in the inbox is checked first
+function Get-VettedMsg([string]$Id) {
+    $f = Find-Msg $Id; if (-not $f) { Stop-Usage "no message $Id on this machine (agent-bridge inbox)" }
+    if ($f -like "$Bridge/inbox/*" -and -not (Test-InboxFile ([IO.FileInfo]::new($f)))) {
+        Stop-Usage "$Id isn't a message agent-bridge reads ($((([IO.File]::ReadAllLines("$Bridge/rejected.log") | Select-Object -Last 1) -split "`t", 4)[3])): it is in $Bridge/rejected/ now"
+    }
+    $f
+}
+# A message of this machine's that the other side wouldn't take: out of the outbox into refused/, with a line in
+# refused.log (watch says so)
+$script:ExRefused = @(); $script:ExRefusedWhy = ''
+function Save-Refused([string]$Id, [string]$By, [string]$Why) {
+    $rd = "$Bridge/refused"; if (-not (Test-Path -LiteralPath $rd)) { [void](New-Item -ItemType Directory -Force $rd) }
+    $Why = (Remove-Ctl $Why) -replace "`t", ''; if ($Why.Length -gt 200) { $Why = $Why.Substring(0, 200) }
+    if (Test-Path -LiteralPath "$Bridge/outbox/$By/$Id.json") { [IO.File]::Move("$Bridge/outbox/$By/$Id.json", "$rd/$Id.json", $true) }
+    [IO.File]::AppendAllText("$Bridge/refused.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$Id`t$By`t$Why`n")
+    $script:ExRefused += $Id; $script:ExRefusedWhy = $Why
+    Say "$By rejected message ${Id}: $Why (it is in $Bridge/refused/, not sent)"
 }
 function Get-BackRecv {
     if ($OnWindows) {
@@ -452,10 +488,10 @@ if (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$b/arc
         try { $m = [IO.File]::ReadAllText($t) | ConvertFrom-Json -AsHashtable } catch { $m = $null }
         if ($m -isnot [Collections.IDictionary]) { $why = 'not a JSON object' }
         elseif ([string]$m['id'] -cne $id) { $why = "its id is not $id" }
-        elseif (-not ($m['from'] -is [string] -and ($m['from'] -split '/', 2)[0] -ceq $from)) { $why = "it says it is from $($m['from']), but $from delivered it" }
-        elseif (-not ($m['to'] -is [string] -and ($m['to'] -split '/', 2)[0] -ceq $self)) { $why = "it is for $($m['to']), not $self" }
+        elseif (-not ($m['from'] -is [string] -and ($m['from'] -split '/', 2)[0] -ceq $from)) { $why = "it says it is from another machine, but $from delivered it" }
+        elseif (-not ($m['to'] -is [string] -and ($m['to'] -split '/', 2)[0] -ceq $self)) { $why = "it is for another machine, not $self" }
     }
-    if ($why -eq 'ok') { [IO.File]::Move($t, $dst, $true) }
+    if ($why -eq 'ok') { try { [IO.File]::Move($t, $dst, $false) } catch { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue } }
     else {
         if (-not (Test-Path -LiteralPath "$b/rejected")) { [void](New-Item -ItemType Directory -Force "$b/rejected") }
         [IO.File]::Move($t, "$b/rejected/$id.json", $true)
@@ -467,7 +503,7 @@ exit 0
         $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s.Replace('__BRIDGE__', $Bridge.Replace("'", "''")).Replace('__FROM__', $Peer).Replace('__SELF__', $Self)))
         return "pwsh -NoProfile -NonInteractive -EncodedCommand $enc; exit `$LASTEXITCODE"
     }
-    $check = 'def m: if type == "string" then split("/")[0] else null end; if type != "object" then "not a JSON object" elif .id != $id then "its id is not \($id)" elif (.from | m) != $from then "it says it is from \(.from | tostring), but \($from) delivered it" elif (.to | m) != $to then "it is for \(.to | tostring), not \($to)" else "ok" end'
+    $check = $MsgDefs + $MsgOne
     $s = "bridge=$(QSh $Bridge) from=$(QSh $Peer) self=$(QSh $Self) check=$(QSh $check)`n" + @'
 IFS="$(printf '\t')" read -r id b64
 case $id in ""|*[!A-Za-z0-9-]*) exit 2 ;; esac
@@ -477,8 +513,8 @@ mkdir -p "$bridge/inbox" "$bridge/archive"
 [ -e "$bridge/inbox/$id.json" ] || [ -e "$bridge/archive/$id.json" ] && exit 0
 t="$bridge/inbox/.tmp-$id-$$"
 printf "%s" "$b64" | base64 --decode > "$t" || { rm -f "$t"; exit 2; }
-why="$( [ "$(wc -c < "$t" | tr -d " ")" -le 1048576 ] && "$jq" -r --arg id "$id" --arg from "$from" --arg to "$self" "$check" "$t" 2>/dev/null || echo "not JSON, or larger than 1 MB")"
-if [ "$why" = ok ]; then mv -f "$t" "$bridge/inbox/$id.json"; exit 0; fi
+why="$( [ "$(wc -c < "$t" | tr -d " ")" -le 1048576 ] && "$jq" -r -s --arg id "$id" --arg from "$from" --arg to "$self" "$check" "$t" 2>/dev/null || echo "not JSON, or larger than 1 MB")"
+if [ "$why" = ok ]; then ln "$t" "$bridge/inbox/$id.json" 2>/dev/null || { [ -e "$bridge/inbox/$id.json" ] || mv -f "$t" "$bridge/inbox/$id.json"; }; rm -f "$t"; exit 0; fi
 mkdir -p "$bridge/rejected"; mv -f "$t" "$bridge/rejected/$id.json"
 printf "%s\t%s\t%s\t%s\n" "$(date +%s)" "$id" "$from" "$why" >> "$bridge/rejected.log"
 '@
@@ -493,7 +529,7 @@ function Invoke-PeerOp([string]$Op, [System.Collections.Specialized.OrderedDicti
     $sb = [Text.StringBuilder]::new()
     foreach ($k in $all.Keys) { if ($P.Os -eq 'windows') { [void]$sb.Append("`$$k = $(QPs ([string]$all[$k]))`n") } else { [void]$sb.Append("$k=$(QSh ([string]$all[$k]))`n") } }
     # The peer's activity journal (lib/activity) goes ahead of the peer side, which records what this machine does there
-    if ($P.Os -eq 'windows') { [void]$sb.Append("`n" + [IO.File]::ReadAllText("$Plugin/lib/activity/journal.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/peer/windows.ps1") + "`nInvoke-AbOp $(QPs $Op)`n"); $rc = "pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $Boot; exit `$LASTEXITCODE" }
+    if ($P.Os -eq 'windows') { [void]$sb.Append("`n" + [IO.File]::ReadAllText("$Plugin/lib/activity/journal.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/msg/check.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/peer/windows.ps1") + "`nInvoke-AbOp $(QPs $Op)`n"); $rc = "pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $Boot; exit `$LASTEXITCODE" }
     else { [void]$sb.Append("`n" + ([IO.File]::ReadAllText("$Plugin/lib/activity/journal.sh") -replace "`r", '') + "`n" + ([IO.File]::ReadAllText("$Plugin/lib/peer/posix.sh") -replace "`r", '') + "`nab_op $(QSh $Op)`n"); $rc = $PosixRun }
     Invoke-Ssh $rc ((B64 $sb.ToString()) + "`n") $Timeout -Capture:$Capture -Quiet:$Quiet
 }
@@ -534,7 +570,7 @@ function Set-Read([string]$Id) { if ($Id -match '^[A-Za-z0-9-]+$') { [IO.File]::
 # sequence in a subject can move the cursor, recolour or retitle anything (C0 and C1, except tab and newline)
 function Remove-Ctl([string]$s) { $s -replace '[\x00-\x08\x0B-\x1F\x7F-\x9F]', '' }
 function Format-Event($m) {
-    "msg id=$($m.id) kind=$($m.kind) from=$($m.from) to=$($m.to) reply_to=$(if ($m.reply_to) { $m.reply_to } else { '-' }) subject=$(ConvertTo-Json -Compress ([string]$m.subject))" +
+    "msg id=$($m.id) kind=$($m.kind) from=$($m.from) to=$($m.to) reply_to=$(if ($m.reply_to) { $m.reply_to } else { '-' }) subject=$(ConvertTo-Json -Compress $(if (([string]$m.subject).Length -gt 200) { ([string]$m.subject).Substring(0, 200) } else { [string]$m.subject }))" +
     $(if ($m.priority -and $m.priority -ne 'normal') { " priority=$($m.priority)" }) +
     $(if ($m.task) { " task=$($m.task) event=$(if ($m.data.event) { $m.data.event } else { '-' })" + $(if ($null -ne $m.data.pct) { " pct=$($m.data.pct)" }) })
 }
@@ -597,55 +633,80 @@ function New-MsgJson([string]$Id, [string]$Kind, [string]$To, [string]$Body, [st
 # back). Duplicates are dropped by id, so a retry never doubles a message. Returns the ssh result.
 $script:ExGot = @()
 function Invoke-Exchange([switch]$Quiet) {
+    # Returns the ssh result; Code is 0 when the exchange was made (a confirm that then fails changes nothing: the peer
+    # offers those messages again, and they are dropped here by id), 3 when the peer has no clone of this project
+    # (nothing can be delivered there yet). $script:ExRefused: this machine's messages the peer wouldn't take.
     Initialize-LocalBridge
+    $script:ExGot = @(); $script:ExRefused = @(); $script:ExNoRepo = $false
     $ob = "$Bridge/outbox/$Peer"; if (-not (Test-Path -LiteralPath $ob)) { [void](New-Item -ItemType Directory -Force $ob) }
     $lines = foreach ($f in @(Get-ChildItem -LiteralPath $ob -Filter '*.json' -File -ErrorAction SilentlyContinue)) { "$($f.BaseName)`t" + (B64File $f.FullName) }
-    $r = Invoke-PeerOp exchange ([ordered]@{ AB_INCOMING = (B64 ((@($lines) -join "`n") + "`n")) }) 60 -Capture -Quiet:$Quiet
+    $r = Invoke-PeerOp exchange ([ordered]@{ AB_INCOMING = (B64 ((@($lines) -join "`n") + "`n")); AB_MSG_DEFS = $MsgDefs }) 60 -Capture -Quiet:$Quiet
     if ($r.Code) { return $r }
-    $got = @()
+    $got = @(); $bad = @()
     foreach ($line in ($r.Out -split "`n")) {
         $line = $line.TrimEnd()
-        if ($line -match '^ACK ([A-Za-z0-9-]+)$') { $id = $Matches[1]; if (Test-Path -LiteralPath "$ob/$id.json") { [IO.File]::Move("$ob/$id.json", "$Bridge/sent/$id.json", $true) } }
-        elseif ($line -match '^MSG ([A-Za-z0-9-]+) (\S+)$') {
-            $id = $Matches[1]
-            if (-not (Test-Path -LiteralPath "$Bridge/inbox/$id.json") -and -not (Test-Path -LiteralPath "$Bridge/archive/$id.json")) {
+        if ($line -ceq 'NOREPO') { $script:ExNoRepo = $true }
+        elseif ($line -match '^REJECTED ([A-Za-z0-9-]+) (.*)$') { $rid = $Matches[1]; $rwhy = $Matches[2]; Save-Refused $rid $Peer $rwhy }
+        elseif ($line -match '^ACK ([A-Za-z0-9-]+)$') { $id = $Matches[1]; if (Test-Path -LiteralPath "$ob/$id.json") { [IO.File]::Move("$ob/$id.json", "$Bridge/sent/$id.json", $true) } }
+        elseif ($line -match '^MSG ([A-Za-z0-9-]+) (\S*)$') {
+            $id = $Matches[1]; $b = $Matches[2]
+            if (Test-Path -LiteralPath "$Bridge/rejected/$id.json") { $bad += $id }   # (offered again: it stays rejected)
+            elseif (-not (Test-Path -LiteralPath "$Bridge/inbox/$id.json") -and -not (Test-Path -LiteralPath "$Bridge/archive/$id.json")) {
                 $t = "$Bridge/inbox/.tmp-$id-$PID"
-                try { [IO.File]::WriteAllBytes($t, [Convert]::FromBase64String($Matches[2])) } catch { [IO.File]::WriteAllText($t, '') }
+                try { [IO.File]::WriteAllBytes($t, [Convert]::FromBase64String($b)) } catch { [IO.File]::WriteAllText($t, '') }
+                if ($env:AGENT_BRIDGE_TEST_HOLD) {   # (the tests' seam: two pulls of one message)
+                    [IO.File]::WriteAllText("$($env:AGENT_BRIDGE_TEST_HOLD)/held", ''); while (-not (Test-Path -LiteralPath "$($env:AGENT_BRIDGE_TEST_HOLD)/go")) { Start-Sleep -Milliseconds 200 }
+                }
                 $why = Test-Msg $t $id $Peer $Self
-                if ($why -eq 'ok') { [IO.File]::Move($t, "$Bridge/inbox/$id.json", $true) }
-                else { Save-Rejected $t $id $Peer $why; Say "rejected message $id from ${Peer}: $why (kept in $Bridge/rejected/)" }
+                if ($why -eq 'ok') { Add-ToInbox $t $id }
+                else { Save-Rejected $t $id $Peer $why; Say "rejected message $id from ${Peer}: $why (kept in $Bridge/rejected/)"; $bad += $id }
             }
             $got += $id
         }
-        elseif ($line -match '^REJECTED ([A-Za-z0-9-]+) (.*)$') { Say "$Peer rejected message $($Matches[1]): $($Matches[2])" }
     }
-    if ($got) { [void](Invoke-PeerOp confirm ([ordered]@{ AB_IDS = ($got -join ' ') }) 60 -Capture -Quiet:$Quiet) }
     $script:ExGot = $got
+    if ($script:ExNoRepo) {
+        $r.Code = 3; $r | Add-Member -NotePropertyName Reason -NotePropertyValue "$Peer has no clone of '$Project' at $($P.Repo): nothing can be delivered there yet" -Force
+        return $r
+    }
+    if ($got) { try { [void](Invoke-PeerOp confirm ([ordered]@{ AB_IDS = ($got -join ' '); AB_REFUSED = ($bad -join ' ') }) 60 -Capture -Quiet) } catch { } }
     $r
 }
-function Write-Pulled { foreach ($id in $script:ExGot) { $p = "$Bridge/inbox/$id.json"; if (Test-Path -LiteralPath $p) { Say (Format-Event (Read-Msg $p)) } } }
+function Write-Pulled { foreach ($id in $script:ExGot) { $p = "$Bridge/inbox/$id.json"; if (Test-Path -LiteralPath $p) { try { Say (Format-Event (Read-Msg $p)) } catch { Say "unreadable id=$id" } } } }
 # With -Throttle <s> (watch): a peer that a process here exchanged with in the last <s> seconds is skipped, and its link
-# state is the one that process saw, so ten sessions watching make one exchange per peer per interval, not ten
+# state is the one that process saw, so ten sessions watching make one exchange per peer per interval, not ten.
+# A peer that has no clone of this project isn't down: its name goes to $script:ExNoBox (there's no mailbox to reach).
+$script:ExNoBox = @()
 function Invoke-ExchangeAll([int]$Throttle = 0) { # with the chosen peer, or every peer; returns "<peer>: <reason>" lines for the ones that failed
-    $saved = $script:Peer; $down = @(); $all = @()
+    $saved = $script:Peer; $down = @(); $all = @(); $script:ExNoBox = @()
     $names = if ($saved) { @($saved) } else { @($Peers.Keys) }
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     foreach ($n in $names) {
         $st = "$Bridge/.exchanged-$n"
         if ($Throttle -gt 0 -and (Test-Path -LiteralPath $st)) {
             $l = @([IO.File]::ReadAllLines($st))
-            if ($l.Count -and $l[0] -match '^\d+$' -and ($now - [long]$l[0]) -lt $Throttle) { if ($l.Count -gt 1 -and $l[1]) { $down += $l[1] }; continue }
+            if ($l.Count -and (Test-Num $l[0]) -and ($now - [long]$l[0]) -lt $Throttle) { if ($l.Count -gt 1 -and $l[1]) { $down += $l[1] }; continue }
         }
         $script:Peer = $n; $script:P = Get-PeerMap $n
-        if (-not $P.Repo) { $down += "${n}: no repo for project '$Project' there yet (agent-bridge $n locate-repo)"; continue }
+        if (-not $P.Repo) { $script:ExNoBox += $n; continue }
         $x = Invoke-Exchange -Quiet
         $line = ''
-        if ($x.Code) { $line = "${n}: $(if ($x.Reason) { $x.Reason } else { "exit $($x.Code)" })"; $down += $line } else { $all += $script:ExGot }
-        try { Write-Atomic $st ("$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n$line`n") } catch { }
+        if ($x.Code -eq 3) { $script:ExNoBox += $n }
+        elseif ($x.Code) { $line = "${n}: $(if ($x.Reason) { $x.Reason } else { "exit $($x.Code)" })"; $down += $line }
+        if ($x.Code -eq 0 -or $x.Code -eq 3) { $all += $script:ExGot }
+        try { Write-Atomic $st ("$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n" + $(if ($line) { "$line`n" })) } catch { }   # (one line when it worked: the bash client reads a second one as the reason)
     }
     $script:ExGot = $all
     $script:Peer = $saved; if ($saved) { $script:P = Get-PeerMap $saved }
     , $down
+}
+# The link, peer by peer: "link down: <peer>: <why>" when one stops answering and "link up: <peer>" when it answers again
+$script:LinkDown = [ordered]@{}
+function Get-LinkChanges([string[]]$Down) {
+    $now = [ordered]@{}; foreach ($l in $Down) { if ($l) { $now[($l -split ':', 2)[0]] = $l } }
+    foreach ($n in $now.Keys) { if (-not $script:LinkDown.Contains($n)) { "link down: $($now[$n])" } }
+    foreach ($n in @($script:LinkDown.Keys)) { if (-not $now.Contains($n)) { "link up: $n" } }
+    $script:LinkDown = $now
 }
 function Send-Msg([string]$Kind, [string]$To, [string]$Text, [string]$ReplyTo, [hashtable]$X = @{}) {
     if ($Kind -notin 'note', 'request', 'reply', 'status', 'done', 'task', 'ack') { Stop-Usage "a message kind is note, request, reply, status or done: '$Kind'" }
@@ -653,11 +714,17 @@ function Send-Msg([string]$Kind, [string]$To, [string]$Text, [string]$ReplyTo, [
     $id = if ($X.Id) { $X.Id } else { New-MsgId }
     $ob = "$Bridge/outbox/$Peer"; if (-not (Test-Path -LiteralPath $ob)) { [void](New-Item -ItemType Directory -Force $ob) }
     $json = New-MsgJson $id $Kind $To $Text $ReplyTo $X
+    # The rule the other side applies, applied here first: what it would refuse is never queued
+    $why = Get-AbMsgReason $json $id $Self ''; if ($why -ne 'ok') { Stop-Usage "this message can't be sent: $why" }
     if ($X.LocalCopy) { Add-TaskEvent $X.Task $json }
     Write-Atomic "$ob/$id.json" $json
     Write-Output $id
     $r = Invoke-Exchange -Quiet
-    if ($r.Code -eq 0) { Say "delivered $id ($Kind to $To)."; Write-Pulled; Import-Received; return 0 }
+    if ($r.Code -eq 0) {
+        if ($script:ExRefused -contains $id) { Say "$Peer wouldn't take ${id}: $($script:ExRefusedWhy). It is in $Bridge/refused/, not sent."; return 2 }
+        Say "delivered $id ($Kind to $To)."; Write-Pulled; Import-Received; return 0
+    }
+    if ($r.Code -eq 3) { Say "queued ${id}: $Peer has no clone of '$Project' yet. It goes once there is one."; return 75 }
     Say "queued ${id}: $(if ($r.Reason) { $r.Reason } else { "exit $($r.Code)" }). It goes with the next msg, exchange, watch or wait-reply."
     75
 }
@@ -676,17 +743,19 @@ function Import-Received {
 function Import-ReceivedLocked {
     foreach ($f in Get-InboxFiles) {
         $raw = [IO.File]::ReadAllText($f.FullName)
-        if ($raw -match '"kind":\s*"done"') { try { Add-HistoryFromMsg (Read-Msg $f.FullName) } catch { } }
-        if ($raw -notmatch '"kind":\s*"(ack|task)"') { continue }
+        if ($raw -cnotmatch '"kind": *"(ack|task|done)"') { continue }   # only what needs folding is read
+        # This machine's own check, before anything is folded
+        $why = try { if ($f.Length -gt 1MB) { 'larger than 1 MB' } else { Get-AbMsgReason $raw $f.BaseName '' $Self } } catch { 'not JSON' }
+        if ($why -ne 'ok') { try { Save-Rejected $f.FullName $f.BaseName '(found in the inbox)' $why } catch { }; continue }
         $m = try { Read-Msg $f.FullName } catch { continue }
-        if ($m.kind -eq 'ack') {
-            if ($m.reply_to -match '^[A-Za-z0-9-]+$') { [void](New-Item -ItemType Directory -Force "$Bridge/acked"); [IO.File]::WriteAllText("$Bridge/acked/$($m.reply_to)", '') }
-        } elseif ($m.kind -eq 'task') {
-            if ($m.task -notmatch '^[A-Za-z0-9-]+$') { continue }
+        if ($m.kind -ceq 'ack') { [void](New-Item -ItemType Directory -Force "$Bridge/acked"); [IO.File]::WriteAllText("$Bridge/acked/$($m.reply_to)", '') }
+        elseif ($m.kind -ceq 'task') {
             try { Add-HistoryFromMsg $m } catch { }
             # A task event JSON can't hold (Read-Msg is lenient, JsonNode isn't) is set aside, not left to stop every ingest
             try { Add-TaskEvent $m.task $raw } catch { Save-Rejected $f.FullName $f.BaseName (([string]$m.from -split '/')[0]) "a task event that isn't strict JSON"; continue }
-        } else { continue }
+        }
+        elseif ($m.kind -ceq 'done') { try { Add-HistoryFromMsg $m } catch { }; continue }   # (it stays in the inbox: it is for someone to read)
+        else { continue }
         # watch prints what was folded from this log, so nothing it should show is lost by being filed away first
         [IO.File]::AppendAllText("$Bridge/folded.log", "$($f.BaseName)`n")
         try { [IO.File]::Move($f.FullName, "$Bridge/archive/$($f.Name)", $true) } catch { }
@@ -719,9 +788,10 @@ function Send-ReadAck([string]$Path) {
 # A task's state, folded from its events: "created" first, then by time, sequence and id (as lib's jq fold in the bash
 # client). Only the assignee's machine may accept, decline, start, report progress, block, finish or fail it; only the
 # creator's may cancel or reassign it; either may add a note. Anything else stays in the timeline, marked rejected.
-$TaskFrom = @{ accepted = @('proposed'); declined = @('proposed'); started = @('proposed', 'accepted', 'blocked'); progress = @('proposed', 'accepted', 'running', 'blocked')
-    blocked = @('accepted', 'running'); done = @('proposed', 'accepted', 'running', 'blocked'); failed = @('proposed', 'accepted', 'running', 'blocked')
-    cancelled = @('proposed', 'accepted', 'running', 'blocked'); reassigned = @('proposed', 'accepted', 'blocked', 'declined') }
+$TaskFrom = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (exact names: "Done" is not "done", as in the bash client's fold)
+foreach ($kv in @{ accepted = @('proposed'); declined = @('proposed'); started = @('proposed', 'accepted', 'blocked'); progress = @('proposed', 'accepted', 'running', 'blocked')
+        blocked = @('accepted', 'running'); done = @('proposed', 'accepted', 'running', 'blocked'); failed = @('proposed', 'accepted', 'running', 'blocked')
+        cancelled = @('proposed', 'accepted', 'running', 'blocked'); reassigned = @('proposed', 'accepted', 'blocked', 'declined') }.GetEnumerator()) { $TaskFrom[$kv.Key] = $kv.Value }
 $TaskTerminal = @('done', 'failed', 'declined', 'cancelled')
 # key=value lines (the peer's status) as {machine, jobs, who}: "quoted" values are JSON strings, numbers become numbers
 function ConvertFrom-KvLine([string]$Line) {
@@ -815,17 +885,18 @@ function Add-HistoryFromMsg($m) {
     Add-History ([string]$m.id) $pn ([IO.File]::ReadAllText($kf).Trim()) $d $e $pk
 }
 function Get-TaskFold([object[]]$Events) {
-    $list = [Collections.Generic.List[object]]::new(); foreach ($e in $Events) { $list.Add($e) }
-    $key = { param($e) @($(if ($e.data.event -eq 'created') { 0 } else { 1 }), [long]$e.created_epoch, [long]$(if ($null -ne $e.seq) { $e.seq } else { 0 }), [string]$e.id) }
+    $list = [Collections.Generic.List[object]]::new(); $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($e in $Events) { if ($null -ne $e -and $ids.Add([string]$e.id)) { $list.Add($e) } }   # an id that is there twice counts once
+    $key = { param($e) @($(if ($e.data.event -ceq 'created') { 0 } else { 1 }), [long]$e.created_epoch, [long]$(if ($null -ne $e.seq) { $e.seq } else { 0 }), [string]$e.id) }
     $list.Sort([Comparison[object]] { param($a, $b)
             $ka = & $key $a; $kb = & $key $b
             for ($i = 0; $i -lt 3; $i++) { if ($ka[$i] -ne $kb[$i]) { return $(if ($ka[$i] -lt $kb[$i]) { -1 } else { 1 }) } }
             [string]::CompareOrdinal($ka[3], $kb[3]) })
     $t = [ordered]@{ rejected = @(); timeline = @() }
     foreach ($e in $list) {
-        $ev = if ($e.data.event) { [string]$e.data.event } else { 'note' }
+        $ev = if ($null -ne $e.data.event) { [string]$e.data.event } else { 'note' }
         $who = ([string]$e.from -split '/')[0]; $okEv = $true
-        if ($ev -eq 'created') {
+        if ($ev -ceq 'created') {
             if ($t.Contains('id')) { $okEv = $false }
             else {
                 foreach ($kv in ([ordered]@{ id = $e.task; title = $(if ($e.data.title) { $e.data.title } else { $e.subject }); details = $e.body; creator = $e.from; assignee = $e.to
@@ -836,10 +907,12 @@ function Get-TaskFold([object[]]$Events) {
         } elseif (-not $t.Contains('id')) { $okEv = $false }
         else {
             $cm = ([string]$t.creator -split '/')[0]; $am = ([string]$t.assignee -split '/')[0]
-            $allowed = if ($ev -in 'accepted', 'declined', 'started', 'progress', 'blocked', 'done', 'failed') { $who -eq $am } elseif ($ev -in 'cancelled', 'reassigned') { $who -eq $cm } elseif ($ev -eq 'note') { $who -eq $am -or $who -eq $cm } else { $false }
-            if ($allowed -and ($ev -eq 'note' -or ($TaskFrom.ContainsKey($ev) -and $t.state -in $TaskFrom[$ev]))) {
+            $allowed = if ($ev -cin 'accepted', 'declined', 'started', 'progress', 'blocked', 'done', 'failed') { $who -ceq $am } elseif ($ev -ceq 'cancelled') { $who -ceq $cm }
+                elseif ($ev -ceq 'reassigned') { $who -ceq $cm -and (([string]$e.data.assignee -split '/')[0]) -ceq $am }   # (to a session on the same machine)
+                elseif ($ev -ceq 'note') { $who -ceq $am -or $who -ceq $cm } else { $false }
+            if ($allowed -and ($ev -ceq 'note' -or ($TaskFrom.ContainsKey($ev) -and $t.state -cin $TaskFrom[$ev]))) {
                 $t.updated_at = $e.created_at; $t.updated_epoch = $e.created_epoch; $t.last = ([string]$e.body -split "`n")[0]
-                switch ($ev) {
+                switch -CaseSensitive ($ev) {
                     'accepted' { $t.state = 'accepted' } 'declined' { $t.state = 'declined' } 'started' { $t.state = 'running' }
                     'progress' { $t.state = 'running'; if ($null -ne $e.data.pct) { $t.pct = $e.data.pct } }
                     'blocked' { $t.state = 'blocked' } 'done' { $t.state = 'done'; $t.pct = 100; $t.exit = $e.data.exit }
@@ -851,9 +924,22 @@ function Get-TaskFold([object[]]$Events) {
         if (-not $okEv) { $t.rejected += [string]$e.id }
         $t.timeline += [ordered]@{ id = $e.id; at = $e.created_at; epoch = $e.created_epoch; from = $e.from; event = $ev; pct = $e.data.pct; text = $e.body; rejected = (-not $okEv) }
     }
+    $t.bad_lines = $script:TaskBadLines
     $t
 }
-function Read-TaskEvents([string]$Task) { $f = "$Bridge/tasks/$Task.events"; if (-not (Test-Path -LiteralPath $f)) { return $null }; @(Get-Content -LiteralPath $f | Where-Object { $_.Trim() } | ForEach-Object { ConvertFrom-JsonText $_ }) }
+# A task's events from its log, whatever the file holds: a line that isn't a task event by the rule (lib/msg/check.ps1)
+# is left out and counted ($script:TaskBadLines, the fold's bad_lines)
+$script:TaskBadLines = 0
+function Read-TaskEvents([string]$Task) {
+    $f = "$Bridge/tasks/$Task.events"; $script:TaskBadLines = 0
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    , @(foreach ($l in [IO.File]::ReadAllLines($f)) {
+            if (-not $l.Length) { continue }
+            $e = $null
+            try { if ((Get-AbMsgReason $l) -eq 'ok') { $e = ConvertFrom-JsonText $l } } catch { $e = $null }
+            if ($null -ne $e -and $e.kind -ceq 'task') { $e } else { $script:TaskBadLines++ }
+        })
+}
 function Get-TaskState([string]$Task) { $e = Read-TaskEvents $Task; if ($null -eq $e) { return $null }; Get-TaskFold $e }
 function Resolve-Task([string]$Part) {
     if (Test-Path -LiteralPath "$Bridge/tasks/$Part.events") { return $Part }
@@ -880,6 +966,7 @@ function Send-TaskEvent([string]$Task, [string]$Ev, [string]$Text, [hashtable]$E
     $oldAtt = $script:MsgAtt; $script:MsgAtt = @()
     $json = New-MsgJson $id 'task' $other $Text $Task $x
     $script:MsgAtt = $oldAtt
+    $why = Get-AbMsgReason $json $id $Self ''; if ($why -ne 'ok') { Stop-Usage "this task event can't be sent: $why" }
     $try = Get-TaskFold (@(Read-TaskEvents $Task) + @(ConvertFrom-JsonText $json))
     if ($try.rejected -contains $id) {
         if ($Ev -in 'accepted', 'declined', 'started', 'progress', 'blocked', 'done', 'failed' -and (([string]$st.assignee -split '/')[0]) -ne $Self) { Stop-Usage "only the assignee's machine ($(([string]$st.assignee -split '/')[0])) can mark it $Ev" }
@@ -890,7 +977,11 @@ function Send-TaskEvent([string]$Task, [string]$Ev, [string]$Text, [hashtable]$E
     $ob = "$Bridge/outbox/$Peer"; [void](New-Item -ItemType Directory -Force $ob)
     Write-Atomic "$ob/$id.json" $json
     $r = Invoke-Exchange -Quiet
-    if ($r.Code -eq 0) { Import-Received; Say "${Task}: $Ev (sent to $other)"; return 0 }
+    if ($r.Code -eq 0) {
+        if ($script:ExRefused -contains $id) { Say "${Task}: $Ev was NOT taken by ${Peer}: $($script:ExRefusedWhy). This machine's copy of the task has it; $Peer's doesn't."; return 2 }
+        Import-Received; Say "${Task}: $Ev (sent to $other)"; return 0
+    }
+    if ($r.Code -eq 3) { Say "${Task}: $Ev (queued: $Peer has no clone of '$Project' yet)"; return 75 }
     Say "${Task}: $Ev (queued for ${Peer}: $(if ($r.Reason) { $r.Reason } else { "exit $($r.Code)" }))"; 75
 }
 
@@ -1086,7 +1177,7 @@ try {
             $localScript = Join-Path $Tmp 'local-activity'
             if ($OnWindows) {
                 [IO.File]::WriteAllText("$localScript.ps1", "`$AB_REPO = ''; `$AB_ORIGIN = $(QPs $Self); `$AB_PEER = $(QPs $Self); `$AB_SINCE = '__SINCE__'`n" +
-                    [IO.File]::ReadAllText("$Plugin/lib/activity/journal.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/peer/windows.ps1") + "`nInvoke-AbOp activity`n")
+                    [IO.File]::ReadAllText("$Plugin/lib/activity/journal.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/msg/check.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/peer/windows.ps1") + "`nInvoke-AbOp activity`n")
             } else {
                 [IO.File]::WriteAllText("$localScript.sh", "AB_REPO=''`nAB_ORIGIN=$(QSh $Self)`nAB_PEER=$(QSh $Self)`nAB_SINCE=`"`$1`"`n" +
                     ([IO.File]::ReadAllText("$Plugin/lib/activity/journal.sh") -replace "`r", '') + "`n" + ([IO.File]::ReadAllText("$Plugin/lib/peer/posix.sh") -replace "`r", '') + "`nab_op activity`n")
@@ -1118,7 +1209,7 @@ try {
                 while ($true) {
                     $M = & $fetch
                     $nd = (@($M.machines | Where-Object { -not $_.up } | ForEach-Object { "$($_.name): $($_.reason)" }) -join "`n")
-                    if ($nd -ne $down) { if ($nd) { $nd -split "`n" | ForEach-Object { "link down: $_" } } else { 'link up' }; $down = $nd }
+                    Get-LinkChanges @($nd -split "`n")   # "link down: <machine>: <why>", "link up: <machine>"
                     foreach ($e in $M.events) { $k = Get-EventKey $e; if (-not $shown.ContainsKey($k)) { $shown[$k] = 1; Remove-Ctl (Format-MonEventLine $e) } }
                     if ($Opt.timeout -gt 0 -and [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $start -ge $Opt.timeout) { $rc = 124; break }
                     if ($Opt.once) { break }
@@ -1533,9 +1624,8 @@ try {
         }
         'reply' {
             if ($Pos.Count -lt 2) { Stop-Usage 'reply <id> "<text>" [--kind status|done]' }
-            Initialize-LocalBridge
-            $f = Find-Msg $Pos[0]
-            if (-not $f) { Stop-Usage "no message $($Pos[0]) on this machine (agent-bridge inbox)" }
+            Assert-MsgId $Pos[0]; Initialize-LocalBridge
+            $f = Get-VettedMsg $Pos[0]
             $to = [string](Read-Msg $f).from
             if (-not $Peer) { $m = ($to -split '/')[0]; if ($Peers.Contains($m)) { $Peer = $m } }
             Select-Peer
@@ -1548,7 +1638,7 @@ try {
         }
         'wait-reply' {
             if (-not $Pos.Count) { Stop-Usage 'wait-reply <id> [--timeout S] [--kind done|any]' }
-            $id = [string]$Pos[0]; Initialize-LocalBridge
+            $id = [string]$Pos[0]; Assert-MsgId $id; Initialize-LocalBridge
             if (-not $Peer) { $f = Find-Msg $id; if ($f) { $m = ([string](Read-Msg $f).to -split '/')[0]; if ($Peers.Contains($m)) { $Peer = $m } } }
             Select-Peer
             $start = Get-Date; $last = [datetime]::MinValue; $link = 'up'; $seen = @{}; $rc = $null
@@ -1556,12 +1646,13 @@ try {
                 if (((Get-Date) - $last).TotalSeconds -ge 10) {
                     $last = Get-Date
                     $x = Invoke-Exchange -Quiet
-                    if ($x.Code -eq 0) { if ($link -eq 'down') { 'link up' }; $link = 'up' } else { if ($link -eq 'up') { "link down: $($x.Reason)" }; $link = 'down' }
+                    if ($x.Code -eq 0 -or $x.Code -eq 3) { if ($link -eq 'down') { "link up: $Peer" }; $link = 'up' } else { if ($link -eq 'up') { "link down: ${Peer}: $($x.Reason)" }; $link = 'down' }
                 }
                 foreach ($f in Get-InboxFiles | Sort-Object Name) {
                     if ($seen.ContainsKey($f.BaseName)) { continue }
-                    $m = try { Read-Msg $f.FullName } catch { continue }
                     $seen[$f.BaseName] = 1
+                    if (-not (Test-InboxFile $f)) { continue }
+                    $m = try { Read-Msg $f.FullName } catch { continue }
                     if ($m.reply_to -ne $id) { continue }
                     if ($m.kind -eq 'ack') { continue }   # a read receipt isn't an answer
                     if ($Opt.kind -eq 'any' -or $Opt.kind -eq $m.kind -or (-not $Opt.kind -and $m.kind -in 'reply', 'done')) { Show-Msg $f.FullName; Set-Read $m.id; $rc = 0; break }
@@ -1576,7 +1667,7 @@ try {
             Initialize-LocalBridge
             if ($Opt.pull) { foreach ($d in (Invoke-ExchangeAll)) { Say "couldn't pull from $d" } }
             Import-Received
-            $msgs = @(foreach ($f in Get-InboxFiles) { try { $m = Read-Msg $f.FullName; $m | Add-Member -NotePropertyName read -NotePropertyValue (Test-Read $m.id) -PassThru } catch { } })
+            $msgs = @(foreach ($f in Get-InboxFiles) { if (-not (Test-InboxFile $f)) { continue }; try { $m = Read-Msg $f.FullName; $m | Add-Member -NotePropertyName read -NotePropertyValue (Test-Read $m.id) -PassThru } catch { } })
             $msgs = @($msgs | Where-Object { (-not $Opt.kind -or $_.kind -eq $Opt.kind) -and (-not $Opt.unread -or -not $_.read) -and (-not $Opt.to -or ([string]$_.to).EndsWith("/$($Opt.to)") -or ([string]$_.to).EndsWith('/any')) -and
                     (-not $Opt.thread -or $_.thread -eq $Opt.thread -or $_.id -eq $Opt.thread) } | Sort-Object created_epoch)
             if ($Opt.json) { if ($msgs.Count) { ConvertTo-Json -InputObject $msgs -Depth 20 } else { '[]' }; break }
@@ -1587,9 +1678,8 @@ try {
         }
         'read' {
             if (-not $Pos.Count) { Stop-Usage 'read <id> [--out <dir>]' }
-            Initialize-LocalBridge
-            $f = Find-Msg $Pos[0]
-            if (-not $f) { Stop-Usage "no message $($Pos[0]) on this machine" }
+            Assert-MsgId $Pos[0]; Initialize-LocalBridge
+            $f = Get-VettedMsg $Pos[0]
             Show-Msg $f
             if ($f -like "$Bridge/inbox/*") { Set-Read $Pos[0] }
             if ($f -like "$Bridge/inbox/*" -or $f -like "$Bridge/archive/*") { Send-ReadAck $f }
@@ -1622,18 +1712,24 @@ try {
             if ($Opt.new) { foreach ($f in Get-InboxFiles) { $seen[$f.BaseName] = 1 } }
             $foldLog = "$Bridge/folded.log"; $foldAt = if (Test-Path -LiteralPath $foldLog) { @([IO.File]::ReadAllLines($foldLog)).Count } else { 0 }
             $rejLog = "$Bridge/rejected.log"; $rejAt = if (Test-Path -LiteralPath $rejLog) { @([IO.File]::ReadAllLines($rejLog)).Count } else { 0 }
+            $refLog = "$Bridge/refused.log"; $refAt = if (Test-Path -LiteralPath $refLog) { @([IO.File]::ReadAllLines($refLog)).Count } else { 0 }
+            $nobox = ''
             if (-not $Opt.quiet) { Say "watching $Bridge/inbox (and $(if ($Peer) { $Peer } else { 'every peer' })'s outbox every $($Opt.interval)s); one line per event" }
             while ($true) {
                 if (((Get-Date) - $last).TotalSeconds -ge $Opt.interval) {
                     $last = Get-Date
-                    $d = (Invoke-ExchangeAll -Throttle ([Math]::Max(1, [int]$Opt.interval - 1))) -join "`n"
-                    if ($d -ne $down) { if ($d) { $d -split "`n" | ForEach-Object { "link down: $_" } } else { 'link up' }; $down = $d }
+                    Get-LinkChanges @(Invoke-ExchangeAll -Throttle ([Math]::Max(1, [int]$Opt.interval - 1)))
+                    # A peer with no clone of this project has no mailbox to reach: said once, and never by the plugin's monitor
+                    $nb = $script:ExNoBox -join ' '
+                    if (-not $Opt.quiet -and $nb -and $nb -ne $nobox) { "no mailbox for '$Project' on: $nb (no clone of it there yet)" }
+                    $nobox = $nb
                 }
                 $found = $false
                 foreach ($f in Get-InboxFiles | Sort-Object Name) {
                     if ($seen.ContainsKey($f.BaseName) -or (Test-Read $f.BaseName)) { continue }
                     $seen[$f.BaseName] = 1
-                    try { Format-Event (Read-Msg $f.FullName); $found = $true } catch { }
+                    if (-not (Test-InboxFile $f)) { continue }   # (not a message for this machine: a "rejected" line below says so)
+                    try { Format-Event (Read-Msg $f.FullName) } catch { "unreadable id=$($f.BaseName)" }; $found = $true
                 }
                 Import-Received
                 # What any ingest (this one, or another command's) folded and filed away since the last look
@@ -1651,6 +1747,11 @@ try {
                     $rl = @([IO.File]::ReadAllLines($rejLog))
                     for ($i = $rejAt; $i -lt $rl.Count; $i++) { $f = $rl[$i] -split "`t", 4; if ($f.Count -eq 4) { Remove-Ctl "rejected id=$($f[1]) delivered_by=$($f[2]) reason=`"$($f[3])`""; $found = $true } }
                     $rejAt = $rl.Count
+                }
+                if (Test-Path -LiteralPath $refLog) {
+                    $rl = @([IO.File]::ReadAllLines($refLog))
+                    for ($i = $refAt; $i -lt $rl.Count; $i++) { $f = $rl[$i] -split "`t", 4; if ($f.Count -eq 4) { Remove-Ctl "refused id=$($f[1]) by=$($f[2]) reason=`"$($f[3])`""; $found = $true } }
+                    $refAt = $rl.Count
                 }
                 if ($Opt.once -and $found) { break }
                 if ($Opt.timeout -gt 0 -and ((Get-Date) - $start).TotalSeconds -ge $Opt.timeout) { $rc = 124; break }
@@ -1719,7 +1820,7 @@ try {
                     while ($null -eq $rc) {
                         if ($Peer -and ((Get-Date) - $last).TotalSeconds -ge 10) {
                             $last = Get-Date; $x = Invoke-Exchange -Quiet
-                            if ($x.Code -eq 0) { if ($link -eq 'down') { 'link up' }; $link = 'up'; Import-Received } else { if ($link -eq 'up') { "link down: $($x.Reason)" }; $link = 'down' }
+                            if ($x.Code -eq 0 -or $x.Code -eq 3) { if ($link -eq 'down') { "link up: $Peer" }; $link = 'up'; Import-Received } else { if ($link -eq 'up') { "link down: ${Peer}: $($x.Reason)" }; $link = 'down' }
                         }
                         $st = Get-TaskState $t
                         for ($i = $shown; $i -lt @($st.timeline).Count; $i++) { $e = $st.timeline[$i]; "$($e.event)$(if ($null -ne $e.pct) { " $($e.pct)%" }) from=$($e.from)$(if ($e.rejected) { ' (rejected)' }) $(ConvertTo-Json -Compress (([string]$e.text -split "`n")[0]))" }

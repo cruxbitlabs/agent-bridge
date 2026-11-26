@@ -633,18 +633,14 @@ function Op-Run {
     & ([scriptblock]::Create((Get-Unb64 $AB_USER_B64)))
 }
 
-# A message from the client must be from the client's machine and for this one: a client can't speak for a third
-# machine. Anything else is kept in rejected/ (with a line in rejected.log) and never folded or read.
+# A message from the client must be from the client's machine, for this one, and look like a message: the client sends
+# the rule (lib/msg/check.ps1, Get-AbMsgReason) ahead of this file. This is a first look for the sender's sake (it is
+# told at once what was refused): the code is the sender's, so this machine's own client checks its inbox again before
+# it uses anything in it.
 function Test-Msg([string]$Path, [string]$Id, [string]$From, [string]$To) {
     if ([IO.FileInfo]::new($Path).Length -gt 1MB) { return 'larger than 1 MB' }
-    try { $m = [IO.File]::ReadAllText($Path) | ConvertFrom-Json -AsHashtable } catch { return 'not JSON' }
-    if ($m -isnot [Collections.IDictionary]) { return 'not a JSON object' }
-    if ([string]$m['id'] -cne $Id) { return "its id is not $Id" }
-    $fm = if ($m['from'] -is [string]) { ($m['from'] -split '/', 2)[0] } else { $null }
-    if ($fm -cne $From) { return "it says it is from $($m['from']), but $From delivered it" }
-    $tm = if ($m['to'] -is [string]) { ($m['to'] -split '/', 2)[0] } else { $null }
-    if ($tm -cne $To) { return "it is for $($m['to']), not $To" }
-    'ok'
+    if (-not (Get-Command Get-AbMsgReason -ErrorAction SilentlyContinue)) { return 'ok' }
+    Get-AbMsgReason ([IO.File]::ReadAllText($Path)) $Id $From $To
 }
 function Save-Rejected([string]$File, [string]$Id, [string]$From, [string]$Why) {
     $rd = "$Bridge/rejected"; if (-not (Test-Path -LiteralPath $rd)) { [void](New-Item -ItemType Directory -Force $rd) }
@@ -652,16 +648,20 @@ function Save-Rejected([string]$File, [string]$Id, [string]$From, [string]$Why) 
     [IO.File]::AppendAllText("$Bridge/rejected.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$Id`t$From`t$Why`n")
 }
 function Op-Exchange {
+    # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
+    if (-not (Test-Repo)) { 'NOREPO'; return }
     Initialize-Bridge
     foreach ($line in ((Get-Unb64 $AB_INCOMING) -split "`n")) {
         $parts = $line.Trim() -split "`t", 2
-        if ($parts.Count -ne 2 -or $parts[0] -notmatch '^[A-Za-z0-9-]+$') { continue }
-        $id = $parts[0]; $dst = "$Bridge/inbox/$id.json"
-        if (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Bridge/archive/$id.json")) {
+        if ($parts[0] -notmatch '^[A-Za-z0-9-]+$') { continue }
+        $id = $parts[0]; $dst = "$Bridge/inbox/$id.json"; $b = if ($parts.Count -eq 2) { $parts[1] } else { '' }
+        if (Test-Path -LiteralPath "$Bridge/rejected/$id.json") { "REJECTED $id it was rejected before (see rejected.log there)" }
+        elseif (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Bridge/archive/$id.json")) {
             $t = "$Bridge/inbox/.tmp-$id-$PID"
-            try { [IO.File]::WriteAllBytes($t, [Convert]::FromBase64String($parts[1])) } catch { [IO.File]::WriteAllText($t, '') }
+            try { [IO.File]::WriteAllBytes($t, [Convert]::FromBase64String($b)) } catch { [IO.File]::WriteAllText($t, '') }   # (not base64: an empty file, rejected)
             $why = Test-Msg $t $id $Pfx $AB_PEER
-            if ($why -eq 'ok') { try { [IO.File]::Move($t, $dst) } catch { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue } }
+            # The first one wins: a move that never replaces a file that is there
+            if ($why -eq 'ok') { try { [IO.File]::Move($t, $dst, $false) } catch { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue } }
             else { Save-Rejected $t $id $Pfx $why; "REJECTED $id $why" }
         }
         "ACK $id"
@@ -670,7 +670,16 @@ function Op-Exchange {
         "MSG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
     }
 }
+# What the client took goes to sent/; what it wouldn't take (AB_REFUSED) goes to refused/, with a line in refused.log
+# for this machine's watch
 function Op-Confirm {
+    $refused = if (Get-Variable AB_REFUSED -ErrorAction SilentlyContinue) { [string]$AB_REFUSED } else { '' }
+    foreach ($id in ($refused -split '\s+')) {
+        if ($id -notmatch '^[A-Za-z0-9-]+$' -or -not (Test-Path -LiteralPath "$Bridge/outbox/$Pfx/$id.json")) { continue }
+        $rd = "$Bridge/refused"; if (-not (Test-Path -LiteralPath $rd)) { [void](New-Item -ItemType Directory -Force $rd) }
+        [IO.File]::Move("$Bridge/outbox/$Pfx/$id.json", "$rd/$id.json", $true)
+        [IO.File]::AppendAllText("$Bridge/refused.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$id`t$Pfx`tit isn't a message $Pfx reads (its rejected.log says why)`n")
+    }
     foreach ($id in ($AB_IDS -split '\s+')) {
         if ($id -match '^[A-Za-z0-9-]+$' -and (Test-Path -LiteralPath "$Bridge/outbox/$Pfx/$id.json")) { [IO.File]::Move("$Bridge/outbox/$Pfx/$id.json", "$Bridge/sent/$id.json", $true) }
     }

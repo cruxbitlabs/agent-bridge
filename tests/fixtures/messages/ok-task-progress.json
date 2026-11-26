@@ -1,0 +1,1 @@
+{"id":"ID","task":"t1","thread":"t1","reply_to":"t1","seq":2,"from":"beta/job-tests","to":"alpha/main","kind":"task","created_epoch":101,"subject":"s","body":"","data":{"event":"progress","pct":66,"step":"02-x","exit":0}}

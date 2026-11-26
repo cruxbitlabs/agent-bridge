@@ -457,20 +457,45 @@ scp_call() {
 BOOT="$(printf '%s' '$ErrorActionPreference = "Stop"; $ErrorView = "ConciseView"; if ($PSStyle) { $PSStyle.OutputRendering = "PlainText" }; $f = Join-Path $env:TEMP ("agent-bridge-" + [guid]::NewGuid().ToString("N") + ".ps1"); [IO.File]::WriteAllBytes($f, [Convert]::FromBase64String([Console]::In.ReadToEnd())); try { $global:LASTEXITCODE = 0; & $f; $c = $LASTEXITCODE } finally { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue }; exit $c' | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
 POSIX_RUN='bash -c '\''f=$(mktemp) && base64 --decode > $f && bash $f < /dev/null; c=$?; rm -f $f; exit $c'\'
 
-# A message that arrives must come from the machine that delivered it, for this machine: anything else (a peer
-# speaking for a third machine, a message for someone else, not JSON) is kept in rejected/ and never folded or read
-MSG_CHECK_JQ='def m: if type == "string" then split("/")[0] else null end;
-  if type != "object" then "not a JSON object" elif .id != $id then "its id is not \($id)"
-  elif (.from | m) != $from then "it says it is from \(.from | tostring), but \($from) delivered it"
-  elif (.to | m) != $to then "it is for \(.to | tostring), not \($to)" else "ok" end'
+# A message that arrives must come from the machine that delivered it, for this machine, and look like a message
+# (lib/msg/check.jq: the one rule, here and on the peer side). Anything else (a peer speaking for a third machine, a
+# message for someone else, not JSON, a field that isn't what it should be) is kept in rejected/ and never folded or
+# read. A message this machine pulls is checked here; one a peer pushes is checked by code that peer sent, so this
+# machine's own client checks whatever is in its inbox again before it uses it (vet_inbox_file).
+MSG_DEFS="$(tr -d '\r' < "$plugin/lib/msg/check.jq")"
+MSG_ONE=' if length != 1 then "not JSON" else .[0] | msg_reason($id; $from; $to) end'
+msg_reason() { # <file> [<id> [<from machine> [<to machine>]]]: "ok", or why not
+  local sz; sz="$(wc -c < "$1" 2>/dev/null | tr -d ' ')"
+  if [ "${sz:-0}" -gt 1048576 ]; then echo "larger than 1 MB"; return 0; fi
+  "$jq" -r -s --arg id "${2:-}" --arg from "${3:-}" --arg to "${4:-}" "$MSG_DEFS$MSG_ONE" "$1" 2>/dev/null || echo "not JSON"
+}
+reject_msg() { # <file> <id> <delivered by> <why>: into rejected/, with a line in rejected.log
+  mkdir -p "$bridge/rejected"; mv -f "$1" "$bridge/rejected/$2.json" 2>/dev/null || rm -f "$1"
+  printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$2" "$3" "$4" >> "$bridge/rejected.log"
+}
+# place_msg <temp file> <id>: into the inbox unless that id is already there or filed away. The first one wins (a hard
+# link never replaces a file), so two processes that pulled the same message leave one copy and reject nothing.
+place_msg() {
+  local dst="$bridge/inbox/$2.json"
+  if [ ! -e "$dst" ] && [ ! -e "$bridge/archive/$2.json" ]; then ln "$1" "$dst" 2>/dev/null || { [ -e "$dst" ] || mv -f "$1" "$dst"; }; fi
+  rm -f "$1"
+}
 accept_msg() { # <decoded file> <id> <the peer that delivered it>: into the inbox, or into rejected/ with the reason
   local t=$1 id=$2 from=$3 why
-  if [ "$(wc -c < "$t" | tr -d ' ')" -gt 1048576 ]; then why="larger than 1 MB"
-  else why="$("$jq" -r --arg id "$id" --arg from "$from" --arg to "$self" "$MSG_CHECK_JQ" "$t" 2>/dev/null)" || why="not JSON"; fi
-  if [ "$why" = ok ]; then mv -f "$t" "$bridge/inbox/$id.json"; return 0; fi
-  mkdir -p "$bridge/rejected"; mv -f "$t" "$bridge/rejected/$id.json"
-  printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "$from" "$why" >> "$bridge/rejected.log"
+  why="$(msg_reason "$t" "$id" "$from" "$self")"
+  if [ "$why" = ok ]; then place_msg "$t" "$id"; return 0; fi
+  reject_msg "$t" "$id" "$from" "$why"
   say "rejected message $id from $from: $why (kept in $bridge/rejected/)"
+  return 1
+}
+# This machine's own look at a file in its inbox, before anything prints or folds it: 0 when it is a message for this
+# machine; otherwise it goes to rejected/ (watch says so) and 1
+vet_inbox_file() { # <file>
+  local id why; id="${1##*/}"; id="${id%.json}"
+  [[ $id =~ ^[A-Za-z0-9-]+$ ]] || { rm -f "$1"; return 1; }
+  why="$(msg_reason "$1" "$id" "" "$self")"
+  [ "$why" = ok ] && return 0
+  reject_msg "$1" "$id" "(found in the inbox)" "$why"
   return 1
 }
 
@@ -478,7 +503,7 @@ accept_msg() { # <decoded file> <id> <the peer that delivered it>: into the inbo
 # with the same check (a message that can't be checked here waits in the peer's outbox for the next exchange)
 back_recv() {
   local script
-  script="bridge=$(q_sh "$bridge") from=$(q_sh "$peer") self=$(q_sh "$self") check=$(q_sh "$MSG_CHECK_JQ")"'
+  script="bridge=$(q_sh "$bridge") from=$(q_sh "$peer") self=$(q_sh "$self") check=$(q_sh "$MSG_DEFS$MSG_ONE")"'
 IFS="$(printf '"'\t'"')" read -r id b64
 case $id in ""|*[!A-Za-z0-9-]*) exit 2 ;; esac
 jq="$(command -v jq || echo /usr/bin/jq)"; [ -x "$jq" ] || exit 3
@@ -487,8 +512,8 @@ mkdir -p "$bridge/inbox" "$bridge/archive"
 [ -e "$bridge/inbox/$id.json" ] || [ -e "$bridge/archive/$id.json" ] && exit 0
 t="$bridge/inbox/.tmp-$id-$$"
 printf "%s" "$b64" | base64 --decode > "$t" || { rm -f "$t"; exit 2; }
-why="$( [ "$(wc -c < "$t" | tr -d " ")" -le 1048576 ] && "$jq" -r --arg id "$id" --arg from "$from" --arg to "$self" "$check" "$t" 2>/dev/null || echo "not JSON, or larger than 1 MB")"
-if [ "$why" = ok ]; then mv -f "$t" "$bridge/inbox/$id.json"; exit 0; fi
+why="$( [ "$(wc -c < "$t" | tr -d " ")" -le 1048576 ] && "$jq" -r -s --arg id "$id" --arg from "$from" --arg to "$self" "$check" "$t" 2>/dev/null || echo "not JSON, or larger than 1 MB")"
+if [ "$why" = ok ]; then ln "$t" "$bridge/inbox/$id.json" 2>/dev/null || { [ -e "$bridge/inbox/$id.json" ] || mv -f "$t" "$bridge/inbox/$id.json"; }; rm -f "$t"; exit 0; fi
 mkdir -p "$bridge/rejected"; mv -f "$t" "$bridge/rejected/$id.json"
 printf "%s\t%s\t%s\t%s\n" "$(date +%s)" "$id" "$from" "$why" >> "$bridge/rejected.log"'
   printf '%s' "bash -c 'f=\$(mktemp) && echo $(printf '%s' "$script" | b64) | base64 --decode > \$f && bash \$f; c=\$?; rm -f \$f; exit \$c'"
@@ -507,7 +532,7 @@ peer_op() {
     shift 2
   done
   # The peer's activity journal (lib/activity) goes ahead of the peer side, which records what this machine does there
-  if [ "$p_os" = windows ]; then lib="$plugin/lib/peer/windows.ps1"; pre+=$'\n'"$(cat "$plugin/lib/activity/journal.ps1")"$'\n'"$(cat "$lib")"$'\n'"Invoke-AbOp $(q_ps "$op")"$'\n'
+  if [ "$p_os" = windows ]; then lib="$plugin/lib/peer/windows.ps1"; pre+=$'\n'"$(cat "$plugin/lib/activity/journal.ps1")"$'\n'"$(cat "$plugin/lib/msg/check.ps1")"$'\n'"$(cat "$lib")"$'\n'"Invoke-AbOp $(q_ps "$op")"$'\n'
   else lib="$plugin/lib/peer/posix.sh"; pre+=$'\n'"$(tr -d '\r' < "$plugin/lib/activity/journal.sh")"$'\n'"$(tr -d '\r' < "$lib")"$'\n'"ab_op $(q_sh "$op")"$'\n'; fi
   printf '%s' "$pre" | b64 > "$tmpd/payload"; echo >> "$tmpd/payload"
   if [ "$p_os" = windows ]; then ssh_call "$t" "$tmpd/payload" "pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $BOOT; exit \$LASTEXITCODE"
@@ -540,9 +565,26 @@ new_id() { printf '%s-%s-%s' "$(date +%Y%m%dT%H%M%S)" "$self" "$(rand_hex)"; }  
 check_kind() { case "$1" in note|request|reply|status|done|task|ack) ;; *) die "a message kind is note, request, reply, status or done: '$1'" ;; esac; }
 find_msg() { local d f; for d in inbox archive sent; do [ -f "$bridge/$d/$1.json" ] && { echo "$bridge/$d/$1.json"; return 0; }; done
   for f in "$bridge"/outbox/*/"$1.json"; do echo "$f"; return 0; done; return 1; }
-EVENT_JQ='"msg id=\(.id) kind=\(.kind) from=\(.from) to=\(.to) reply_to=\(.reply_to // "-") subject=\(.subject | @json)"
+EVENT_JQ='"msg id=\(.id) kind=\(.kind) from=\(.from) to=\(.to) reply_to=\(.reply_to // "-") subject=\(.subject | .[0:200] | @json)"
   + (if .priority and .priority != "normal" then " priority=\(.priority)" else "" end)
   + (if .task then " task=\(.task) event=\(.data.event // "-")" + (if .data.pct != null then " pct=\(.data.pct)" else "" end) else "" end)'
+event_line() { "$jq" -r "$EVENT_JQ" "$1" 2>/dev/null || { local i="${1##*/}"; echo "unreadable id=${i%.json}"; }; }   # one line, whatever the file holds
+# Every message in the inbox, as one JSON array. What isn't a message for this machine goes to rejected/ first.
+inbox_json() {
+  local f files=( "$bridge"/inbox/*.json )
+  (( ${#files[@]} )) || { echo '[]'; return 0; }
+  "$jq" -s --arg to "$self" "$MSG_DEFS"' if all(.[]; msg_reason(""; ""; $to) == "ok") then . else error("not a message") end' "${files[@]}" 2>/dev/null && return 0
+  for f in "${files[@]}"; do vet_inbox_file "$f" || true; done   # (one of them isn't: each is looked at by itself)
+  files=( "$bridge"/inbox/*.json )
+  if (( ${#files[@]} )); then "$jq" -s . "${files[@]}"; else echo '[]'; fi
+}
+is_msg_id() { [[ ${1:-} =~ ^[A-Za-z0-9-]{1,128}$ ]] || die "a message id is letters, digits and dashes: '${1:-}'"; }
+# A message found on this machine, ready to show: one still in the inbox is checked first
+vetted_msg() { # <id>: prints its file
+  local f; f="$(find_msg "$1")" || die "no message $1 on this machine (agent-bridge inbox)"
+  case $f in "$bridge/inbox/"*) vet_inbox_file "$f" || die "$1 isn't a message agent-bridge reads ($(tail -1 "$bridge/rejected.log" | cut -f4)): it is in $bridge/rejected/ now" ;; esac
+  printf '%s\n' "$f"
+}
 show_msg() {
   "$jq" -r '"id: \(.id)\nkind: \(.kind)\nfrom: \(.from) (\(.from_host // "?"))\nto: \(.to)\nsent: \(.created_at)"
     + (if .reply_to then "\nreply_to: \(.reply_to)" else "" end)
@@ -599,47 +641,70 @@ make_msg() { # id kind to body reply_to   (also: MSG_TASK, MSG_DATA, MSG_THREAD,
 }
 
 # Push this machine's outbox for the peer to its inbox and pull its outbox for this machine here, in one call (two
-# when something came back). Duplicates are dropped by id, so a retry never doubles a message.
-EX_GOT=""
+# when something came back). Duplicates are dropped by id, so a retry never doubles a message. Returns 0 when the
+# exchange was made (a confirm that then fails changes nothing: the peer offers those messages again, and they are
+# dropped here by id), 3 when the peer has no clone of this project (EX_NOREPO: nothing can be delivered there yet),
+# else what ssh returned. EX_REFUSED: this machine's messages the peer wouldn't take (now in refused/, not sent/).
+EX_GOT=""; EX_REFUSED=""; EX_NOREPO=""
+refuse_out() { # <id> <by> <why>: out of the outbox into refused/, with a line in refused.log (watch says so)
+  mkdir -p "$bridge/refused"
+  [ ! -f "$bridge/outbox/$2/$1.json" ] || mv -f "$bridge/outbox/$2/$1.json" "$bridge/refused/$1.json"
+  printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" "$3" >> "$bridge/refused.log"
+  EX_REFUSED+=" $1"
+  say "$2 rejected message $1: $3 (it is in $bridge/refused/, not sent)"
+}
 exchange() {
   init_bridge
-  local incoming="" f id line got="" rc=0
+  local incoming="" f id line got="" bad="" t
+  EX_GOT=""; EX_REFUSED=""; EX_NOREPO=""
   mkdir -p "$bridge/outbox/$peer"
-  for f in "$bridge/outbox/$peer"/*.json; do id="$(basename "$f" .json)"; incoming+="$id"$'\t'"$(b64 "$f")"$'\n'; done
-  peer_op 60 exchange AB_INCOMING "$(printf '%s' "$incoming" | b64)" > "$tmpd/ex.out" || return $?
+  for f in "$bridge/outbox/$peer"/*.json; do id="${f##*/}"; id="${id%.json}"; incoming+="$id"$'\t'"$(b64 "$f")"$'\n'; done
+  peer_op 60 exchange AB_INCOMING "$(printf '%s' "$incoming" | b64)" AB_MSG_DEFS "$MSG_DEFS" > "$tmpd/ex.out" || return $?
   strip_cr "$tmpd/ex.out"
   while IFS= read -r line; do
     case "$line" in
-      "ACK "*) id="${line#ACK }"; [ ! -f "$bridge/outbox/$peer/$id.json" ] || mv -f "$bridge/outbox/$peer/$id.json" "$bridge/sent/$id.json" ;;
-      "REJECTED "*) line="${line#REJECTED }"; say "$peer rejected message ${line%% *}: ${line#* }" ;;
+      NOREPO) EX_NOREPO=1 ;;
+      "REJECTED "*) line="${line#REJECTED }"; id="${line%% *}"
+        [[ $id =~ ^[A-Za-z0-9-]+$ ]] && refuse_out "$id" "$peer" "$(printf '%s' "${line#* }" | safe_text | tr -d '\t' | cut -c1-200)" ;;
+      "ACK "*) id="${line#ACK }"; [[ $id =~ ^[A-Za-z0-9-]+$ ]] || continue
+        [ ! -f "$bridge/outbox/$peer/$id.json" ] || mv -f "$bridge/outbox/$peer/$id.json" "$bridge/sent/$id.json" ;;
       "MSG "*)
         line="${line#MSG }"; id="${line%% *}"
         [[ $id =~ ^[A-Za-z0-9-]+$ ]] || continue
-        if [ ! -e "$bridge/inbox/$id.json" ] && [ ! -e "$bridge/archive/$id.json" ]; then
-          printf '%s' "${line#* }" | base64 --decode > "$bridge/inbox/.tmp-$id" && { accept_msg "$bridge/inbox/.tmp-$id" "$id" "$peer" || true; }
+        if [ -e "$bridge/rejected/$id.json" ]; then bad+=" $id"   # (offered again: it stays rejected)
+        elif [ ! -e "$bridge/inbox/$id.json" ] && [ ! -e "$bridge/archive/$id.json" ]; then
+          t="$bridge/inbox/.tmp-$id-$$"
+          printf '%s' "${line#* }" | base64 --decode > "$t" 2>/dev/null || : > "$t"   # (not base64: an empty file, rejected below)
+          [ -z "${AGENT_BRIDGE_TEST_HOLD:-}" ] || { touch "$AGENT_BRIDGE_TEST_HOLD/held"; while [ ! -e "$AGENT_BRIDGE_TEST_HOLD/go" ]; do sleep 0.2; done; }   # (the tests' seam: two pulls of one message)
+          accept_msg "$t" "$id" "$peer" || bad+=" $id"
         fi
         got+=" $id" ;;
     esac
   done < "$tmpd/ex.out"
-  if [ -n "$got" ]; then peer_op 60 confirm AB_IDS "$got" > /dev/null || rc=$?; fi
   EX_GOT="$got"
-  return $rc
+  if [ -n "$EX_NOREPO" ]; then say "$peer has no clone of '$project' at $p_repo: nothing can be delivered there yet"; return 3; fi
+  if [ -n "$got" ]; then peer_op 60 confirm AB_IDS "$got" AB_REFUSED "$bad" > /dev/null 2>&1 || true; fi
+  return 0
 }
-report_pulled() { local id; for id in $EX_GOT; do [ -f "$bridge/inbox/$id.json" ] && "$jq" -r "$EVENT_JQ" "$bridge/inbox/$id.json" >&2; done; true; }
+report_pulled() { local id; for id in $EX_GOT; do [ ! -f "$bridge/inbox/$id.json" ] || event_line "$bridge/inbox/$id.json" >&2; done; true; }
 exchange_all() { # with the chosen peer, or every peer; "<peer>: <reason>" lines for the unreachable ones go to $1
   # With EX_THROTTLE=<s> (watch): a peer that a process here exchanged with in the last <s> seconds is skipped, and its
-  # link state is the one that process saw, so ten sessions watching make one exchange per peer per interval, not ten
-  local p rc=0 saved="$peer" all="" st at
-  : > "$1"
+  # link state is the one that process saw, so ten sessions watching make one exchange per peer per interval, not ten.
+  # A peer that has no clone of this project isn't down: its name goes to $1.nobox instead (there's no mailbox to reach).
+  local p rc=0 saved="$peer" all="" st at x
+  : > "$1"; : > "$1.nobox"
   for p in ${peer:-$(peer_names)}; do
     st="$bridge/.exchanged-$p"
     if [ -n "${EX_THROTTLE:-}" ] && [ -s "$st" ] && at="$(head -1 "$st")" && is_num "$at" && (( $(date +%s) - 10#$at < EX_THROTTLE )); then
-      if [ "$(wc -l < "$st" | tr -d ' ')" -gt 1 ]; then sed -n '2p' "$st" >> "$1"; rc=1; fi
+      x="$(sed -n '2p' "$st")"; if [ -n "$x" ]; then printf '%s\n' "$x" >> "$1"; rc=1; fi
       continue
     fi
     peer="$p"; LOAD_NO_REPO=1 load_peer
-    if [ -z "$p_repo" ]; then echo "$p: no repo for project '$project' there yet (agent-bridge $p locate-repo)" >> "$1"; rc=1; continue; fi
-    if exchange 2> "$tmpd/ex.err"; then all+="$EX_GOT"; printf '%s\n' "$(date +%s)" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"
+    if [ -z "$p_repo" ]; then echo "$p" >> "$1.nobox"; continue; fi
+    x=0; exchange 2> "$tmpd/ex.err" || x=$?
+    if (( x == 0 || x == 3 )); then
+      all+="$EX_GOT"; printf '%s\n' "$(date +%s)" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"
+      (( x == 0 )) || echo "$p" >> "$1.nobox"
       grep -E '^agent-bridge: (rejected message|[a-z0-9-]+ rejected message)' "$tmpd/ex.err" >&2 || true
     else rc=1; echo "$p: $(tail -1 "$tmpd/ex.err" | sed 's/^agent-bridge: //')" >> "$1"; printf '%s\n%s\n' "$(date +%s)" "$(tail -1 "$1")" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"; fi
   done
@@ -647,18 +712,37 @@ exchange_all() { # with the chosen peer, or every peer; "<peer>: <reason>" lines
   peer="$saved"; [ -z "$peer" ] || load_peer
   return $rc
 }
+# The link, peer by peer: "link down: <peer>: <why>" when one stops answering and "link up: <peer>" when it answers
+# again (LINK_DOWN holds the lines of the peers that are down now)
+LINK_DOWN=""
+link_changes() { # <file of "<peer>: <reason>" lines>
+  local l n now=""
+  while IFS= read -r l; do [ -n "$l" ] || continue; n="${l%%:*}"; now+="$n"$'\n'
+    printf '%s' "$LINK_DOWN" | grep -qxF "$n" || echo "link down: $l"
+  done < "$1"
+  while IFS= read -r n; do [ -n "$n" ] || continue
+    printf '%s' "$now" | grep -qxF "$n" || echo "link up: $n"
+  done <<< "$LINK_DOWN"
+  LINK_DOWN="$now"
+}
 post_msg() { # kind to text reply_to; exit 75 when it's queued
   post_msg_rc "$@" || exit $?
 }
-post_msg_rc() { # the same, returning 75 instead of exiting
+post_msg_rc() { # the same, returning 75 instead of exiting (2 when the peer wouldn't take it)
   check_kind "$1"; init_bridge
-  local id; id="${MSG_ID:-$(new_id)}"
+  local id why rc=0; id="${MSG_ID:-$(new_id)}"
   mkdir -p "$bridge/outbox/$peer"
   make_msg "$id" "$1" "$2" "$3" "$4" > "$tmpd/msg.json" || die "couldn't build the message"
+  # The rule the other side applies, applied here first: what it would refuse is never queued
+  why="$(msg_reason "$tmpd/msg.json" "$id" "$self" "")"; [ "$why" = ok ] || die "this message can't be sent: $why"
   [ -z "${MSG_LOCAL_COPY:-}" ] || task_append "$MSG_TASK" "$tmpd/msg.json"
   write_atomic "$bridge/outbox/$peer/$id.json" < "$tmpd/msg.json"
   echo "$id"
-  if exchange 2>"$tmpd/ex.err"; then say "delivered $id ($1 to $2)."; report_pulled; ingest
+  exchange 2>"$tmpd/ex.err" || rc=$?
+  if (( rc == 0 )); then
+    case " $EX_REFUSED " in *" $id "*) say "$peer wouldn't take $id: $(tail -1 "$bridge/refused.log" | cut -f4). It is in $bridge/refused/, not sent."; return 2 ;; esac
+    say "delivered $id ($1 to $2)."; report_pulled; ingest
+  elif (( rc == 3 )); then say "queued $id: $peer has no clone of '$project' yet. It goes once there is one."; return 75
   else say "queued $id: $(tail -1 "$tmpd/ex.err" | sed 's/^agent-bridge: //'). It goes with the next msg, exchange, watch or wait-reply."; return 75; fi
 }
 
@@ -678,25 +762,32 @@ ingest_lock() {
   done
   return 1
 }
+INGESTED=""   # 1 when the last call ran (it does nothing while another process holds the lock)
 ingest() {
   init_bridge
-  local f id t files=( "$bridge"/inbox/*.json )
-  (( ${#files[@]} )) || return 0   # (grep with no file would read stdin)
+  local f id k x why files=( "$bridge"/inbox/*.json )
+  INGESTED=""
+  (( ${#files[@]} )) || { INGESTED=1; return 0; }   # (grep with no file would read stdin)
   ingest_lock || return 0
   while IFS= read -r f; do
     [ -f "$f" ] || continue
-    case "$("$jq" -r '.kind' "$f" 2>/dev/null)" in
-      ack) id="$("$jq" -r '.reply_to // empty' "$f")"; [[ $id =~ ^[A-Za-z0-9-]+$ ]] && { mkdir -p "$bridge/acked"; touch "$bridge/acked/$id"; } ;;
-      task) t="$("$jq" -r '.task // empty' "$f")"; [[ $t =~ ^[A-Za-z0-9-]+$ ]] || continue
-            history_from_msg "$f"; task_append "$t" "$f" ;;
+    id="${f##*/}"; id="${id%.json}"
+    # This machine's own check, before anything is folded: the kind, what it points at, and whether it is a message
+    IFS='|' read -r k x why <<< "$("$jq" -r -s --arg id "$id" --arg to "$self" "$MSG_DEFS"' if length != 1 then "||not JSON" else .[0]
+      | "\((.kind | strings) // "")|\(((if .kind == "ack" then .reply_to else .task end) | strings) // "")|\(msg_reason($id; ""; $to))" end' "$f" 2>/dev/null || echo '||not JSON')"
+    if [ "$why" != ok ]; then reject_msg "$f" "$id" "(found in the inbox)" "$why"; continue; fi
+    case $k in
+      ack) mkdir -p "$bridge/acked"; touch "$bridge/acked/$x" ;;
+      task) history_from_msg "$f"; task_append "$x" "$f" ;;
+      "done") history_from_msg "$f"; continue ;;   # (it stays in the inbox: it is for someone to read)
       *) continue ;;
     esac
     # watch prints what was folded from this log, so nothing it should show is lost by being filed away first
-    basename "$f" .json >> "$bridge/folded.log"
+    printf '%s\n' "$id" >> "$bridge/folded.log"
     mv -f "$f" "$bridge/archive/" 2>/dev/null || true
-  done < <(grep -lE '"kind": *"(ack|task)"' "${files[@]}" 2>/dev/null)
-  while IFS= read -r f; do [ -f "$f" ] && history_from_msg "$f"; done < <(grep -lE '"kind": *"done"' "${files[@]}" 2>/dev/null)
+  done < <(grep -lE '"kind": *"(ack|task|done)"' "${files[@]}" 2>/dev/null)
   rm -rf "$bridge/.ingest.lock"
+  INGESTED=1
   return 0
 }
 task_append() {
@@ -724,7 +815,7 @@ ack_read() { # <message file>
 # may accept, decline, start, report progress, block, finish or fail it; only the creator's may cancel or reassign it;
 # either may add a note. Anything else stays in the timeline, marked rejected, and changes nothing.
 TASK_FOLD='def m: split("/")[0];
-  sort_by([(if .data.event == "created" then 0 else 1 end), .created_epoch, (.seq // 0), .id])
+  unique_by(.id) | sort_by([(if .data.event == "created" then 0 else 1 end), .created_epoch, (.seq // 0), .id])
   | reduce .[] as $e ({rejected: [], timeline: []};
       ($e.data.event // "note") as $ev | (($e.from // "") | m) as $who
       | (if $ev == "created" then
@@ -737,7 +828,8 @@ TASK_FOLD='def m: split("/")[0];
          else
            (((.creator // "") | m) as $cm | ((.assignee // "") | m) as $am
             | (if ($ev | IN("accepted", "declined", "started", "progress", "blocked", "done", "failed")) then $who == $am
-               elif ($ev | IN("cancelled", "reassigned")) then $who == $cm
+               elif $ev == "cancelled" then $who == $cm
+               elif $ev == "reassigned" then $who == $cm and ((($e.data.assignee // "") | m) == $am)   # (to a session on the same machine)
                elif $ev == "note" then ($who == $am or $who == $cm) else false end) as $ok
             | ({accepted: ["proposed"], declined: ["proposed"], started: ["proposed", "accepted", "blocked"],
                 progress: ["proposed", "accepted", "running", "blocked"], blocked: ["accepted", "running"],
@@ -847,16 +939,26 @@ history_add() { # <id> <peer> <key> <duration_s> <exit> [<peak cpu>]
 }
 # A background job's end (its done message, or its task's last event): durations and peaks from its "metrics" lines
 history_from_msg() { # <message file>
-  local id p j k d pk e
-  "$jq" -e '(.kind == "done" and .refs.job and .refs.peer) or (.kind == "task" and (.data.event == "done" or .data.event == "failed") and .data.job)' "$1" >/dev/null 2>&1 || return 0
-  id="$("$jq" -r .id "$1")"; p="$("$jq" -r '.refs.peer // (.from | split("/")[0])' "$1")"; j="$("$jq" -r '.refs.job // .data.job' "$1")"
-  e="$("$jq" -r '.refs.exit // .data.exit // 0' "$1")"; [[ $e =~ ^-?[0-9]+$ ]] || e=0
+  local id p j k d pk e x
+  x="$("$jq" -r 'if (.kind == "done" and .refs.job and .refs.peer) or (.kind == "task" and (.data.event == "done" or .data.event == "failed") and .data.job)
+    then "\(.id)|\(.refs.peer // (.from | split("/")[0]))|\(.refs.job // .data.job)|\(.refs.exit // .data.exit // 0)" else empty end' "$1" 2>/dev/null)" || return 0
+  [ -n "$x" ] || return 0
+  IFS='|' read -r id p j e <<< "$x"
+  [[ $e =~ ^-?[0-9]+$ ]] || e=0
   [[ $p =~ ^[a-z0-9][a-z0-9-]{0,23}$ && $j =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || return 0   # names from a message, never a path
+  [ ! -f "$history_file" ] || ! grep -qF "\"id\":\"$id\"" "$history_file" || return 0   # counted already
   k="$(cat "$(job_key_file "$p" "$j")" 2>/dev/null)" || return 0
-  read -r d pk <<< "$("$jq" -r .body "$1" | awk '/^metrics / { for (i = 1; i <= NF; i++) { if ($i ~ /^duration_s=/) { sub("duration_s=", "", $i); d += $i } if ($i ~ /^peak_cpu=/) { sub("peak_cpu=", "", $i); if ($i + 0 > p) p = $i + 0 } } } END { print d + 0, p + 0 }')"
+  read -r d pk <<< "$("$jq" -r .body "$1" 2>/dev/null | awk '/^metrics / { for (i = 1; i <= NF; i++) { if ($i ~ /^duration_s=/) { sub("duration_s=", "", $i); d += $i } if ($i ~ /^peak_cpu=/) { sub("peak_cpu=", "", $i); if ($i + 0 > p) p = $i + 0 } } } END { print d + 0, p + 0 }')"
   history_add "$id" "$p" "$k" "$d" "$e" "$pk"
 }
-task_state() { local ev="$bridge/tasks/$1.events"; [ -s "$ev" ] && "$jq" -s "$TASK_FOLD" "$ev"; }
+# A task's state from its log, whatever the file holds: a line that isn't a task event by the rule (lib/msg/check.jq)
+# is left out and counted in bad_lines, and an id that is there twice counts once. $2: one more event, a JSON file.
+task_fold() {
+  { cat "$1" 2>/dev/null; [ -z "${2:-}" ] || "$jq" -c . "$2"; } | "$jq" -R -n "$MSG_DEFS"' [inputs | select(length > 0)] as $l
+    | [$l[] | (try fromjson catch empty) | select(type == "object" and .kind == "task" and msg_reason(""; ""; "") == "ok")] as $ev
+    | (($l | length) - ($ev | length)) as $bad | $ev | ('"$TASK_FOLD"') | .bad_lines = $bad'
+}
+task_state() { local ev="$bridge/tasks/$1.events"; [ -s "$ev" ] && task_fold "$ev"; }
 task_resolve() { # a task id, or an unambiguous part of one
   local f matches=()
   [ -f "$bridge/tasks/$1.events" ] && { echo "$1"; return 0; }
@@ -876,14 +978,19 @@ task_send() {
   data="$("$jq" -c --arg ev "$ev" '{event: $ev} + .' <<< "$extra")"
   id="$(new_id)"
   MSG_TASK="$t" MSG_THREAD="$t" MSG_DATA="$data" MSG_SUBJECT="[task] $title: $ev" make_msg "$id" task "$other" "$text" "$t" > "$tmpd/ev.json"
-  if "$jq" -s "$TASK_FOLD" "$bridge/tasks/$t.events" "$tmpd/ev.json" | "$jq" -e --arg id "$id" '.rejected | index($id) != null' >/dev/null; then
+  local why rc=0; why="$(msg_reason "$tmpd/ev.json" "$id" "$self" "")"; [ "$why" = ok ] || die "this task event can't be sent: $why"
+  if task_fold "$bridge/tasks/$t.events" "$tmpd/ev.json" | "$jq" -e --arg id "$id" '.rejected | index($id) != null' >/dev/null; then
     case $ev in accepted|declined|started|progress|blocked|done|failed) [ "${assignee%%/*}" = "$self" ] || die "only the assignee's machine (${assignee%%/*}) can mark it $ev" ;;
       cancelled|reassigned) [ "${creator%%/*}" = "$self" ] || die "only the creator's machine (${creator%%/*}) can mark it $ev" ;; esac
     die "a task that is $("$jq" -r .state <<< "$st") can't be marked $ev"
   fi
   task_append "$t" "$tmpd/ev.json"
   mkdir -p "$bridge/outbox/$peer"; write_atomic "$bridge/outbox/$peer/$id.json" < "$tmpd/ev.json"
-  if exchange 2>"$tmpd/ex.err"; then ingest; say "$t: $ev (sent to $other)"
+  exchange 2>"$tmpd/ex.err" || rc=$?
+  if (( rc == 0 )); then
+    case " $EX_REFUSED " in *" $id "*) say "$t: $ev was NOT taken by $peer: $(tail -1 "$bridge/refused.log" | cut -f4). This machine's copy of the task has it; $peer's doesn't."; return 2 ;; esac
+    ingest; say "$t: $ev (sent to $other)"
+  elif (( rc == 3 )); then say "$t: $ev (queued: $peer has no clone of '$project' yet)"; return 75
   else say "$t: $ev (queued for $peer: $(tail -1 "$tmpd/ex.err" | sed 's/^agent-bridge: //'))"; return 75; fi
 }
 task_line() { # one task (folded JSON on stdin) as one line
@@ -1294,7 +1401,7 @@ case "$cmd" in
       while :; do
         mon_fetch
         nd="$("$jq" -r '.machines[] | select(.up | not) | "\(.name): \(.reason)"' "$tmpd/mon.model")"
-        if [ "$nd" != "$down" ]; then if [ -n "$nd" ]; then while IFS= read -r l; do echo "link down: $l"; done <<< "$nd"; else echo "link up"; fi; down="$nd"; fi
+        printf '%s\n' "$nd" > "$tmpd/mon.down"; link_changes "$tmpd/mon.down"   # "link down: <machine>: <why>", "link up: <machine>"
         while IFS=$'\t' read -r k l; do
           [[ $shown == *" $k "* ]] && continue; shown+="$k "; printf '%s\n' "$l"
         done < <("$jq" -r '.events[] | [([.machine, (.ts | tostring), .src, .kind, .name, .session // "", .origin // "", .detail // ""] | join(":") | @base64), ('"$MON_EVENT_JQ"')] | @tsv' "$tmpd/mon.model" | safe_text)
@@ -1562,8 +1669,8 @@ case "$cmd" in
   reply)
     id="${POS[0]:-}"; text="${POS[1]:-}"
     [ -n "$id" ] && [ -n "$text" ] || die 'reply <id> "<text>" [--kind status|done]'
-    init_bridge
-    f="$(find_msg "$id")" || die "no message $id on this machine (agent-bridge inbox)"
+    is_msg_id "$id"; init_bridge
+    f="$(vetted_msg "$id")" || exit $?
     to="$("$jq" -r '.from' "$f")"
     if [ -z "$peer" ]; then m="${to%%/*}"; if is_peer "$m"; then peer="$m"; fi; fi
     pick_peer
@@ -1577,7 +1684,7 @@ case "$cmd" in
   wait-reply)
     id="${POS[0]:-}"; [ -n "$id" ] || die 'wait-reply <id> [--timeout S] [--kind done|any]'
     want="${opt_kind:-}"
-    init_bridge
+    is_msg_id "$id"; init_bridge
     if [ -z "$peer" ] && f="$(find_msg "$id")"; then m="$("$jq" -r '.to' "$f")"; m="${m%%/*}"; if is_peer "$m"; then peer="$m"; fi; fi
     pick_peer
     start=$(date +%s); last=0; link=up; seen=" "
@@ -1585,12 +1692,13 @@ case "$cmd" in
       now=$(date +%s)
       if (( now - last >= 10 )); then
         last=$now
-        if exchange 2>"$tmpd/ex.err"; then [ "$link" = up ] || echo "link up"; link=up
-        else [ "$link" = down ] || echo "link down: $(tail -1 "$tmpd/ex.err" | sed 's/^agent-bridge: //')"; link=down; fi
+        x=0; exchange 2>"$tmpd/ex.err" || x=$?
+        if (( x == 0 || x == 3 )); then [ "$link" = up ] || echo "link up: $peer"; link=up
+        else [ "$link" = down ] || echo "link down: $peer: $(tail -1 "$tmpd/ex.err" | sed 's/^agent-bridge: //')"; link=down; fi
       fi
       files=( "$bridge"/inbox/*.json )
       if (( ${#files[@]} )); then
-        "$jq" -r --arg id "$id" 'select(.reply_to == $id) | [.id, .kind] | @tsv' "${files[@]}" 2>/dev/null > "$tmpd/replies" || true
+        inbox_json | "$jq" -r --arg id "$id" '.[] | select(.reply_to == $id) | [.id, .kind] | @tsv' > "$tmpd/replies" 2>/dev/null || true
         while IFS=$'\t' read -r rid kind; do
           [ -n "$rid" ] && [[ $seen != *" $rid "* ]] || continue
           seen+="$rid "
@@ -1598,7 +1706,7 @@ case "$cmd" in
           if [ "$want" = any ] || [ "$want" = "$kind" ] || { [ -z "$want" ] && { [ "$kind" = reply ] || [ "$kind" = "done" ]; }; }; then
             show_msg "$bridge/inbox/$rid.json"; touch "$bridge/read/$rid"; exit 0
           fi
-          echo "progress $("$jq" -r "$EVENT_JQ" "$bridge/inbox/$rid.json")"
+          echo "progress $(event_line "$bridge/inbox/$rid.json")"
         done < "$tmpd/replies"
       fi
       if (( opt_timeout > 0 && now - start >= opt_timeout )); then say "no answer to $id after ${opt_timeout}s."; exit 124; fi
@@ -1610,15 +1718,16 @@ case "$cmd" in
     init_bridge
     if [ -n "$opt_pull" ]; then exchange_all "$tmpd/down" || while IFS= read -r l; do say "couldn't pull from $l"; done < "$tmpd/down"; fi
     ingest
+    inbox_json > "$tmpd/inbox.all"
     files=( "$bridge"/inbox/*.json ); reads=" "
     for r in "$bridge"/read/*; do reads+="$(basename "$r") "; done
     if (( ${#files[@]} == 0 )); then if [ -n "$opt_json" ]; then echo '[]'; else echo 'No messages.'; fi; exit 0; fi
-    "$jq" -s --arg reads "$reads" --arg kind "$opt_kind" --arg unread "$opt_unread" --arg to "$opt_to" --arg thread "$opt_thread" '
+    "$jq" --arg reads "$reads" --arg kind "$opt_kind" --arg unread "$opt_unread" --arg to "$opt_to" --arg thread "$opt_thread" '
       map(.id as $i | . + {read: ($reads | contains(" " + $i + " "))})
       | map(select(($kind == "" or .kind == $kind) and ($unread == "" or (.read | not))
                    and ($to == "" or (.to | endswith("/" + $to)) or (.to | endswith("/any")))
                    and ($thread == "" or .thread == $thread or .id == $thread)))
-      | sort_by(.created_epoch)' "${files[@]}" > "$tmpd/inbox.json"
+      | sort_by(.created_epoch)' "$tmpd/inbox.all" > "$tmpd/inbox.json"
     if [ -n "$opt_json" ]; then cat "$tmpd/inbox.json"; exit 0; fi
     if [ "$("$jq" length "$tmpd/inbox.json")" = 0 ]; then echo 'No messages match.'; exit 0; fi
     "$jq" -r --argjson now "$(date +%s)" '.[] | "\(if .read then " " else "*" end) \(.id)  \(.kind)\(if .priority == "urgent" then " !!" elif .priority == "high" then " !" else "" end)  from=\(.from)  to=\(.to)  \((($now - .created_epoch) / 60) | floor)m ago  \(.subject)\(if (.attachments // []) | length > 0 then "  [\(.attachments | length) attachment(s)]" else "" end)"' "$tmpd/inbox.json" | safe_text
@@ -1627,8 +1736,8 @@ case "$cmd" in
 
   read)
     id="${POS[0]:-}"; [ -n "$id" ] || die 'read <id> [--out <dir>]'
-    init_bridge
-    f="$(find_msg "$id")" || die "no message $id on this machine"
+    is_msg_id "$id"; init_bridge
+    f="$(vetted_msg "$id")" || exit $?
     show_msg "$f"
     case $f in "$bridge/inbox/"*) touch "$bridge/read/$id" ;; esac
     case $f in "$bridge/inbox/"*|"$bridge/archive/"*) ack_read "$f" ;; esac
@@ -1669,24 +1778,28 @@ case "$cmd" in
     start=$(date +%s); last=0; down=""; seen=" "
     if [ -n "$opt_new" ]; then for f in "$bridge"/inbox/*.json; do seen+="$(basename "$f" .json) "; done; fi
     fold_at="$(wc -l < "$bridge/folded.log" 2>/dev/null | tr -d ' ')"; fold_at="${fold_at:-0}"   # task events and receipts folded from now on
-    rej_at="$(wc -l < "$bridge/rejected.log" 2>/dev/null | tr -d ' ')"; rej_at="${rej_at:-0}"   # messages that failed the sender check
+    rej_at="$(wc -l < "$bridge/rejected.log" 2>/dev/null | tr -d ' ')"; rej_at="${rej_at:-0}"   # messages that failed the check
+    ref_at="$(wc -l < "$bridge/refused.log" 2>/dev/null | tr -d ' ')"; ref_at="${ref_at:-0}"   # this machine's messages another one wouldn't take
+    nobox=""
     [ -n "$opt_quiet" ] || say "watching $bridge/inbox (and ${peer:-every peer}'s outbox every ${opt_interval}s); one line per event"
     while :; do
       now=$(date +%s)
       if (( now - last >= opt_interval )); then
         last=$now
         EX_THROTTLE=$(( opt_interval > 2 ? opt_interval - 1 : 1 )) exchange_all "$tmpd/down" || true
-        nd="$(cat "$tmpd/down")"
-        if [ "$nd" != "$down" ]; then
-          if [ -n "$nd" ]; then while IFS= read -r l; do echo "link down: $l"; done <<< "$nd"; else echo "link up"; fi
-          down="$nd"
-        fi
+        link_changes "$tmpd/down"
+        # A peer with no clone of this project has no mailbox to reach: said once, and never by the plugin's monitor
+        nb="$(paste -sd' ' - < "$tmpd/down.nobox")"
+        if [ -z "$opt_quiet" ] && [ -n "$nb" ] && [ "$nb" != "$nobox" ]; then echo "no mailbox for '$project' on: $nb (no clone of it there yet)"; fi
+        nobox="$nb"
       fi
       found=0
       for f in "$bridge"/inbox/*.json; do
-        id="$(basename "$f" .json)"
+        id="${f##*/}"; id="${id%.json}"
         [[ $seen == *" $id "* ]] || [ -e "$bridge/read/$id" ] && continue
-        seen+="$id "; "$jq" -r "$EVENT_JQ" "$f"; found=1
+        seen+="$id "
+        vet_inbox_file "$f" || continue   # (not a message for this machine: a "rejected" line below says so)
+        event_line "$f"; found=1
       done
       ingest
       # What any ingest (this one, or another command's) folded and filed away since the last look
@@ -1694,7 +1807,7 @@ case "$cmd" in
       if (( n > fold_at )); then
         while IFS= read -r id; do
           [[ $seen == *" $id "* ]] && continue; seen+="$id "
-          [ -f "$bridge/archive/$id.json" ] && "$jq" -e '.kind != "ack"' "$bridge/archive/$id.json" >/dev/null 2>&1 && { "$jq" -r "$EVENT_JQ" "$bridge/archive/$id.json"; found=1; }
+          [ -f "$bridge/archive/$id.json" ] && "$jq" -e '.kind != "ack"' "$bridge/archive/$id.json" >/dev/null 2>&1 && { event_line "$bridge/archive/$id.json"; found=1; }
         done < <(sed -n "$(( fold_at + 1 )),${n}p" "$bridge/folded.log")
         fold_at=$n
       fi
@@ -1703,6 +1816,11 @@ case "$cmd" in
       if (( n > rej_at )); then
         sed -n "$(( rej_at + 1 )),${n}p" "$bridge/rejected.log" | awk -F'\t' '{ printf "rejected id=%s delivered_by=%s reason=\"%s\"\n", $2, $3, $4 }' | safe_text
         rej_at=$n; found=1
+      fi
+      n="$(wc -l < "$bridge/refused.log" 2>/dev/null | tr -d ' ')"; n="${n:-0}"
+      if (( n > ref_at )); then
+        sed -n "$(( ref_at + 1 )),${n}p" "$bridge/refused.log" | awk -F'\t' '{ printf "refused id=%s by=%s reason=\"%s\"\n", $2, $3, $4 }' | safe_text
+        ref_at=$n; found=1
       fi
       if [ -n "$opt_once" ] && [ "$found" = 1 ]; then exit 0; fi
       if (( opt_timeout > 0 && now - start >= opt_timeout )); then exit 124; fi
@@ -1748,7 +1866,7 @@ case "$cmd" in
       ls)
         files=( "$bridge"/tasks/*.events )
         (( ${#files[@]} )) || { if [ -n "$opt_json" ]; then echo '[]'; else echo "No tasks."; fi; exit 0; }
-        for f in "${files[@]}"; do "$jq" -s -c "$TASK_FOLD" "$f"; done | "$jq" -s --arg self "$self" --arg mine "$opt_mine" --arg theirs "$opt_theirs" \
+        for f in "${files[@]}"; do task_fold "$f" 2>/dev/null || true; done | "$jq" -s --arg self "$self" --arg mine "$opt_mine" --arg theirs "$opt_theirs" \
           --arg state "$opt_state" --arg all "$opt_all" --argjson term "$TERMINAL" '
           map(select(.id != null)
             | select($mine == "" or (.assignee | split("/")[0]) == $self) | select($theirs == "" or (.creator | split("/")[0]) == $self)
@@ -1776,8 +1894,9 @@ case "$cmd" in
           now=$(date +%s)
           if [ -n "$peer" ] && (( now - last >= 10 )); then
             last=$now
-            if exchange 2>"$tmpd/ex.err"; then [ "$link" = up ] || echo "link up"; link=up; ingest
-            else [ "$link" = down ] || echo "link down: $(tail -1 "$tmpd/ex.err" | sed 's/^agent-bridge: //')"; link=down; fi
+            x=0; exchange 2>"$tmpd/ex.err" || x=$?
+            if (( x == 0 || x == 3 )); then [ "$link" = up ] || echo "link up: $peer"; link=up; ingest
+            else [ "$link" = down ] || echo "link down: $peer: $(tail -1 "$tmpd/ex.err" | sed 's/^agent-bridge: //')"; link=down; fi
           fi
           st="$(task_state "$t")"
           "$jq" -r --argjson n "$shown" '.timeline[$n:][] | "\(.event)\(if .pct != null then " \(.pct)%" else "" end) from=\(.from)\(if .rejected then " (rejected)" else "" end) \(.text | split("\n")[0] | @json)"' <<< "$st"
@@ -1799,6 +1918,7 @@ case "$cmd" in
     rc=0; exchange_all "$tmpd/down" || rc=255
     report_pulled
     while IFS= read -r l; do say "couldn't exchange with $l"; done < "$tmpd/down"
+    while IFS= read -r l; do say "$l has no clone of '$project' yet: there is no mailbox there to exchange with (what's queued for it waits)"; done < "$tmpd/down.nobox"
     (( rc )) || say "messages exchanged with ${peer:-every peer}."
     exit $rc
     ;;
