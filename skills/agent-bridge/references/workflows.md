@@ -12,7 +12,8 @@ Each one is a pipeline to follow step by step. Replace the example commands with
 1. `agent-bridge discover`: what's on the LAN. Tell the owner to run `agent-bridge pair` on the other machine (or
    `pwsh -File <plugin>/bin/agent-bridge.ps1 pair` on Windows), then start this side: `agent-bridge pair --bg [<name>]`.
 2. `agent-bridge pair --status` until it shows `phase=code`. Tell the owner the other machine's name, address and
-   host-key fingerprint from that output, and where this machine's code is (a desktop notification here).
+   host-key fingerprint from that output, and where this machine's code is: a window on this machine's desktop, for the owner to type on the other machine
+   (it isn't printed where you can read it).
 3. `agent-bridge pair --confirm` (no code: it takes none). It opens a dialog on this machine's desktop, where **the
    owner** types the code the other machine shows; tell them it's there. Never try to answer it, compute the code,
    or confirm on the owner's behalf. If it says the codes differ, something else answered: say so and stop. If it

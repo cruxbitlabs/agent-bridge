@@ -415,9 +415,10 @@ pair_fleet() {
   (( failed == 0 ))
 }
 
-PUBS=(); WATCH=""; NEW_KEY=""; APPLIED=""; RAW=""; OK_AT=0
+PUBS=(); WATCH=""; NEW_KEY=""; APPLIED=""; RAW=""; OK_AT=0; CODE_PID=""
 pair_cleanup() {
   local p left=$(( OK_AT + 6 - $(date +%s) ))
+  [ -z "$CODE_PID" ] || kill "$CODE_PID" 2>/dev/null   # this machine's code window: the pairing is over
   # Keep "<self>_ok" up a few seconds after it went out, so the other side sees it even when this side ends first
   (( OK_AT == 0 || left <= 0 )) || sleep "$left"
   for p in ${PUBS[@]+"${PUBS[@]}"}; do ds_unpublish "$p"; done
@@ -426,7 +427,6 @@ pair_cleanup() {
   if [ -n "$NEW_KEY" ] && [ -z "$APPLIED" ]; then rm -f "$NEW_KEY" "$NEW_KEY.pub"; fi
   rm -f "$state_dir/pid"
 }
-# A desktop notification with the code (macOS, or Linux with notify-send); nothing when there's no desktop
 # The code from the owner, for pair --confirm: typed at this terminal, or into a dialog on this machine's desktop.
 # Never from an argument, a pipe or a file, so an agent can't confirm a pairing in the owner's place.
 # 0 and the code; 1 not confirmed; 2 no terminal and no desktop to ask on.
@@ -450,11 +450,24 @@ ask_owner_code() {
   [[ $c =~ ^[0-9]{6}$ ]] || return 1
   printf '%s\n' "$c"
 }
-notify_code() {
+# This machine's code, for the owner to type on the OTHER machine (an agent session has no terminal to print it on): a
+# window on this machine's desktop that stays until the pairing ends, since a notification is easily missed. Its text
+# goes in on stdin, never on a command line, where any process of this user (an agent too) could read it. Linux
+# without zenity gets a notification only (notify-send takes the text as an argument, for a moment).
+show_code_window() { # <peer> <code, "123 456"> <seconds to show it>
   [ "${AGENT_BRIDGE_PAIR_NOTIFY:-}" != off ] || return 0
+  local t="This machine ($self) shows code $2 for pairing with $1. Type it into agent-bridge's dialog on $1 (not on this machine)."
   if command -v osascript >/dev/null 2>&1; then
-    osascript -e "display notification \"Code $2. Pairing with $1: compare it with the other machine.\" with title \"agent-bridge pair\"" >/dev/null 2>&1 || true
-  elif command -v notify-send >/dev/null 2>&1; then notify-send -u critical "agent-bridge pair" "Code $2. Pairing with $1: compare it with the other machine." >/dev/null 2>&1 || true; fi
+    printf 'display notification "Code %s: type it on %s." with title "agent-bridge pair"\n' "$2" "$1" | osascript - >/dev/null 2>&1 || true
+    printf 'display dialog "%s" with title "agent-bridge pair" buttons {"OK"} default button "OK" giving up after %d\n' "$t" "$3" \
+      | osascript - >/dev/null 2>&1 &
+    CODE_PID=$!
+  elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
+    printf '%s\n' "$t" | zenity --text-info --title "agent-bridge pair" --width 460 --height 160 --timeout "$3" >/dev/null 2>&1 &
+    CODE_PID=$!
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send -u critical "agent-bridge pair" "Code $2: type it on $1." >/dev/null 2>&1 || true
+  fi
 }
 st() { { echo "phase=$1"; shift; (( $# == 0 )) || printf '%s\n' "$@"; } > "$st_file.tmp" && mv -f "$st_file.tmp" "$st_file"; }   # phase, then key=value lines
 fail() { st failed "reason=$*"; say "pairing stopped: $*"; exit 1; }
@@ -604,9 +617,9 @@ pair_run() {
   if [ -z "$fleet_ok" ]; then
     if is_tty && [ -z "${PAIR_BG:-}" ]; then printf '\n  CODE:  %s\n\n' "$(show_code "$code")" > /dev/tty
     else
-      notify_code "$peer" "$(show_code "$code")"
-      echo "This machine's code isn't printed here (an agent could read it). Compare the code the OTHER machine shows"
-      echo "with this machine's notification (if any): agent-bridge pair --confirm asks the owner for the other machine's code"
+      show_code_window "$peer" "$(show_code "$code")" $(( deadline - $(date +%s) ))
+      echo "This machine's code isn't printed here (an agent could read it): it's in a window on this machine's desktop,"
+      echo "for the owner to type on $peer. agent-bridge pair --confirm asks the owner here for the code $peer shows"
     fi
   fi
   local ok=""

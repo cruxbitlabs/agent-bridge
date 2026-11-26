@@ -352,14 +352,32 @@ function Invoke-Lookup([string]$p, [string]$Alias) {
 
 # --- pair ---
 function Test-WorkerAlive { $f = Join-Path $StateDir 'pid'; if (-not (Test-Path -LiteralPath $f)) { return $false }; $id = [int](Get-Content -LiteralPath $f -Raw); [bool](Get-Process -Id $id -ErrorAction SilentlyContinue) }
-# A desktop message with the code (Windows message box, macOS notification); nothing without a desktop
-function Show-CodeNotice([string]$PeerName, [string]$Code) {
+# This machine's code, for the owner to type on the OTHER machine (an agent session has no console to print it on): a
+# window on this machine's desktop that stays until the pairing ends. Its text goes in on stdin, never on a command
+# line, where any process of this user (an agent too) could read it. Linux without zenity: a notification only.
+$script:CodeProc = $null
+function Start-WithStdin([string]$Exe, [string[]]$ArgList, [string]$Text) {
+    $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
+    foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Write($Text); $p.StandardInput.Close()
+    $p
+}
+function Show-CodeWindow([string]$PeerName, [string]$Code, [int]$Seconds) {
     if ($env:AGENT_BRIDGE_PAIR_NOTIFY -eq 'off') { return }
-    $text = "Code $Code. Pairing with ${PeerName}: compare it with the other machine."
+    $text = "This machine ($Self) shows code $Code for pairing with $PeerName. Type it into agent-bridge's dialog on $PeerName (not on this machine)."
     try {
-        if ($IsWindows) { Start-Process -FilePath $Pwsh -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('$text', 'agent-bridge pair')") }
-        elseif ($IsMacOS) { & osascript -e "display notification `"$text`" with title `"agent-bridge pair`"" 2>$null | Out-Null }
-        elseif (Get-Command notify-send -ErrorAction SilentlyContinue) { & notify-send -u critical 'agent-bridge pair' $text 2>$null }
+        if ($IsWindows) {
+            $ps = "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('$($text -replace "'", "''")', 'agent-bridge pair')`n"
+            $script:CodeProc = Start-WithStdin $Pwsh @('-NoProfile', '-NonInteractive', '-Command', '-') $ps
+        } elseif (Get-Command osascript -ErrorAction SilentlyContinue) {
+            [void](Start-WithStdin 'osascript' @('-') "display notification `"Code ${Code}: type it on $PeerName.`" with title `"agent-bridge pair`"`n")
+            $script:CodeProc = Start-WithStdin 'osascript' @('-') "display dialog `"$text`" with title `"agent-bridge pair`" buttons {`"OK`"} default button `"OK`" giving up after $Seconds`n"
+        } elseif (($env:DISPLAY -or $env:WAYLAND_DISPLAY) -and (Get-Command zenity -ErrorAction SilentlyContinue)) {
+            $script:CodeProc = Start-WithStdin 'zenity' @('--text-info', '--title', 'agent-bridge pair', '--width', '460', '--height', '160', '--timeout', "$Seconds") "$text`n"
+        } elseif (Get-Command notify-send -ErrorAction SilentlyContinue) { & notify-send -u critical 'agent-bridge pair' "Code ${Code}: type it on $PeerName." 2>$null }
     } catch { }
 }
 # The code from the owner, for pair --confirm: typed at this console, or into a dialog on this machine's desktop.
@@ -392,6 +410,8 @@ function Get-StateText { if (Test-Path -LiteralPath $StFile) { [IO.File]::ReadAl
 
 $script:Pubs = @(); $script:Watch = $null; $script:NewKey = ''; $script:Applied = $false; $script:OkAt = $null
 function Stop-Pairing {
+    # This machine's code window: the pairing is over
+    if ($script:CodeProc) { try { if (-not $script:CodeProc.HasExited) { $script:CodeProc.Kill($true) } } catch { }; $script:CodeProc = $null }
     # Keep "<self>_ok" up a few seconds after it went out, so the other side sees it even when this side ends first
     if ($script:OkAt) { $left = 6 - ([DateTime]::UtcNow - $script:OkAt).TotalSeconds; $script:OkAt = $null; if ($left -gt 0) { Start-Sleep -Milliseconds ([int]($left * 1000)) } }
     foreach ($h in $script:Pubs) { Stop-Publish $h }
@@ -598,9 +618,9 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     if (-not $fleetOk) {
         if (Test-Tty) { [Console]::Out.WriteLine("`n  CODE:  $(Format-Code $code)`n") }
         else {
-            Show-CodeNotice $peer (Format-Code $code)
-            Out-Line "This machine's code isn't printed here (an agent could read it). Compare the code the OTHER machine shows"
-            Out-Line "with this machine's notification (if any): agent-bridge pair --confirm asks the owner for the other machine's code"
+            Show-CodeWindow $peer (Format-Code $code) ([int]($deadline - [DateTime]::UtcNow).TotalSeconds)
+            Out-Line "This machine's code isn't printed here (an agent could read it): it's in a window on this machine's desktop,"
+            Out-Line "for the owner to type on $peer. agent-bridge pair --confirm asks the owner here for the code $peer shows"
         }
     }
     if ($fleetOk) {

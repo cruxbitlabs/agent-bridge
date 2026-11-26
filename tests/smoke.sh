@@ -426,7 +426,7 @@ export AGENT_BRIDGE_PAIR_SSHD=skip AGENT_BRIDGE_PAIR_PING=skip AGENT_BRIDGE_DISC
 export DS_HOST=$2.local XDG_CACHE_HOME=$d/cache LOCALAPPDATA=$d/cache AGENT_BRIDGE_USER=u$2 AGENT_BRIDGE_LOOKUP_SECONDS=2 AGENT_BRIDGE_PAIR_NOTIFY=off
 ENV
 }
-as() { local d=$1 c=$2; shift 2; ( . "$d/env"; if [ "$c" = sh ]; then bash "$root/lib/pair/pair.sh" "$@"; else pwsh -NoProfile -File "$root/lib/pair/pair.ps1" "$@"; fi ) 2>&1; }
+as() { local d=$1 c=$2; shift 2; ( . "$d/env"; [ -z "${AB_NOTIFY:-}" ] || export AGENT_BRIDGE_PAIR_NOTIFY="$AB_NOTIFY"; if [ "$c" = sh ]; then bash "$root/lib/pair/pair.sh" "$@"; else pwsh -NoProfile -File "$root/lib/pair/pair.ps1" "$@"; fi ) 2>&1; }
 # The owner at the pairing dialog: pair --confirm asks a person (a terminal, or a desktop dialog), never an argument.
 # A stand-in osascript/zenity types what the owner would, so no real dialog opens during the test.
 mkdir -p "$T/dialog"
@@ -480,6 +480,34 @@ pair_flow() { # <label> <client a> <client b> [wrong]
   check "$L: no pin, block, key or peer left" test -z "$(grep -l bridge-beta "$A/ssh/known_hosts" "$A/ssh/config" 2>/dev/null)" -a ! -e "$A/ssh/agent_bridge_beta_ed25519" -a "$(jq -c '.peers | keys' "$A/peers.json")" = '["keep"]'
   check "$L: the rest of the ssh config is intact" grep -q '^Host other$' "$A/ssh/config"
 }
+# This machine's code reaches the owner in a window on its desktop; its text goes in on stdin, never on a command line
+mkdir -p "$T/codewin"
+cat > "$T/codewin/osascript" <<'STUB'
+#!/bin/sh
+# a stand-in osascript: records its arguments and stdin, and a dialog stays up (like the real one) until it is closed
+n="$$.$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+printf '%s\n' "$*" > "$AB_REC/argv.$n"; cat > "$AB_REC/stdin.$n"; echo $$ > "$AB_REC/pid.$n"
+if grep -q 'display dialog' "$AB_REC/stdin.$n"; then exec sleep 60; fi
+STUB
+chmod +x "$T/codewin/osascript"
+codewin_flow() { # <client>
+  local c=$1 L="code window ($1)" A="$T/pair-codewin-$1/alpha" B="$T/pair-codewin-$1/beta" code i
+  side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20
+  mkdir -p "$T/rec-$c"
+  ( export PATH="$T/codewin:$PATH" AB_REC="$T/rec-$c" AB_NOTIFY=on; as "$A" "$c" pair --bg ) > /dev/null & as "$B" "$c" pair --bg > /dev/null &
+  wait
+  code="$(net_code "$T/pair-codewin-$c/net")"
+  for i in $(seq 1 10); do grep -qs 'display dialog' "$T/rec-$c"/stdin.* && break; sleep 1; done
+  check "$L: this machine's code is shown in a desktop window, sent on stdin" grep -qs "${code:0:3} ${code:3:3}" "$T/rec-$c"/stdin.*
+  check "$L: and on no command line" sh -c "! cat '$T/rec-$c'/argv.* | grep -q -e '${code:0:3} ${code:3:3}' -e '$code'"
+  owner_types "$code" "$A" "$c" pair --confirm > /dev/null & owner_types "$code" "$B" "$c" pair --confirm > /dev/null &
+  wait
+  for i in $(seq 1 20); do grep -q '^phase=done' "$A/cache/agent-bridge/pair/state" && break; sleep 1; done
+  for i in $(seq 1 15); do [ -e "$A/cache/agent-bridge/pair/pid" ] || break; sleep 1; done   # the worker has ended
+  check "$L: the window closes when the pairing ends" sh -c "for f in '$T/rec-$c'/pid.*; do ! kill -0 \$(cat \"\$f\") 2>/dev/null || exit 1; done"
+}
+codewin_flow sh
+[ -z "$have_pwsh" ] || codewin_flow ps
 pair_flow bash-bash sh sh
 pair_flow wrong-code sh sh wrong
 if [ -n "$have_pwsh" ]; then pair_flow bash-pwsh sh ps; pair_flow pwsh-pwsh ps ps; fi
@@ -528,13 +556,17 @@ fleet_flow() { # <label> <client a> <client b> <same|diff|join>
       check "$L: and nothing was written" test ! -e "$A/ssh/known_hosts" ;;
     join)
       as "$A" "$2" fleet accept on --network 192.0.2.0/24 > /dev/null
-      as "$A" "$2" advertise --run > /dev/null & local ap=$!
+      # exec: $! is the advertiser itself, so the kill below reaches it (a leftover would answer joins forever)
+      ( . "$A/env"; if [ "$2" = sh ]; then exec bash "$root/lib/pair/pair.sh" advertise --run; else exec pwsh -NoProfile -File "$root/lib/pair/pair.ps1" advertise --run; fi ) > /dev/null 2>&1 &
+      local ap=$!
       sleep 3
       expect_out "$L: pair --fleet joins a member that accepts, with no code" "no code needed" as "$B" "$3" pair --fleet
-      sleep 3; kill "$ap" 2>/dev/null; pkill -f "$A/" 2>/dev/null; wait "$ap" 2>/dev/null
+      sleep 3
       check "$L: the member let the new machine in from the fleet's network" grep -q '^from="192.0.2.0/24",.* agent-bridge beta to alpha$' "$A/ssh/authorized_keys"
       expect_out "$L: and logged it" "advertise: paired with beta" cat "$A/cache/agent-bridge/fleet.log"
-      expect_out "$L: a second pair --fleet finds nothing new" "already paired here" as "$B" "$3" pair --fleet ;;
+      expect_out "$L: a second pair --fleet finds nothing new" "already paired here" as "$B" "$3" pair --fleet
+      pkill -P "$ap" 2>/dev/null; kill "$ap" 2>/dev/null; wait "$ap" 2>/dev/null
+      check "$L: and the advertiser is gone after the test" sh -c "! kill -0 $ap 2>/dev/null" ;;
   esac
 }
 fleet_flow fleet-same sh sh same

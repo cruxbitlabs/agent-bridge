@@ -10,8 +10,8 @@ itself).
    machine now (in a terminal there; on Windows, PowerShell 7 and `agent-bridge.cmd` or `agent-bridge.ps1`).
 2. `agent-bridge pair --bg $ARGUMENTS`, then `agent-bridge pair --status` until `phase=code` (or `phase=failed`: report
    the reason and stop).
-3. Show the user the other machine's name, address and host-key fingerprint, and tell them this machine's code is in
-   its desktop notification.
+3. Show the user the other machine's name, address and host-key fingerprint, and tell them this machine's code is in a
+   window on its desktop, to type on the other machine (it isn't printed where you can read it).
 4. `agent-bridge pair --confirm` (it takes no code). It opens a dialog on this machine where **the user** types the
    code the other machine shows: tell them it's there, and never answer it yourself. If it says the codes differ,
    stop and tell the user: something else answered, or a side restarted; nothing was written here. If there is no
