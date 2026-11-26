@@ -1098,7 +1098,7 @@ deleg_flow() { # <label> <client: sh|ps>
   git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
   ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main )
   git clone -q "$D/o.git" "$D/p1" 2>/dev/null; git clone -q "$D/o.git" "$D/p2" 2>/dev/null; mkdir -p "$D/tmp" "$D/cache"
-  printf '{"self":"alpha","presets":{"slow":"sleep 4","quick":["echo a","echo b"]},"peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/p1","max_jobs":1},"gamma":{"ssh":"g","os":"%s","repo":"%s/p2","weight":5}}}' "$os" "$D" "$os" "$D" > "$D/a.json"
+  printf '{"self":"alpha","presets":{"slow":"sleep 8","quick":["echo a","echo b"]},"peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/p1","max_jobs":1},"gamma":{"ssh":"g","os":"%s","repo":"%s/p2","weight":5}}}' "$os" "$D" "$os" "$D" > "$D/a.json"
   X() { ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$D/a.json" XDG_CACHE_HOME="$D/cache" LOCALAPPDATA="$D/cache" TMPDIR="$D/tmp" AGENT_BRIDGE_TEST_LOAD=idle "${C[@]}" "$@" < /dev/null ) 2>&1; }
   expect_out "$L: status --json has the machine" '"load1"' X beta status --json
   expect_out "$L: and the new fields" '"slots_used"' X beta status --json

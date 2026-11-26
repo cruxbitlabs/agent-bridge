@@ -654,7 +654,7 @@ function ConvertFrom-JsonText([string]$Text, [switch]$Hash) {
 }
 function Read-Msg([string]$Path) { $t = [IO.File]::ReadAllText($Path); try { $t | ConvertFrom-Json -DateKind String } catch [System.Management.Automation.ParameterBindingException] { $t | ConvertFrom-Json } }
 function Find-Msg([string]$Id) {
-    foreach ($d in 'inbox', 'archive', 'sent') { $p = "$Bridge/$d/$Id.json"; if (Test-Path -LiteralPath $p) { return $p } }
+    foreach ($d in 'inbox', 'archive', 'sent') { $p = "$Mail/$d/$Id.json"; if (Test-Path -LiteralPath $p) { return $p } }
     $o = @(Get-ChildItem -LiteralPath "$Mail/outbox" -Recurse -Filter "$Id.json" -File -ErrorAction SilentlyContinue); if ($o) { return $o[0].FullName }
     $null
 }
@@ -846,7 +846,7 @@ function Import-Received {
     # the pid, taken over when that process is gone (or, with no pid in it yet, after a minute)
     $ld = "$Mail/.ingest.lock"; $got = $false; $script:Ingested = $false
     for ($i = 0; $i -lt 50 -and -not $got; $i++) {
-        try { [void][IO.Directory]::CreateDirectory("$Bridge"); if (-not (Test-Path -LiteralPath $ld)) { [void](New-Item -ItemType Directory -Path $ld -ErrorAction Stop); [IO.File]::WriteAllText("$ld/pid", "$PID`n"); $got = $true; break } } catch { }
+        try { [void][IO.Directory]::CreateDirectory("$Mail"); if (-not (Test-Path -LiteralPath $ld)) { [void](New-Item -ItemType Directory -Path $ld -ErrorAction Stop); [IO.File]::WriteAllText("$ld/pid", "$PID`n"); $got = $true; break } } catch { }
         $op = try { [IO.File]::ReadAllText("$ld/pid").Trim() } catch { '' }
         if ($op -cmatch '\A[0-9]{1,10}\z') { if (-not (Get-Process -Id ([int]$op) -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $ld -Recurse -Force -ErrorAction SilentlyContinue } }
         elseif ((Test-Path -LiteralPath $ld) -and ((Get-Date) - (Get-Item -LiteralPath $ld -Force).LastWriteTime).TotalSeconds -gt 60) { Remove-Item -LiteralPath $ld -Recurse -Force -ErrorAction SilentlyContinue }
@@ -1908,7 +1908,7 @@ try {
                 if ([string]$Opt.prune -cnotmatch '\A[0-9]{1,5}\z' -or [int]$Opt.prune -lt 30) { Stop-Usage 'archive --prune <days>: 30 or more' }
                 $cut = (Get-Date).AddDays(-[int]$Opt.prune); $n = 0
                 foreach ($d in 'archive', 'sent', 'rejected', 'refused', 'read', 'acked', 'shown', 'acks-sent', 'released') {
-                    foreach ($f in @(Get-ChildItem -LiteralPath "$Bridge/$d" -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut })) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue; $n++ }
+                    foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/$d" -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cut })) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue; $n++ }
                 }
                 "Pruned $n file(s) older than $([int]$Opt.prune) days from archive/, sent/, rejected/, refused/ and their markers."; break
             }

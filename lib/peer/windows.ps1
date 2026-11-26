@@ -326,7 +326,7 @@ function Op-Check {
         $o = try { & ([scriptblock]::Create("$c 2>&1")) | Select-Object -First 1 } catch { 'missing' }; "  $c => $o" }
     "Repo ${Repo}: " + (git -C $Repo status -sb | Select-Object -First 1) + ' ' + (git -C $Repo log --oneline -1)
     "Jobs from $Pfx on ${AB_PEER}: $((Get-JobNames) -join ', ')"
-    if (Test-Path -LiteralPath $Bridge) { "$AB_PEER inbox: $(Get-Unread) unread" }
+    if (Test-Path -LiteralPath $Mail) { "$AB_PEER inbox: $(Get-Unread) unread" }
     $global:LASTEXITCODE = 0
 }
 

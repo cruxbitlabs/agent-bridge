@@ -642,7 +642,7 @@ now_iso() { date +%Y-%m-%dT%H:%M:%S%z | sed -E 's/([0-9]{2})$/:\1/'; }
 rand_hex() { od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | grep -E '^[0-9a-f]{8}$' || printf '%04x%04x' $RANDOM $RANDOM; }
 new_id() { printf '%s-%s-%s' "$(date +%Y%m%dT%H%M%S)" "$self" "$(rand_hex)"; }   # 32 random bits: ids are deduplicated, so a collision would lose one
 check_kind() { case "$1" in note|request|reply|status|done|task|ack) ;; *) die "a message kind is note, request, reply, status or done: '$1'" ;; esac; }
-find_msg() { local d f; for d in inbox archive sent; do [ -f "$bridge/$d/$1.json" ] && { echo "$bridge/$d/$1.json"; return 0; }; done
+find_msg() { local d f; for d in inbox archive sent; do [ -f "$mail/$d/$1.json" ] && { echo "$mail/$d/$1.json"; return 0; }; done
   for f in "$mail"/outbox/*/"$1.json"; do echo "$f"; return 0; done; return 1; }
 EVENT_JQ='"msg id=\(.id) kind=\(.kind) from=\(.from) to=\(.to) reply_to=\(.reply_to // "-") subject=\(.subject | .[0:200] | @json)"
   + (if .priority and .priority != "normal" then " priority=\(.priority)" else "" end)
@@ -1967,8 +1967,8 @@ case "$cmd" in
       [[ $opt_prune =~ ^[0-9]{1,5}$ ]] && (( 10#$opt_prune >= 30 )) || die "archive --prune <days>: 30 or more"
       n=0
       for d in archive sent rejected refused read acked shown acks-sent released; do
-        [ -d "$bridge/$d" ] || continue
-        n=$(( n + $(find "$bridge/$d" -type f -mtime "+$(( 10#$opt_prune ))" -print -delete 2>/dev/null | wc -l | tr -d ' ') ))
+        [ -d "$mail/$d" ] || continue
+        n=$(( n + $(find "$mail/$d" -type f -mtime "+$(( 10#$opt_prune ))" -print -delete 2>/dev/null | wc -l | tr -d ' ') ))
       done
       echo "Pruned $n file(s) older than $(( 10#$opt_prune )) days from archive/, sent/, rejected/, refused/ and their markers."; exit 0
     fi

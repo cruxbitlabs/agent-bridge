@@ -346,7 +346,7 @@ op_check() {
   done
   echo "Repo $repo: $(git -C "$repo" status -sb | head -1) $(git -C "$repo" log --oneline -1)"
   echo "Jobs from $pfx on $AB_PEER: $(ab_job_names | paste -sd, - | sed 's/,/, /g')"
-  [ -d "$bridge" ] && echo "$AB_PEER inbox: $(ab_unread) unread"
+  [ -d "$mail" ] && echo "$AB_PEER inbox: $(ab_unread) unread"
   return 0
 }
 
