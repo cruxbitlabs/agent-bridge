@@ -1,5 +1,5 @@
 {
-  "description": "agent-bridge activity journal: each session's state, tool calls (a short, redacted detail) and the first line of each prompt, for agent-bridge monitor on this machine and its peers. Off with \"activity\": {\"level\": \"off\"} in ~/.config/agent-bridge/peers.json.",
+  "description": "agent-bridge activity journal: each session's state, tool calls (a short, redacted detail) and the first line of each prompt, for agent-bridge monitor on this machine and its peers. Until this machine has a peer, only the sessions' state. Off with \"activity\": {\"level\": \"off\"} in ~/.config/agent-bridge/peers.json.",
   "hooks": {
     "SessionStart": [
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/agent-bridge\" hook session-start --agent claude", "async": true, "timeout": 15 } ] }

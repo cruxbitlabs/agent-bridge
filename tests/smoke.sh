@@ -857,6 +857,12 @@ for c in sh ${have_pwsh:+ps}; do
   printf '{"activity": {"level": "off"}}' > "$T/act-off.json"
   printf '{"session_id":"off-1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"x"}}' "$hw" | { if [ "$c" = ps ]; then AGENT_BRIDGE_CONFIG="$T/act-off.json" "${hcp[@]}" hook tool; else AGENT_BRIDGE_CONFIG="$T/act-off.json" "${hc[@]}" hook tool; fi; }
   check "hook ($c): \"activity\": {\"level\": \"off\"} records nothing" test ! -e "$T/state/agent-bridge/activity/sessions/claude-off-1.json"
+  # Until the machine has a peer there's nobody to show prompts to: session state only, unless the owner set a level
+  printf '{"self": "alpha"}' > "$T/act-nopeer.json"; printf '{"self": "alpha", "activity": {"level": "prompts"}}' > "$T/act-nopeer-p.json"
+  printf '{"session_id":"np-1","cwd":"%s","prompt":"unpaired-%s-secret"}' "$hw" "$c" | { if [ "$c" = ps ]; then AGENT_BRIDGE_CONFIG="$T/act-nopeer.json" "${hcp[@]}" hook prompt; else AGENT_BRIDGE_CONFIG="$T/act-nopeer.json" "${hc[@]}" hook prompt; fi; }
+  check "hook ($c): with no peer yet, a prompt's text isn't kept" sh -c "! grep -rq 'unpaired-$c-secret' '$T/state'"
+  printf '{"session_id":"np-2","cwd":"%s","prompt":"unpaired-%s-chosen"}' "$hw" "$c" | { if [ "$c" = ps ]; then AGENT_BRIDGE_CONFIG="$T/act-nopeer-p.json" "${hcp[@]}" hook prompt; else AGENT_BRIDGE_CONFIG="$T/act-nopeer-p.json" "${hc[@]}" hook prompt; fi; }
+  check "hook ($c): unless activity.level says so" grep -rq "unpaired-$c-chosen" "$T/state"
   check "hook ($c): garbage on stdin is ignored, quietly" sh -c "echo 'not json' | $( [ "$c" = ps ] && printf '%q ' "${hcp[@]}" || printf '%q ' "${hc[@]}") hook tool; test \$? = 0"
 done
 mkdir -p "$T/hooktmp"; echo '{}' | TMPDIR="$T/hooktmp" "${hc[@]}" hook tool

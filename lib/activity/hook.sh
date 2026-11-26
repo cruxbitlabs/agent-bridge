@@ -8,8 +8,8 @@
 # The hook's JSON comes on stdin, in whichever shape that CLI sends (snake_case, camelCase, Antigravity's toolCall);
 # it is read for the session id, the folder, the tool and its input, the prompt and a notification. Recorded, by
 # "activity": {"level": ...} in the user config: "off", "sessions" (state only), "tools" (and each tool call: its
-# name and a short detail: the file, the first line of a command, a URL's host), or "prompts" (the default: and the
-# first line of each prompt). Everything is redacted first (journal.sh's abj_redact). It always exits 0 and prints
+# name and a short detail: the file, the first line of a command, a URL's host), or "prompts" (the default once a peer
+# is paired: and the first line of each prompt; before that, "sessions"). Everything is redacted first (journal.sh's abj_redact). It always exits 0 and prints
 # nothing: a hook must never get in the agent's way.
 src="${BASH_SOURCE[0]}"; here_dir="$(cd "$(dirname "$src")" && pwd)"
 # shellcheck source=lib/activity/journal.sh
@@ -22,7 +22,8 @@ jq="$(command -v jq || echo /usr/bin/jq)"; [ -x "$jq" ] || exit 0
 payload="$(head -c 1048576)"
 user_cfg="${AGENT_BRIDGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/peers.json}"
 cfg='{}'; [ -f "$user_cfg" ] && cfg="$("$jq" -c 'if type == "object" then . else {} end' "$user_cfg" 2>/dev/null || echo '{}')"
-level="$("$jq" -r '.activity.level // "prompts"' <<< "$cfg")"
+# Until this machine has a peer there's nobody to show the journal to: session state only, unless the owner set a level
+level="$("$jq" -r '.activity.level // (if ((.peers | objects | length) // 0) > 0 then "prompts" else "sessions" end)' <<< "$cfg")"
 case $level in off) exit 0 ;; sessions|tools|prompts) ;; *) level=prompts ;; esac
 self="${AGENT_BRIDGE_SELF:-$("$jq" -r '.self // empty' <<< "$cfg")}"
 [ -n "$self" ] || self="$(hostname -s 2>/dev/null | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-\n' '-' | sed 's/^-*//' | cut -c1-24)"

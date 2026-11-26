@@ -297,7 +297,7 @@ files it came from; `config --json` the merged JSON.
 | `allowed_from` | peer | The addresses or networks (`192.0.2.0/24`) the peer accepts from (its `from=` and firewall rule), for `doctor`'s check. |
 | `fleet.accept` | top (user file) | `true`: while `advertise` runs, answer a fleet member's `pair --fleet` by itself. Set with `agent-bridge fleet accept on\|off`. |
 | `fleet.network` | top (user file) | Where fleet joiners are let in from (`from=`), e.g. `192.0.2.0/24`; sshd must allow it. Without it, the joiner's own addresses. |
-| `activity.level` | top (user file) | What the activity journal keeps of agent sessions (the hooks): `off`, `sessions` (state only), `tools` (and each tool call: its name and a short, redacted detail), `prompts` (and the first line of each prompt, redacted; the default). What other machines do here over the link and jobs' steps are always kept. |
+| `activity.level` | top (user file) | What the activity journal keeps of agent sessions (the hooks): `off`, `sessions` (state only), `tools` (and each tool call: its name and a short, redacted detail), `prompts` (and the first line of each prompt, redacted; the default once this machine has a peer: before, `sessions`). What other machines do here over the link and jobs' steps are always kept. |
 | `watch.auto` | top | `false`: the plugin's monitor (`watch --quiet`) stays silent in this project. |
 
 ## Commands
@@ -372,7 +372,8 @@ Each machine keeps one activity journal for all its projects (`~/.local/state/ag
   waits on them; other CLIs get theirs from `integrate`): each session's state (`working`, `waiting` for a permission
   prompt, `idle`, `ended`), each tool call's name and a short detail (the file, the first line of a command, a URL's
   host), and the first line of each prompt. Everything is redacted first (passwords, tokens and keys of the usual
-  shapes, credentials in URLs, long opaque strings); `activity.level` keeps less.
+  shapes, credentials in URLs, long opaque strings); `activity.level` keeps less. Until the machine has a peer, only
+  the sessions' state is kept.
 - **The peer side**, for what other machines do there over the link: each `sync`, `job`, `run`, `stop`, `done`,
   `update-checkout`, `clean`... with the machine and session it came from, the project, a short detail and how it
   ended. Looking around (`ping`, `status`, `logs`, the mailbox) only marks that machine as connected.

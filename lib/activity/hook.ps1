@@ -20,7 +20,9 @@ try {
     $cfgPath = if ($env:AGENT_BRIDGE_CONFIG) { $env:AGENT_BRIDGE_CONFIG } else { Join-Path (Join-Path $(if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HOME '.config' }) 'agent-bridge') 'peers.json' }
     $cfg = if (Test-Path -LiteralPath $cfgPath) { try { [IO.File]::ReadAllText($cfgPath) | ConvertFrom-Json -AsHashtable } catch { @{} } } else { @{} }
     if ($cfg -isnot [Collections.IDictionary]) { $cfg = @{} }
-    $level = if ($cfg.activity -is [Collections.IDictionary] -and $cfg.activity.level) { [string]$cfg.activity.level } else { 'prompts' }
+    # Until this machine has a peer there's nobody to show the journal to: session state only, unless the owner set a level
+    $level = if ($cfg.activity -is [Collections.IDictionary] -and $cfg.activity.level) { [string]$cfg.activity.level }
+             elseif ($cfg.peers -is [Collections.IDictionary] -and $cfg.peers.Count) { 'prompts' } else { 'sessions' }
     if ($level -eq 'off') { exit 0 }
     if ($level -notin 'sessions', 'tools', 'prompts') { $level = 'prompts' }
     $self = if ($env:AGENT_BRIDGE_SELF) { $env:AGENT_BRIDGE_SELF } elseif ($cfg.self) { [string]$cfg.self } else { (([Environment]::MachineName.ToLowerInvariant() -replace '[^a-z0-9-]', '-').TrimStart('-')) }
