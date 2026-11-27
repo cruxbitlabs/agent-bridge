@@ -11,7 +11,8 @@
 #   discover [--seconds N] [--json]           machines running agent-bridge on the LAN (pairing now, or advertising)
 #   pair [<peer>] [--network CIDR] [--no-accept] [--messages-only] [--timeout S]
 #                                             (--messages-only: the other machine may talk here and run nothing;
-#                                             pair <peer> --limit messages|full changes that later)
+#                                             pair <peer> --limit messages|full changes that later;
+#                                             --host <ssh target>: over a VPN, through an SSH login you already have)
 #                                             pair with a machine that runs `pair` at the same time: both show the
 #                                             same 6-digit code; once the owner confirms it on each, keys, host-key
 #                                             pin, ssh config and peers.json are written on both, both directions

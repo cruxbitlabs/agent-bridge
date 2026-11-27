@@ -21,6 +21,7 @@ Then a ping over the new link. The code is what makes this safe: see [Why the co
 - [Unpairing and pairing again](#unpairing-and-pairing-again)
 - [A fleet of machines](#a-fleet-of-machines)
 - [Finding a peer after an address change](#finding-a-peer-after-an-address-change)
+- [Pairing by address, over a VPN](#pairing-by-address-over-a-vpn)
 - [Setting up a link by hand](#setting-up-a-link-by-hand)
 - [Why the code](#why-the-code)
 
@@ -143,8 +144,9 @@ Windows firewall rule). An address outside that list is refused: the link fails 
   the other, not the other way round).
 - **For messages only:** `agent-bridge pair --messages-only` lets the other machine in to talk, and for nothing
   else ([below](#a-machine-that-may-only-talk)).
-- **A peer reached over a VPN** (Tailscale, WireGuard): set `AGENT_BRIDGE_MY_IPS=100.64.0.5` on that machine, or pass
-  `--network` on the other side.
+- **A peer reached over a VPN** (Tailscale, WireGuard), where the two machines don't hear each other's mDNS:
+  [pair by address](#pairing-by-address-over-a-vpn) when you already have an SSH login there. By hand: set
+  `AGENT_BRIDGE_MY_IPS=100.64.0.5` on that machine, or pass `--network` on the other side.
 
 Each side records what the other accepts from it (`allowed_from` in its config), so `doctor` can tell you when your
 address has moved outside it.
@@ -275,6 +277,30 @@ agent-bridge discover               # what's on the LAN right now: machines pair
 
 What `advertise` announces: the machine's agent-bridge name, OS, host name, addresses and SSH host key (all public).
 Never a project, a path or a user name.
+
+## Pairing by address, over a VPN
+
+Pairing finds the other machine with mDNS, which stays on one LAN. Across a VPN (Tailscale, WireGuard) or another
+subnet, pair by address instead, from a machine that **already has an SSH login** on the other (your own key, the
+VPN's SSH, a password in a terminal):
+
+```
+agent-bridge pair --host buildbox.tailnet.example     # or user@100.64.0.7, or a Host from ~/.ssh/config
+```
+
+The other machine needs `agent-bridge` on its PATH (`agent-bridge install-cli` there). This machine starts the
+other's pairing over that login and carries over it what the two would have announced on the LAN; no port is opened
+and nothing listens. Everything else is the pairing you know: the same code on both, **confirmed by the owner on
+each** (`agent-bridge pair --confirm` on the other machine: a dialog on its desktop, or its terminal), each side
+writing only its own files, the owner's password prompt for the SSH server's allow list on each.
+
+- Each machine announces the address the SSH connection shows for it, so each lets the other in from its VPN address
+  and reaches it there.
+- The login is only the way the two find each other. The link itself uses the keys pairing makes, as always; the
+  login you used isn't changed or kept.
+- What the other machine may do there is its owner's choice, so `--messages-only` and `--network` apply to this
+  side only; the other side's owner can limit this machine afterwards with `pair <peer> --limit messages`.
+- IPv4 only for now.
 
 ## Setting up a link by hand
 

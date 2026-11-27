@@ -9,7 +9,7 @@
 
 .DESCRIPTION
   discover [--seconds N] [--json]      machines running agent-bridge on the LAN, pairing now or advertising
-  pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--timeout S] [--bg]
+  pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--timeout S] [--bg] [--host <ssh target>]
                                        pair with a machine running `pair` at the same time: both show the same
                                        6-digit code; the owner confirms it on each, and only then is anything written
   pair --status | --confirm | --cancel
@@ -489,6 +489,58 @@ function Read-OwnerCode {
 function Set-State([string]$Phase, [string[]]$Extra = @()) { Write-Atomic $StFile ((@("phase=$Phase") + $Extra) -join "`n") }
 function Get-StateText { if (Test-Path -LiteralPath $StFile) { [IO.File]::ReadAllText($StFile) } else { '' } }
 
+# --- Pairing by address: pair --host <ssh target> ---
+# Two machines that can't hear each other's mDNS (a VPN, another subnet) can still pair when this one already has an
+# SSH login on the other: the announcements each side would send on the LAN are carried over that login instead. This
+# side starts the other's pairing (`pair --relay-start` there, which pairs in the background with a folder as its
+# network) and then passes the two sides' records back and forth once a second (`pair --relay-sync`). The protocol,
+# the code and both owners' confirmations are the same; each machine announces the address the SSH connection shows
+# for it (SSH_CONNECTION), which is the one the other can reach.
+$RelayDir = Join-Path $StateDir 'relay'
+$script:RelayProc = $null
+function Get-RelayRecs {   # this machine's own records in the relay folder
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $RelayDir $PT) -File -ErrorAction SilentlyContinue)) {
+        if ($f.Name.EndsWith('.tmp') -or -not ($f.Name -ceq $Self -or $f.Name.StartsWith("${Self}_", [StringComparison]::Ordinal))) { continue }
+        $l = @(try { [IO.File]::ReadAllLines($f.FullName) } catch { @() }); if ($l.Count) { $l[0] }
+    }
+}
+function Set-RelayRecs([string[]]$Lines) {   # "SELF <name>", then that machine's records: they replace the ones held for it here
+    $Lines = @($Lines | ForEach-Object { ([string]$_).TrimEnd("`r") })
+    if (-not $Lines.Count -or $Lines[0] -cnotmatch '\ASELF ([a-z0-9][a-z0-9-]{0,23})\z') { return $false }
+    $other = $Matches[1]; if ($other -ceq $Self) { return $false }
+    $d = Join-Path $RelayDir $PT; [void](New-Item -ItemType Directory -Force $d); $seen = @()
+    foreach ($l in @($Lines | Select-Object -Skip 1)) {
+        $inst, $rest = $l -split "`t", 2
+        if (-not $rest -or ($inst -cne $other -and $inst -cnotmatch ('\A' + [regex]::Escape($other) + '_[a-z0-9]{1,8}\z'))) { continue }
+        [IO.File]::WriteAllText((Join-Path $d "$inst.tmp"), "$inst`t$rest`n"); Move-Item -Force (Join-Path $d "$inst.tmp") (Join-Path $d $inst); $seen += $inst
+    }
+    foreach ($f in @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue)) {   # (withdrawn there)
+        if (-not $f.Name.EndsWith('.tmp') -and ($f.Name -ceq $other -or $f.Name.StartsWith("${other}_", [StringComparison]::Ordinal)) -and $f.Name -cnotin $seen) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    $true
+}
+function Invoke-RelayLoop {   # (a process of its own beside the worker: pair --relay-loop)
+    while ($true) {
+        $out = @((@("SELF $Self") + @(Get-RelayRecs)) -join "`n" | & ssh -o BatchMode=yes -o ConnectTimeout=10 -- $env:PAIR_RELAY_HOST 'agent-bridge pair --relay-sync' 2>$null)
+        if ($LASTEXITCODE -eq 0) { [void](Set-RelayRecs @($out | ForEach-Object { "$_" })) }
+        Start-Sleep -Seconds 1
+    }
+}
+function Start-RelayHere {   # (the other machine runs this here, over its SSH login)
+    $c, $x, $s, $y = "$($env:SSH_CONNECTION)" -split ' '
+    if (-not (Test-IPv4 "$c") -or -not (Test-IPv4 "$s")) { Stop-Usage "pair --relay-start is run over SSH by 'agent-bridge pair --host' on the other machine (and over IPv4)" }
+    if (Test-WorkerAlive) { Stop-Usage "a pairing is already running on $Self (agent-bridge pair --status there, or --cancel)" }
+    New-Item -ItemType Directory -Force $StateDir | Out-Null
+    Remove-Item -LiteralPath $RelayDir -Recurse -Force -ErrorAction SilentlyContinue; [void](New-Item -ItemType Directory -Force (Join-Path $RelayDir $PT))
+    Out-Line "RELAY self=$Self client=$c server=$s"
+    $env:AGENT_BRIDGE_DISCOVERY = "dir:$RelayDir"; $env:AGENT_BRIDGE_MY_IPS = $s; $env:DS_HOST = $s
+    & $Pwsh -NoProfile -NonInteractive -File $PSCommandPath pair --bg | ForEach-Object { Out-Line "$_" }
+}
+function Sync-RelayHere {
+    if (-not (Test-Path -LiteralPath (Join-Path $RelayDir $PT))) { Stop-Usage "no pairing by address is running on $Self" }
+    if (-not (Set-RelayRecs @([Console]::In.ReadToEnd() -split "`n" | Where-Object { $_ }))) { Stop-Usage 'not a relay request' }
+    [Console]::Out.Write(((@("SELF $Self") + @(Get-RelayRecs)) -join "`n") + "`n"); [Console]::Out.Flush()
+}
 $script:Pubs = @(); $script:Watch = $null; $script:NewKey = ''; $script:Applied = $false; $script:OkAt = $null
 function Stop-Pairing {
     # This machine's code window: the pairing is over
@@ -498,6 +550,7 @@ function Stop-Pairing {
     foreach ($h in $script:Pubs) { Stop-Publish $h }
     $script:Pubs = @()
     Stop-Watch $script:Watch
+    if ($script:RelayProc) { try { if (-not $script:RelayProc.HasExited) { $script:RelayProc.Kill($true) } } catch { }; $script:RelayProc = $null }
     if ($script:NewKey -and -not $script:Applied) { Remove-Item -LiteralPath $script:NewKey, "$($script:NewKey).pub" -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath (Join-Path $StateDir 'pid') -ErrorAction SilentlyContinue
 }
@@ -544,7 +597,7 @@ function Get-CheckLines([bool]$Accept) {
 }
 
 function Invoke-Pair([string[]]$A) {
-    $peer = ''; $network = ''; $accept = $true; $timeout = 300; $bg = $false; $worker = $false; $fleet = $false; $fleetOnly = $false; $check = $false; $limit = ''
+    $peer = ''; $network = ''; $accept = $true; $timeout = 300; $bg = $false; $worker = $false; $fleet = $false; $fleetOnly = $false; $check = $false; $limit = ''; $hostT = ''
     for ($i = 0; $i -lt $A.Count; $i++) {
         switch -CaseSensitive ($A[$i]) {
             '--status' {
@@ -573,6 +626,10 @@ function Invoke-Pair([string[]]$A) {
             '--network' { $network = [string]$A[++$i]; if (-not (Test-List { param($x) Test-LanCidr $x } $network)) { Stop-Usage "--network takes LAN networks or addresses (private ranges, /16 or narrower), comma-separated: '$network'" } }
             '--no-accept' { $accept = $false }
             '--messages-only' { $script:MessagesOnly = $true }
+            '--host' { $hostT = [string]$A[++$i]; if ($hostT -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9._@-]*\z') { Stop-Usage '--host takes an SSH target you can already log in to: a Host from ~/.ssh/config, or user@host' } }
+            '--relay-start' { Start-RelayHere; return }
+            '--relay-sync' { Sync-RelayHere; return }
+            '--relay-loop' { Invoke-RelayLoop; return }
             '--limit' { $limit = [string]$A[++$i]; if ($limit -cnotin 'messages', 'full') { Stop-Usage '--limit takes messages or full' } }
             '--timeout' { $timeout = [int]$A[++$i] }
             '--bg' { $bg = $true }
@@ -580,7 +637,7 @@ function Invoke-Pair([string[]]$A) {
             '--worker' { $worker = $true }
             '--fleet' { $fleet = $true }
             '--fleet-only' { $fleetOnly = $true }
-            default { if ($A[$i].StartsWith('-') -or $peer) { Stop-Usage 'pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel | pair <peer> --limit messages|full' }; $peer = $A[$i] }
+            default { if ($A[$i].StartsWith('-') -or $peer) { Stop-Usage 'pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--host <ssh target>] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel | pair <peer> --limit messages|full' }; $peer = $A[$i] }
         }
     }
     if ($peer -and -not (Test-Name $peer)) { Stop-Usage "a peer name is lowercase letters, digits and dashes (up to 24): '$peer'" }
@@ -594,6 +651,23 @@ function Invoke-Pair([string[]]$A) {
     }
     if ($check) { $c = Get-CheckLines $accept; $c.Lines | ForEach-Object { Out-Line $_ }; if ($c.Needs) { exit 1 }; return }
     New-Item -ItemType Directory -Force $StateDir | Out-Null
+    # pair --host: start the other machine's pairing over the login this one has there, and carry the records over it
+    if ($hostT -and -not $env:PAIR_RELAY_HOST) {
+        if ($fleet) { Stop-Usage '--host pairs with one machine, not with a fleet' }
+        if (Test-WorkerAlive) { Stop-Usage 'a pairing is already running here (agent-bridge pair --status, or --cancel)' }
+        $rout = @(& ssh -o ConnectTimeout=15 -- $hostT 'agent-bridge pair --relay-start' 2>&1 | ForEach-Object { "$_".TrimEnd("`r") })
+        if ($LASTEXITCODE) { Stop-Usage "couldn't start the pairing on ${hostT}: $(@($rout | Where-Object { $_ }) | Select-Object -Last 1). It takes an SSH login you already have there, and agent-bridge on its PATH (agent-bridge install-cli on that machine)" }
+        $rline = [string](@($rout | Where-Object { $_ -cmatch '\ARELAY ' }) | Select-Object -First 1)
+        if ($rline -cnotmatch ' self=([a-z0-9][a-z0-9-]{0,23}) client=(\d{1,3}(?:\.\d{1,3}){3}) ') { Stop-Usage "$hostT didn't answer as agent-bridge pair --relay-start does: $(@($rout) | Select-Object -Last 1)" }
+        $rself = $Matches[1]; $rclient = $Matches[2]
+        if ($peer -and $peer -cne $rself) { Stop-Usage "$hostT calls itself '$rself', not '$peer'" }
+        $peer = $rself
+        Remove-Item -LiteralPath $RelayDir -Recurse -Force -ErrorAction SilentlyContinue; [void](New-Item -ItemType Directory -Force (Join-Path $RelayDir $PT))
+        # This machine announces the address the other one sees it at, and both find each other in the relay folder
+        $env:PAIR_RELAY_HOST = $hostT; $env:AGENT_BRIDGE_DISCOVERY = "dir:$RelayDir"; $env:AGENT_BRIDGE_MY_IPS = $rclient; $env:DS_HOST = $rclient
+        $script:Disc = "dir:$RelayDir"; $script:MyHost = $rclient
+        Out-Line "Started the pairing on $rself ($hostT). Its owner confirms there: agent-bridge pair --confirm (a dialog on its desktop, or its terminal)."
+    }
     if ($fleet) { Invoke-PairFleet $timeout; return }
     if ($bg) {
         if (Test-WorkerAlive) { Stop-Usage 'a pairing is already running here (agent-bridge pair --status, or --cancel)' }
@@ -675,6 +749,11 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         if (-not (Test-Key $hk)) { Stop-Failed "$HostKeyFile isn't an ssh-ed25519 public key" }
     }
     if ($Disc -eq 'off') { Stop-Failed 'discovery is off here (AGENT_BRIDGE_DISCOVERY=off): pairing needs it' }
+    if ($env:PAIR_RELAY_HOST) {   # (pair --host: the records travel over SSH)
+        $rsp = @{ FilePath = $Pwsh; ArgumentList = (ConvertTo-ArgList @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath, 'pair', '--relay-loop')); PassThru = $true }
+        if ($IsWindows) { $rsp.WindowStyle = 'Hidden' } else { $rsp.RedirectStandardOutput = '/dev/null' }
+        $script:RelayProc = Start-Process @rsp
+    }
     $script:Watch = Start-Watch $PT (Join-Path ([IO.Path]::GetTempPath()) "ab-pair-$PID")
     $life = $timeout + 300
     $script:Pubs += Start-Publish $Self $PT (@('v=1', "name=$Self", "os=$MyOs", "host=$MyHost") + @(if ($fl) { "fl=$fl" }) + @(if ($peer) { "want=$peer" })) $life

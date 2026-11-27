@@ -577,6 +577,41 @@ mo_flow() { # <label> <client a> <client b: the one that lets a in for messages 
   check "$L: the same line as pairing wrote" grep -qxF "$want" "$B/ssh/authorized_keys"
   expect_out "$L: --limit for a machine that isn't paired says so" "has no key here" as "$B" "$3" pair gamma --limit messages
 }
+# pair --host: no shared network between the two (each has only its own relay folder); what they announce travels
+# over the SSH login alpha has on beta, here a stand-in ssh that runs beta's side with the addresses SSH would show
+host_flow() { # <label> <client a> <client b>
+  local L=$1 A="$T/pair-$1/alpha" B="$T/pair-$1/beta" hb="$T/pair-$1/hostbin" ca i bcmd
+  side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20
+  mkdir -p "$hb"
+  if [ "$3" = sh ]; then bcmd="bash '$root/lib/pair/pair.sh'"; else bcmd="pwsh -NoProfile -File '$root/lib/pair/pair.ps1'"; fi
+  cat > "$hb/ssh" <<FAKE
+#!/usr/bin/env bash
+n=\$#; host="\${@:n-1:1}"; rcmd="\${@:n:1}"
+[ "\$host" = beta-vpn ] || { echo "ssh: Could not resolve hostname \$host" >&2; exit 255; }
+case \$rcmd in "agent-bridge pair --relay-start"|"agent-bridge pair --relay-sync") ;; *) echo "not a relay command: \$rcmd" >&2; exit 2 ;; esac
+unset PAIR_RELAY_HOST PAIR_BG AGENT_BRIDGE_DISCOVERY AGENT_BRIDGE_MY_IPS DS_HOST
+. "$B/env"
+export AGENT_BRIDGE_DISCOVERY=off AGENT_BRIDGE_MY_IPS=192.0.2.99 SSH_CONNECTION="192.0.2.10 50000 192.0.2.20 22"
+exec $bcmd \${rcmd#agent-bridge }
+FAKE
+  chmod +x "$hb/ssh"
+  printf 'export PATH="%s:$PATH" AGENT_BRIDGE_DISCOVERY=off AGENT_BRIDGE_MY_IPS=192.0.2.98\n' "$hb" >> "$A/env"
+  expect_out "$L: --host says when the login doesn't work" "couldn't start the pairing on nowhere" as "$A" "$2" pair --host nowhere --bg
+  expect_out "$L: pair --host starts the other machine's pairing over ssh" "Started the pairing on beta" as "$A" "$2" pair --host beta-vpn --bg
+  ca="$(net_code "$A/cache/agent-bridge/pair/relay")"
+  for i in $(seq 1 25); do grep -q '^phase=code' "$A/cache/agent-bridge/pair/state" 2>/dev/null && grep -q '^phase=code' "$B/cache/agent-bridge/pair/state" 2>/dev/null && break; sleep 1; done
+  if [[ $ca =~ ^[0-9]{6}$ ]] && grep -q '^phase=code' "$A/cache/agent-bridge/pair/state" && grep -q '^phase=code' "$B/cache/agent-bridge/pair/state"; then ok "$L: both machines reach the code with no network between them ($ca)"
+  else bad "$L: no code [$ca]"; sed 's/^/      /' "$A/cache/agent-bridge/pair/log" "$B/cache/agent-bridge/pair/log" 2>/dev/null | tail -12; return; fi
+  owner_types "$ca" "$A" "$2" pair --confirm > "$T/pair-$L.ca" 2>&1 & owner_types "$ca" "$B" "$3" pair --confirm > "$T/pair-$L.cb" 2>&1 &
+  wait
+  for i in $(seq 1 25); do grep -q '^phase=done' "$A/cache/agent-bridge/pair/state" && grep -q '^phase=done' "$B/cache/agent-bridge/pair/state" && break; sleep 1; done
+  grep -q '^phase=done' "$B/cache/agent-bridge/pair/state" || { echo "      (beta's confirm said:)"; sed 's/^/      /' "$T/pair-$L.cb" | tail -6 | cut -c1-200; }
+  expect_out "$L: alpha finished" "phase=done" as "$A" "$2" pair --status
+  expect_out "$L: beta finished" "phase=done" as "$B" "$3" pair --status
+  check "$L: each announced the address the SSH connection showed, not its LAN ones" test "$(jq -c '[.peers.beta.addresses[0], .peers.beta.name]' "$A/peers.json")" = '["192.0.2.20","192.0.2.20"]' -a "$(jq -c '.peers.alpha.addresses[0]' "$B/peers.json")" = '"192.0.2.10"'
+  check "$L: beta lets alpha's key in from that address" grep -q "^from=\"192.0.2.10\",.* agent-bridge alpha to beta\$" "$B/ssh/authorized_keys"
+  check "$L: alpha pinned beta's real host key" grep -qx "bridge-beta ssh-ed25519 $(awk '{ print $2 }' "$B/hostkey.pub")" "$A/ssh/known_hosts"
+}
 # This machine's code reaches the owner in a window on its desktop; its text goes in on stdin, never on a command line
 mkdir -p "$T/codewin"
 cat > "$T/codewin/osascript" <<'STUB'
@@ -737,6 +772,8 @@ pair_flow bash-bash sh sh
 pair_flow wrong-code sh sh wrong
 if [ -n "$have_pwsh" ]; then pair_flow bash-pwsh sh ps; pair_flow pwsh-pwsh ps ps; fi
 mo_flow messages-only-bash sh sh
+host_flow by-address-bash sh sh
+[ -z "$have_pwsh" ] || { host_flow by-address-mixed sh ps; host_flow by-address-pwsh ps sh; }
 [ -z "$have_pwsh" ] || mo_flow messages-only-pwsh sh ps
 side "$T/netcheck/alpha" alpha 192.0.2.10
 for c in sh ${have_pwsh:+ps}; do

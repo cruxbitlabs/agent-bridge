@@ -16,6 +16,7 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `pair --check` | What this machine still needs before it can pair, one `ok`/`warn`/`needs the owner:` line each. Read-only. Exit 1 when the owner must act. |
 | `pair [<peer>] [--network CIDR] [--no-accept] [--messages-only] [--timeout S]` | Pair with a machine running `pair` at the same time ([Pairing](pairing.md)). |
 | `pair --bg [<peer>] [options]`, `pair --status`, `pair --confirm`, `pair --cancel` | The same from an agent session: start it in the background, see where it is, have the owner confirm (a dialog or this terminal asks them for the other machine's code; it takes none), or stop it. |
+| `pair --host <ssh target>` | Pair with a machine mDNS doesn't reach (a VPN, another subnet), over an SSH login you already have there ([Pairing by address](pairing.md#pairing-by-address-over-a-vpn)). |
 | `pair <peer> --limit messages\|full` | What a paired machine's key may do here, changed without pairing again: `messages` makes it a [messages-only](pairing.md#a-machine-that-may-only-talk) one, `full` an ordinary one. |
 | `pair --fleet` | Pair with every fleet member that accepts joins and isn't paired here yet. |
 | `unpair <peer> [--yes]` | Remove what pairing wrote on this machine for `<peer>`. |

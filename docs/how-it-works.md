@@ -93,7 +93,7 @@ November 2026):
 | | Claude Code's cross-session messaging | agent-bridge's mailbox |
 |---|---|---|
 | Setup | A claude.ai sign-in and Remote Control on both machines | Pairing, an SSH server, administrator rights once per machine |
-| Reach | Anywhere with internet | The LAN (a VPN by hand) |
+| Reach | Anywhere with internet | The LAN, or a VPN (`pair --host`) |
 | Path | Anthropic's servers; the transcript is stored there while connected | Machine to machine over SSH; nothing leaves the LAN |
 | Who can use it | Pro, Max, Ultra, Team, Enterprise; not API keys, Bedrock, Vertex, Foundry, ZDR or HIPAA | Anyone: it doesn't touch the model provider |
 | Whose sessions | Your own account's, Claude Code only | Any paired machines, a teammate's included (`pair --messages-only`: messages and tasks, no shell); Claude Code, Codex, Gemini, Grok |

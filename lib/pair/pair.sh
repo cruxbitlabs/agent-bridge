@@ -6,7 +6,7 @@
 #
 #   discover [--seconds N] [--json]           machines running agent-bridge on the LAN: those pairing now and those
 #                                             advertising (advertise --install), with whether they're paired here
-#   pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--timeout S]
+#   pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--timeout S] [--host <ssh target>]
 #                                             pair with a machine that runs `pair` at the same time: both screens
 #                                             show the same 6-digit code; the owner confirms it on each, and only
 #                                             then is anything written (see below)
@@ -462,7 +462,7 @@ do_lookup() {
 # --- pair ---
 state_dir="$cache_dir/pair"
 st_file="$state_dir/state"
-pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel | pair <peer> --limit messages|full"; }
+pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--host <ssh target>] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel | pair <peer> --limit messages|full"; }
 worker_alive() { [ -f "$state_dir/pid" ] && kill -0 "$(cat "$state_dir/pid")" 2>/dev/null; }
 
 # pair --check: what this machine still needs before it can pair, one line each: "ok", "warn" (pairing deals with it,
@@ -505,7 +505,7 @@ do_check() { # <accept: 1, or "" for --no-accept>
 }
 
 do_pair() {
-  local peer="" network="" accept=1 timeout=300 bg="" worker="" fleet="" fleet_only="" check="" limit="" a=("$@")
+  local peer="" network="" accept=1 timeout=300 bg="" worker="" fleet="" fleet_only="" check="" limit="" host="" a=("$@")
   while (( $# )); do
     case $1 in
       --status) [ -f "$st_file" ] || { [ -s "$state_dir/log" ] || { echo "No pairing has run on this machine."; exit 0; }
@@ -526,6 +526,9 @@ do_pair() {
       --network) network="${2:?--network takes CIDR[,...]}"; valid_list valid_lan_cidr "$network" || die "--network takes LAN networks or addresses (private ranges, /16 or narrower), comma-separated: '$network'"; shift 2 ;;
       --no-accept) accept=""; shift ;;
       --messages-only) MESSAGES_ONLY=1; shift ;;
+      --host) host="${2:-}"; [[ $host =~ ^[A-Za-z0-9_][A-Za-z0-9._@-]*$ ]] || die "--host takes an SSH target you can already log in to: a Host from ~/.ssh/config, or user@host"; shift 2 ;;
+      --relay-start) relay_start; exit $? ;;
+      --relay-sync) relay_sync; exit $? ;;
       --limit) limit="${2:-}"; case $limit in messages|full) ;; *) die "--limit takes messages or full" ;; esac; shift 2 ;;
       --timeout) timeout="${2:?}"; [[ $timeout =~ ^[0-9]+$ ]] || die "--timeout takes seconds"; shift 2 ;;
       --bg) bg=1; shift ;;
@@ -547,6 +550,25 @@ do_pair() {
   fi
   if [ -n "$check" ]; then do_check "$accept"; exit $?; fi
   mkdir -p "$state_dir"; chmod 700 "$state_dir" 2>/dev/null
+  # pair --host: start the other machine's pairing over the login this one has there, and carry the records over it
+  if [ -n "$host" ] && [ -z "${PAIR_RELAY_HOST:-}" ]; then
+    [ -z "$fleet" ] || die "--host pairs with one machine, not with a fleet"
+    worker_alive && die "a pairing is already running here (agent-bridge pair --status, or --cancel)"
+    local rout rline rself rclient
+    export PAIR_RELAY_HOST="$host"
+    rout="$(ssh -o ConnectTimeout=15 -- "$host" 'agent-bridge pair --relay-start' 2>&1)" \
+      || die "couldn't start the pairing on $host: $(grep -v '^$' <<< "$rout" | tail -1). It takes an SSH login you already have there, and agent-bridge on its PATH (agent-bridge install-cli on that machine)"
+    rline="$(grep -m1 '^RELAY ' <<< "$rout" | tr -d '\r')"
+    rself="$(sed -n 's/.* self=\([^ ]*\).*/\1/p' <<< "$rline")"; rclient="$(sed -n 's/.* client=\([^ ]*\).*/\1/p' <<< "$rline")"
+    valid_name "$rself" && valid_ipv4 "$rclient" || die "$host didn't answer as agent-bridge pair --relay-start does: $(tail -1 <<< "$rout")"
+    [ -z "$peer" ] || [ "$peer" = "$rself" ] || die "$host calls itself '$rself', not '$peer'"
+    peer="$rself"
+    rm -rf "$relay_dir"; mkdir -p "$relay_dir/$PT"
+    # This machine announces the address the other one sees it at, and both find each other in the relay folder
+    export AGENT_BRIDGE_DISCOVERY="dir:$relay_dir" AGENT_BRIDGE_MY_IPS="$rclient" DS_HOST="$rclient"
+    my_host="$rclient"
+    echo "Started the pairing on $rself ($host). Its owner confirms there: agent-bridge pair --confirm (a dialog on its desktop, or its terminal)."
+  fi
   if [ -n "$fleet" ]; then pair_fleet "$timeout"; return; fi
   if [ -n "$bg" ]; then
     worker_alive && die "a pairing is already running here (agent-bridge pair --status, or --cancel)"
@@ -601,6 +623,62 @@ pair_fleet() {
 }
 
 PUBS=(); WATCH=""; NEW_KEY=""; APPLIED=""; RAW=""; OK_AT=0; CODE_PID=""
+# --- Pairing by address: pair --host <ssh target> ---
+# Two machines that can't hear each other's mDNS (a VPN, another subnet) can still pair when this one already has an
+# SSH login on the other: the announcements each side would send on the LAN are carried over that login instead. This
+# side starts the other's pairing (`pair --relay-start` there, which pairs in the background with a folder as its
+# network) and then passes the two sides' records back and forth once a second (`pair --relay-sync`). The protocol,
+# the code and both owners' confirmations are the same; each machine announces the address the SSH connection shows
+# for it (SSH_CONNECTION), which is the one the other can reach.
+relay_dir="$state_dir/relay"
+RELAY_PID=""
+relay_recs() { # this machine's own records in the relay folder, as "<instance> TAB <host> TAB <port> TAB <txt>" lines
+  local f n
+  for f in "$relay_dir/$PT"/*; do
+    n="${f##*/}"
+    case $n in *.tmp) continue ;; "$self"|"${self}_"*) [ ! -f "$f" ] || head -1 "$f" ;; esac
+  done
+}
+relay_take() { # stdin: "SELF <name>", then that machine's records: they replace the ones held for it here
+  local d="$relay_dir/$PT" line other inst rest f seen=" "
+  IFS= read -r line || return 1
+  line="${line%$'\r'}"; other="${line#SELF }"; valid_name "$other" && [ "$other" != "$self" ] || return 1
+  mkdir -p "$d"
+  while IFS=$'\t' read -r inst rest; do
+    rest="${rest%$'\r'}"
+    [[ $inst == "$other" || $inst =~ ^"$other"_[a-z0-9]{1,8}$ ]] || continue
+    case $rest in *$'\n'*|"") continue ;; esac
+    printf '%s\t%s\n' "$inst" "$rest" > "$d/$inst.tmp" && mv -f "$d/$inst.tmp" "$d/$inst"; seen+="$inst "
+  done
+  for f in "$d/$other" "$d/${other}_"*; do
+    [ -f "$f" ] || continue
+    case $f in *.tmp) continue ;; esac
+    case $seen in *" ${f##*/} "*) ;; *) rm -f "$f" ;; esac   # (withdrawn there)
+  done
+}
+relay_ssh() { ssh -o BatchMode=yes -o ConnectTimeout=10 ${RELAY_CTL[@]+"${RELAY_CTL[@]}"} -- "$PAIR_RELAY_HOST" "$@"; }
+relay_loop() {
+  local out
+  while :; do
+    if out="$( { echo "SELF $self"; relay_recs; } | relay_ssh 'agent-bridge pair --relay-sync' 2>/dev/null)"; then relay_take <<< "$out" || true; fi
+    sleep 1
+  done
+}
+relay_start() { # (the other machine runs this here, over its SSH login)
+  local c s x
+  read -r c x s x <<< "${SSH_CONNECTION:-}"
+  valid_ipv4 "$c" && valid_ipv4 "$s" || die "pair --relay-start is run over SSH by 'agent-bridge pair --host' on the other machine (and over IPv4)"
+  worker_alive && die "a pairing is already running on $self (agent-bridge pair --status there, or --cancel)"
+  mkdir -p "$state_dir"; chmod 700 "$state_dir" 2>/dev/null
+  rm -rf "$relay_dir"; mkdir -p "$relay_dir/$PT"
+  echo "RELAY self=$self client=$c server=$s"
+  AGENT_BRIDGE_DISCOVERY="dir:$relay_dir" AGENT_BRIDGE_MY_IPS="$s" DS_HOST="$s" bash "$src" pair --bg
+}
+relay_sync() {
+  [ -d "$relay_dir/$PT" ] || die "no pairing by address is running on $self"
+  relay_take || die "not a relay request"
+  echo "SELF $self"; relay_recs
+}
 pair_cleanup() {
   local p left=$(( OK_AT + 6 - $(date +%s) ))
   [ -z "$CODE_PID" ] || kill "$CODE_PID" 2>/dev/null   # this machine's code window: the pairing is over
@@ -608,6 +686,7 @@ pair_cleanup() {
   (( OK_AT == 0 || left <= 0 )) || sleep "$left"
   for p in ${PUBS[@]+"${PUBS[@]}"}; do ds_unpublish "$p"; done
   [ -z "$WATCH" ] || ds_unpublish "$WATCH"
+  [ -z "$RELAY_PID" ] || { kill "$RELAY_PID" 2>/dev/null; RELAY_PID=""; }
   [ -z "$RAW" ] || rm -f "$RAW" "$RAW.new"
   if [ -n "$NEW_KEY" ] && [ -z "$APPLIED" ]; then rm -f "$NEW_KEY" "$NEW_KEY.pub"; fi
   rm -f "$state_dir/pid"
@@ -710,6 +789,7 @@ pair_run() {
   fi
 
   RAW="$(mktemp "${TMPDIR:-/tmp}/ab-pair.XXXXXX")"
+  if [ -n "${PAIR_RELAY_HOST:-}" ]; then relay_loop </dev/null >/dev/null 2>&1 & RELAY_PID=$!; fi   # (pair --host: the records travel over SSH)
   WATCH="$(ds_watch "$PT" "$RAW")" || fail "couldn't watch the LAN for other machines (mDNS)"
   PUBS+=("$(ds_publish "$self" "$PT" 22 v=1 "name=$self" "os=$my_os" "host=$my_host" ${fl:+"fl=$fl"} ${peer:+"want=$peer"})") || fail "couldn't announce this machine on the LAN (mDNS)"
   st looking "self=$self"
