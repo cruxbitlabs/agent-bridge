@@ -81,7 +81,12 @@ hook_cmd() { printf '"%s/bin/agent-bridge" hook %s --agent %s' "$cur" "$1" "$2";
 hooks_json() {
   local c=$1
   case $c in
-    codex) "$jq" -n --arg t "$(hook_cmd tool codex)" '{hooks: {PostToolUse: [{matcher: "*", hooks: [{type: "command", command: $t}]}]}}' ;;
+    # (Codex 0.172: PermissionRequest runs when it is about to ask its owner for approval; Stop when a turn ends)
+    codex) "$jq" -n --arg t "$(hook_cmd tool codex)" --arg p "$(hook_cmd prompt codex)" --arg s "$(hook_cmd stop codex)" --arg n "$(hook_cmd notify codex)" \
+        --arg b "$(hook_cmd session-start codex)" --arg e "$(hook_cmd session-end codex)" \
+      '{hooks: {PostToolUse: [{matcher: "*", hooks: [{type: "command", command: $t}]}], PermissionRequest: [{matcher: "*", hooks: [{type: "command", command: $n}]}],
+                UserPromptSubmit: [{hooks: [{type: "command", command: $p}]}], Stop: [{hooks: [{type: "command", command: $s}]}],
+                SessionStart: [{hooks: [{type: "command", command: $b}]}], SessionEnd: [{hooks: [{type: "command", command: $e}]}]}}' ;;
     gemini) "$jq" -n --arg t "$(hook_cmd tool gemini)" --arg s "$(hook_cmd session-start gemini)" --arg e "$(hook_cmd session-end gemini)" \
       '{hooks: {AfterTool: [{matcher: "*", hooks: [{type: "command", command: $t}]}], SessionStart: [{hooks: [{type: "command", command: $s}]}], SessionEnd: [{hooks: [{type: "command", command: $e}]}]}}' ;;
     grok) "$jq" -n --arg t "$(hook_cmd tool grok)" --arg p "$(hook_cmd prompt grok)" --arg s "$(hook_cmd stop grok)" \

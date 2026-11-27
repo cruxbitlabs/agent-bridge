@@ -75,7 +75,7 @@ user_cfg="${AGENT_BRIDGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/
     (($p.session_id // $p.sessionId // $p.conversation_id // $p.conversationId // $p.thread_id // "") | l1),
     ($cwd | l1), ($t | l1), ($d | l1),
     (($p.prompt // $p.user_prompt // $p.userPrompt // $p.input // "") | l1),
-    (($p.message // $p.title // "") | l1),
+    (($p.message // $p.title // (if ($p.hook_event_name // "") == "PermissionRequest" then "approval needed: " + $t else "" end)) | l1),
     (($p.notification_type // $p.notificationType // $p.matcher // "") | l1),
     (now | floor), (now | strflocaltime("%Y%m%d"))' <<< "$payload" 2>/dev/null)
 case $level in off|"") exit 0 ;; sessions|tools|prompts) ;; *) level=prompts ;; esac

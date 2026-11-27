@@ -135,7 +135,7 @@ list comes from the activity journal's hooks ([Monitor](monitor.md)), so a sessi
   requests and new tasks, between machines that both run this version or a later one.
 - **When the other agent is done.** `agent-bridge buildbox wait-idle reviewer --timeout 600` returns when that
   session is idle or has ended (0), says once when it is waiting for its owner's approval, and exits 1 when no such
-  session is live, 124 at the timeout. Without a peer it watches a session on this machine. Claude Code and Grok
+  session is live, 124 at the timeout. Without a peer it watches a session on this machine. Claude Code, Codex and Grok
   say when they go idle; a CLI that doesn't is taken as idle after it has done nothing for half a minute.
 - **At a session's start,** Claude Code is told in one line how many unread messages wait in the project's mailbox,
   and in the machine's own (the count, never their text), so mail that came while no session was open isn't missed.

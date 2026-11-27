@@ -113,7 +113,7 @@ try {
             if ($level -ne 'sessions') { Add-AbjEvent hook tool $tool $d $x }
         }
         'notify' {
-            $nt = [string](First $j.notification_type $j.notificationType $j.matcher); $msg = Get-AbjShort ([string](First $j.message $j.title)) 120
+            $nt = [string](First $j.notification_type $j.notificationType $j.matcher); $msg = Get-AbjShort ([string](First $j.message $j.title $(if ([string]$j.hook_event_name -ceq 'PermissionRequest') { "approval needed: $(First $j.tool_name $j.toolName)" } else { '' }))) 120
             $st = if ("$nt $msg" -match 'idle|waiting for your input') { 'idle' } else { 'waiting' }
             Set-AbjSession $agent $sid $st ($base + @{ tool = $old.tool; detail = $msg; prompt = $old.prompt })
             Add-AbjEvent hook state $st $msg $x

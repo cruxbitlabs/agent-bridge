@@ -32,7 +32,7 @@ It does four things, each idempotent:
 
    | CLI | Hooks | Then |
    |---|---|---|
-   | Codex | `~/.codex/hooks.json` | trust them in Codex's `/hooks` |
+   | Codex | `~/.codex/hooks.json`: each tool call, each prompt, the end of a turn (idle), a request for your approval (waiting), the session's start and end | trust them in Codex's `/hooks`; run `integrate codex` again after an update of agent-bridge that adds hooks |
    | Gemini CLI | `~/.gemini/settings.json` | |
    | Grok Build | `~/.grok/hooks/agent-bridge.json` | trust them with `/hooks-trust` |
    | Antigravity | none yet (its hook format isn't settled) | what it does on peers still shows |

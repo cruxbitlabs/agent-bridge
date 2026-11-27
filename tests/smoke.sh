@@ -1390,6 +1390,8 @@ for c in sh ${have_pwsh:+ps}; do
   ic "${IC[@]}" integrate codex > /dev/null
   check "integrate ($c): codex's skill goes through the link" test "$(readlink "$F/.agents/skills/agent-bridge")" = "$cur/skills/agent-bridge"
   check "integrate ($c): and its hooks too" grep -qF "$cur/bin/agent-bridge" "$F/.codex/hooks.json"
+  check "integrate ($c): codex gets its prompt, approval, stop and session hooks" test "$(jq -c '.hooks | keys' "$F/.codex/hooks.json")" = '["PermissionRequest","PostToolUse","SessionEnd","SessionStart","Stop","UserPromptSubmit"]'
+  check "integrate ($c): the approval hook is the one that marks a session as waiting" sh -c "jq -r '.hooks.PermissionRequest[0].hooks[0].command' '$F/.codex/hooks.json' | grep -q 'hook notify --agent codex'"
   ic "${IC[@]}" install-cli --uninstall > /dev/null
   check "install-cli --uninstall ($c): the command and the link are gone" test ! -e "$F/.local/bin/agent-bridge" -a ! -L "$cur"
 done

@@ -105,7 +105,10 @@ function Get-HookCmd([string]$ev, [string]$c) {
 function Get-Hooks([string]$c) {
     $e = { param($cmd, [bool]$m) $x = [ordered]@{ hooks = @([ordered]@{ type = 'command'; command = $cmd }) }; if ($m) { $x = [ordered]@{ matcher = '*' } + $x }; , @($x) }
     switch ($c) {
-        'codex' { [ordered]@{ PostToolUse = (& $e (Get-HookCmd tool codex) $true) } }
+        # (Codex 0.172: PermissionRequest runs when it is about to ask its owner for approval; Stop when a turn ends)
+        'codex' { [ordered]@{ PostToolUse = (& $e (Get-HookCmd tool codex) $true); PermissionRequest = (& $e (Get-HookCmd notify codex) $true)
+                UserPromptSubmit = (& $e (Get-HookCmd prompt codex) $false); Stop = (& $e (Get-HookCmd stop codex) $false)
+                SessionStart = (& $e (Get-HookCmd session-start codex) $false); SessionEnd = (& $e (Get-HookCmd session-end codex) $false) } }
         'gemini' { [ordered]@{ AfterTool = (& $e (Get-HookCmd tool gemini) $true); SessionStart = (& $e (Get-HookCmd session-start gemini) $false); SessionEnd = (& $e (Get-HookCmd session-end gemini) $false) } }
         'grok' { [ordered]@{ PostToolUse = (& $e (Get-HookCmd tool grok) $true); UserPromptSubmit = (& $e (Get-HookCmd prompt grok) $false); Stop = (& $e (Get-HookCmd stop grok) $false) } }
     }
