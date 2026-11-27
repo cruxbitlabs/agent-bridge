@@ -59,10 +59,21 @@ present), in about ten minutes:
    answer `lib/msg/check.jq` and `lib/msg/check.ps1` must both give), refusals, files put straight into the inbox,
    a damaged task log, two pulls of one message (held in between with `AGENT_BRIDGE_TEST_HOLD`), `watch` on a fresh
    mailbox, a peer without the project, the link peer by peer, task stamps with the clocks apart, text from stdin;
+   (9c) sessions, mail for one session, shown and read, the session-start line, `wait-idle`, the receiver's rules,
+   a session that waits for its owner; (9d) a messages-only link over a stand-in sshd that runs the other side's
+   `serve`; (9e) the machine's own mailbox, each machine with a state folder of its own, and the outbox in batches;
+   (9f) the Claude Code channel's handshake and events;
 10. monitoring and delegation (`status`, `pick`, `max_jobs`, `auto`);
 11. the activity journal: each CLI's hook payload (`tests/fixtures/hooks/`), redaction, levels, what the peer side
     and the runner record, `monitor --once/--json/--events`;
 12. `install-cli` and `integrate`.
+13. with `AGENT_BRIDGE_TEST_SSHD=1` only: both clients over a real sshd, started as you on a loopback port with keys
+    of its own in the test folder (ping, run, sync, a job, a message, and a messages-only key whose forced command is
+    `serve`). It is asked for because it opens a port on 127.0.0.1 for about a minute; CI sets it.
+
+On Windows, `tests/windows-loopback.ps1` does what section 13 does for the Windows peer side, the job runner and
+`setup/enable-ssh-windows.ps1`. It changes the machine's SSH server, so it runs on a CI runner (or with
+`-ThisMachineMayBeChanged`), never as part of `tests/smoke.sh`.
 
 `.github/workflows/tests.yml` runs it on every push and pull request, on a Linux and a macOS runner, with both
 clients. A Windows runner parses every PowerShell script and holds `lib/msg/check.ps1` to the message fixtures; it

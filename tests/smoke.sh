@@ -1427,6 +1427,68 @@ for c in sh ${have_pwsh:+ps}; do
   check "install-cli --uninstall ($c): the command and the link are gone" test ! -e "$F/.local/bin/agent-bridge" -a ! -L "$cur"
 done
 
+echo "== 13. over a real sshd on the loopback (only with AGENT_BRIDGE_TEST_SSHD=1)"
+# Everything above runs the peer side on this machine without SSH. Here a real sshd (as this user, on a loopback port,
+# with keys of its own in the test folder) stands between the client and the peer side: one key is an ordinary one, the
+# other is a messages-only key whose forced command is this plugin's serve. Asked for, because it opens a port
+# (127.0.0.1 only) for a minute.
+lb_stop() { [ -z "${LBPID:-}" ] || kill "$LBPID" 2>/dev/null || true; LBPID=""; }
+lb_flow() { # <label> <client: sh|ps>
+  local L=$1 CA=$2 x m1
+  cl() { if [ "$1" = ps ]; then pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" "${@:2}"; else "$AB" "${@:2}"; fi; }
+  # <config> <command...>: alpha, through the real ssh with the test's own config
+  LA() { local c=$1; shift; ( cd "$LB/here" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$LB/bin:$PATH" XDG_CACHE_HOME="$LB/c-$L" XDG_STATE_HOME="$LB/s-$L" AGENT_BRIDGE_CONFIG="$c" AGENT_BRIDGE_SESSION=lead && cl "$CA" "$@" < /dev/null ) 2>&1; }
+  expect_out "$L: ping over ssh" "beta up " LA "$LB/a.json" beta ping
+  expect_out "$L: run over ssh" "hello over ssh" LA "$LB/a.json" beta run -c 'echo hello over ssh'
+  expect_out "$L: sync sends a bundle over ssh" "worktree " LA "$LB/a.json" beta sync "lb$L"
+  expect_rc "$L: a job's exit code comes back over ssh" 7 LA "$LB/a.json" beta job "lb$L" -c 'echo a' -c 'exit 7'
+  expect_out "$L: its log too" "exit 7" LA "$LB/a.json" beta logs "lb$L"
+  m1="$(LA "$LB/a.json" beta msg any --request "over a real link $L" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  check "$L: a message is delivered over ssh" test -n "$m1" -a -f "$LB/peer/.git/agent-bridge-mail/inbox/$m1.json"
+  LA "$LB/a.json" beta done "lb$L" --force > /dev/null
+  # the messages-only key: sshd runs serve, whatever is asked for
+  cp "$LB/a-mo.json" "$LB/a-mo-$L.json"
+  x="$(LA "$LB/a-mo-$L.json" beta ping)"
+  case $x in *"beta up "*) ok "$L: ping over a messages-only key (sshd's forced command)" ;; *) bad "$L: ping over the messages-only key"; printf '%s\n' "$x" | sed 's/^/      /' | tail -4 ;; esac
+  check "$L: the link is noted" jq -e '.peers.beta.link == "messages"' "$LB/a-mo-$L.json"
+  m1="$(LA "$LB/a-mo-$L.json" beta msg any "over the messages-only key $L" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  check "$L: a message is delivered through serve" test -n "$m1" -a -f "$LB/peer/.git/agent-bridge-mail/inbox/$m1.json"
+  expect_out "$L: run is refused" "takes only messages" LA "$LB/a-mo-$L.json" beta run -c 'echo no'
+}
+if [ "${AGENT_BRIDGE_TEST_SSHD:-0}" != 1 ]; then echo "skip  (set AGENT_BRIDGE_TEST_SSHD=1 to run it)"
+elif ! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]; then echo "skip  no sshd on this machine"
+else
+  LB="$(cd "$T" && pwd -P)/lb"; mkdir -p "$LB/bin"; chmod 700 "$LB"
+  sshd_bin="$(command -v sshd || echo /usr/sbin/sshd)"
+  ssh-keygen -q -t ed25519 -N '' -f "$LB/hostkey" -C lb-host; ssh-keygen -q -t ed25519 -N '' -f "$LB/id" -C lb-full; ssh-keygen -q -t ed25519 -N '' -f "$LB/id-mo" -C lb-mo
+  git init -q --bare "$LB/o.git"; git clone -q "$LB/o.git" "$LB/here" 2>/dev/null
+  ( cd "$LB/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m "one loopback" && git push -q origin HEAD:main ); git clone -q -b main "$LB/o.git" "$LB/peer" 2>/dev/null
+  { printf 'from="127.0.0.1,::1",restrict %s\n' "$(cat "$LB/id.pub")"
+    printf 'from="127.0.0.1,::1",restrict,command="'"'"'%s'"'"' serve --peer alpha" %s\n' "$AB" "$(cat "$LB/id-mo.pub")"; } > "$LB/ak"; chmod 600 "$LB/ak"
+  LBPORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' 2>/dev/null || echo $(( 20000 + RANDOM % 20000 )))"
+  printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s\nPidFile %s\nAuthorizedKeysFile %s\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nSetEnv XDG_STATE_HOME=%s XDG_CACHE_HOME=%s AGENT_BRIDGE_CONFIG=%s\n' \
+    "$LBPORT" "$LB/hostkey" "$LB/sshd.pid" "$LB/ak" "$LB/state-b" "$LB/cache-b" "$LB/b.json" > "$LB/sshd_config"
+  printf '[127.0.0.1]:%s %s\n' "$LBPORT" "$(cut -d' ' -f1,2 "$LB/hostkey.pub")" > "$LB/kh"
+  for h in lb-full:id lb-mo:id-mo; do
+    printf 'Host %s\n  HostName 127.0.0.1\n  Port %s\n  User %s\n  IdentityFile %s\n  IdentitiesOnly yes\n  UserKnownHostsFile %s\n  StrictHostKeyChecking yes\n' "${h%%:*}" "$LBPORT" "$(id -un)" "$LB/${h##*:}" "$LB/kh"
+  done > "$LB/ssh_config"
+  real_ssh="$(command -v ssh)"; real_scp="$(command -v scp)"
+  printf '#!/bin/sh\nexec "%s" -F "%s" "$@"\n' "$real_ssh" "$LB/ssh_config" > "$LB/bin/ssh"; printf '#!/bin/sh\nexec "%s" -F "%s" "$@"\n' "$real_scp" "$LB/ssh_config" > "$LB/bin/scp"; chmod +x "$LB/bin/ssh" "$LB/bin/scp"
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"lb-full","os":"%s","repo":"%s/peer"}}}' "$os" "$LB" > "$LB/a.json"
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"lb-mo","os":"%s"}}}' "$os" > "$LB/a-mo.json"
+  printf '{"self":"beta","serve":{"repos":["%s/peer"],"search":false}}' "$LB" > "$LB/b.json"
+  "$sshd_bin" -f "$LB/sshd_config" -D -E "$LB/sshd.log" & LBPID=$!
+  trap 'lb_stop; rm -rf "$T"' EXIT
+  for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q 'Server listening' "$LB/sshd.log" 2>/dev/null && break; sleep 0.5; done
+  if grep -q 'Server listening' "$LB/sshd.log" 2>/dev/null && "$LB/bin/ssh" -o BatchMode=yes lb-full true 2>/dev/null; then
+    x="$(printf 'echo no' | base64 | "$LB/bin/ssh" -o BatchMode=yes lb-mo 'bash -c "echo ran-a-command"' 2>/dev/null)" || true
+    case $x in *SERVE_ONLY=1*) case $x in *ran-a-command*) bad "loopback: the messages-only key ran a command" ;; *) ok "loopback: the messages-only key runs serve, whatever command is asked for" ;; esac ;; *) bad "loopback: the messages-only key answered: $x" ;; esac
+    lb_flow loopback-bash sh
+    [ -z "$have_pwsh" ] || lb_flow loopback-pwsh ps
+  else echo "skip  sshd didn't start, or didn't let this user in: $(tail -1 "$LB/sshd.log" 2>/dev/null | cut -c1-160)"; fi
+  lb_stop
+fi
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

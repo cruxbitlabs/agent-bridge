@@ -1,5 +1,6 @@
 # agent-bridge: the smoke test (tests/smoke.sh) on Linux and macOS, with both clients (bash and PowerShell 7).
-# It needs no second machine and no network: the peer is this runner, and a folder stands in for the LAN.
+# It needs no second machine and no network: the peer is this runner, and a folder stands in for the LAN. Its last
+# section runs both clients over a real sshd on the runner's loopback (an ordinary key, and a messages-only one).
 name: tests
 on:
   push:
@@ -24,11 +25,17 @@ jobs:
           git config --global init.defaultBranch main
           git --version; jq --version; pwsh --version; shellcheck --version | sed -n 2p; bash --version | head -1
       - name: tests/smoke.sh
-        run: bash tests/smoke.sh
+        env:
+          AGENT_BRIDGE_TEST_SSHD: "1"
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo mkdir -p /run/sshd; fi   # (sshd wants it there, also when it isn't root)
+          bash tests/smoke.sh
   windows:
     # The PowerShell side on real Windows: every script parses, and the one rule for what a message is gives the
     # fixtures' answers there too. The smoke test has never run on Windows: its step shows how far it gets and doesn't
-    # fail the run. The Windows peer side over a real SSH server is not covered yet.
+    # fail the run. The last step sets the runner's own SSH server up with setup/enable-ssh-windows.ps1 and drives the
+    # Windows peer side and job runner through it (tests/windows-loopback.ps1); it has not run yet either, so it
+    # doesn't fail the run until it has been seen to pass.
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -63,3 +70,7 @@ jobs:
           git config --global init.defaultBranch main
           git --version; jq --version; pwsh --version; bash --version | head -1
           bash tests/smoke.sh
+      - name: The Windows peer side over a real sshd on the loopback
+        continue-on-error: true
+        shell: pwsh
+        run: ./tests/windows-loopback.ps1
