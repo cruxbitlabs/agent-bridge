@@ -201,6 +201,25 @@ agent-bridge watch              # one line per new message, task event or link c
 agent-bridge watch --once --new # until the first new event (or --timeout), then stop
 ```
 
+### As a Claude Code channel (preview)
+
+Claude Code's [channels](https://code.claude.com/docs/en/channels) push events into a session, and are a research
+preview there: a channel that isn't on Anthropic's list runs only in a session started with a development flag.
+agent-bridge can deliver through one instead of through its monitors:
+
+```
+claude mcp add agent-bridge-channel -- agent-bridge channel       # once (needs agent-bridge install-cli)
+# in your own config (peers.json):  "watch": {"channel": true}
+claude --dangerously-load-development-channels server:agent-bridge-channel
+```
+
+`agent-bridge channel` is a one-way channel: each line `watch` would print becomes one event
+(`<channel source="agent-bridge-channel" event="msg" id="...">msg id=... from=...</channel>`), for the project's
+mailbox and the machine's own; nothing in it can be called. With `"watch": {"channel": true}` the plugin's monitors
+stay silent, so nothing arrives twice; without it the channel pushes nothing. In a session started without the flag
+neither delivers, so set it only where you start Claude Code that way. Channels need a claude.ai or Console
+sign-in (not Bedrock, Vertex or Foundry), and a Team or Enterprise organization must have them switched on.
+
 `"watch": {"auto": false}` silences the monitor in a project. It goes in your own files (the user config, or the
 project's untracked `.agent-bridge.local.json`): the shared `.agent-bridge.json` can't set it.
 

@@ -79,6 +79,7 @@ host name, addresses and public keys. Pairing itself is commit-then-reveal over 
 | `skills/agent-bridge/` | The skill: how an agent uses agent-bridge, its rules, and references loaded when needed. |
 | `commands/` | The `/agent-bridge:*` slash commands, each a short guide for the agent. |
 | `hooks/hooks.json` | Claude Code hooks for the activity journal (asynchronous), and one at a session's start that says how many unread messages wait. |
+| `agent-bridge channel` | The same delivery as a Claude Code channel (a preview there; opt-in, see [Messages and tasks](messages-and-tasks.md#as-a-claude-code-channel-preview)). |
 | `monitors/monitors.json` | Claude Code's monitors: `watch --new --quiet`, which delivers the project's messages into the session, and the same with `--machine` for mail that isn't about a project. |
 
 ## Compared with Claude Code's Remote Control

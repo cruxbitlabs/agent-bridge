@@ -91,6 +91,7 @@ More in `examples/peers.example.json` and `examples/agent-bridge.example.json`.
 | `inbox.from` | (your own files) What this machine does with each peer's messages: `{"buildbox": "hold"}`. `accept` (the default), `hold` (they wait for you: `agent-bridge inbox --held`, `inbox --release <id>`), or `refuse` (rejected, and the sender is told). |
 | `inbox.max_per_minute` | (your own files) Beyond this many messages from one peer within a minute, the rest are held for you. Not set: no limit. |
 | `watch.auto` | (your own files) `false`: the plugin's monitor (`watch --quiet`) stays silent in this project. The shared `.agent-bridge.json` can't set it. |
+| `watch.channel` | (your own files) `true`: delivery goes through the [Claude Code channel](messages-and-tasks.md#as-a-claude-code-channel-preview) and the monitors stay silent. Set it only where Claude Code is started with that channel. |
 | `fleet.accept` | (user file) `true`: while `advertise` runs, answer a fleet member's `pair --fleet` by itself. Set with `agent-bridge fleet accept on\|off`. |
 | `fleet.network` | (user file) Where fleet joiners are let in from, e.g. `192.0.2.0/24` (sshd must allow it). Without it, the joiner's own addresses. |
 

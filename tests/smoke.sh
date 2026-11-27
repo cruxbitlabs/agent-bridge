@@ -1256,6 +1256,37 @@ FAKE
 mach_flow machine-bash sh sh
 if [ -n "$have_pwsh" ]; then mach_flow machine-mixed sh ps; mach_flow machine-pwsh ps ps; fi
 
+echo "== 9f. a Claude Code channel: what watch prints, pushed into the session as channel events"
+chan_flow() { # <label> <client a (the session's side): sh|ps> <client b: sh|ps>
+  local L=$1 CA=$2 CB=$3 D="$T/ch-$1" m1 x
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+  ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m "one $L" && git push -q origin HEAD:main ); git clone -q -b main "$D/o.git" "$D/peer" 2>/dev/null
+  printf '{"self":"alpha","watch":{"channel":true},"peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/peer"}}}' "$os" "$D" > "$D/a.json"
+  jq 'del(.watch)' "$D/a.json" > "$D/a-plain.json"
+  printf '{"self":"beta","peers":{"alpha":{"ssh":"a","os":"%s","repo":"%s/here"}}}' "$os" "$D" > "$D/b.json"
+  cl() { if [ "$1" = ps ]; then pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" "${@:2}"; else "$AB" "${@:2}"; fi; }
+  B() { ( cd "$D/peer" && AGENT_BRIDGE_CONFIG="$D/b.json" AGENT_BRIDGE_SESSION=worker cl "$CB" "$@" < /dev/null ) 2>&1; }
+  # the session's side of the handshake, then the pipe stays open for <seconds>
+  chan() { local cfg=$1 secs=$2; ( printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'; sleep "$secs" ) \
+      | ( cd "$D/here" && AGENT_BRIDGE_CONFIG="$cfg" AGENT_BRIDGE_SESSION=lead cl "$CA" channel 2>/dev/null ); }
+  chan "$D/a.json" 16 > "$D/out" &
+  sleep 7; m1="$(B alpha msg any --request "through the channel" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
+  wait
+  check "$L: the channel says what it is (claude/channel, one way)" jq -e -s 'any(.[]; .id == 1 and (.result.capabilities.experimental | has("claude/channel")) and (.result.capabilities | has("tools") | not))' "$D/out"
+  check "$L: nothing in it can be called" jq -e -s 'any(.[]; .id == 2 and .error.code == -32601)' "$D/out"
+  if jq -e -s --arg id "$m1" 'any(.[]; .method == "notifications/claude/channel" and (.params.content | startswith("msg id=" + $id)) and .params.meta.event == "msg" and .params.meta.id == $id)' "$D/out" > /dev/null 2>&1; then
+    ok "$L: a message that arrives is pushed as a channel event, as watch prints it"
+  else bad "$L: no channel event for $m1"; sed 's/^/      /' "$D/out" | cut -c1-200 | tail -5; fi
+  check "$L: every meta key is an identifier" jq -e -s '[.[] | select(.method == "notifications/claude/channel") | .params.meta | keys[] | test("^[A-Za-z0-9_]+$")] | all' "$D/out"
+  x="$(cd "$D/here" && AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead cl "$CA" watch --quiet --timeout 4 < /dev/null 2>&1)"
+  if [ -z "$x" ]; then ok "$L: with the channel on, the plugin's monitor stays silent (nothing arrives twice)"; else bad "$L: the monitor printed: $x"; fi
+  B alpha msg any "not through the channel" > /dev/null
+  x="$(chan "$D/a-plain.json" 5 | grep -c 'notifications/claude/channel' || true)"
+  if [ "$x" = 0 ]; then ok "$L: without \"watch\": {\"channel\": true} the channel pushes nothing"; else bad "$L: $x events pushed without the setting"; fi
+}
+chan_flow channel-bash sh sh
+if [ -n "$have_pwsh" ]; then chan_flow channel-pwsh ps sh; fi
+
 echo "== 10. monitoring and delegation"
 deleg_flow() { # <label> <client: sh|ps>
   local L=$1 D="$T/dl-$1" C

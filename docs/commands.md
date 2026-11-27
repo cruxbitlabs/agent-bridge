@@ -59,6 +59,7 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `reply <id> ("<text>" \| - \| --body-file <file>) [--kind status\|done]` | Answer a message. |
 | `wait-reply <id> [--timeout S] [--kind done\|any]` | Wait for the answer. |
 | `inbox [--unread] [--kind K] [--to S] [--thread ID] [--json] [--pull]` | The local mailbox. |
+| `channel` | Not run by hand: a [Claude Code channel](messages-and-tasks.md#as-a-claude-code-channel-preview) server on stdin and stdout, which pushes what `watch` prints into the session. |
 | `--machine` on `msg`, `task new`, `inbox`, `watch`, `exchange`, `archive` | The machine's own mailbox, for [mail that isn't about a project](messages-and-tasks.md#mail-that-isnt-about-a-project). Outside a repository these use it by themselves; `read`, `reply`, `wait-reply` and `task <verb>` find an id in it. |
 | `inbox --held`, `inbox --release <id>... \| --release --all` | Messages your `inbox` rules hold for you (who and when, never the text), and letting them in. |
 | `read <id> [--out <dir>]` | Show a message, mark it read (a request sends a read receipt); `--out` saves its attachments. For one you sent: how far it got (queued, delivered, shown to a session, read). |
