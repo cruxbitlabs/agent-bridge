@@ -510,6 +510,19 @@ if [ -n "$have_pwsh" ]; then
   expect_out "pairing code (PowerShell) is the same" 521948 env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto code "$sa" "$sb"
 fi
 
+# The whole network offered to the owner: the one this machine shares with the peer, as wide as its interface there
+# (never wider than /16), else the /24 around the peer's address; fixed vectors, the same answer from both sides
+for v in "192.168.4.64/22 192.168.7.128 192.168.4.0/22" "10.1.2.3/8 10.200.3.4 10.200.0.0/16" "192.168.1.5/24 192.168.7.128 192.168.7.0/24" \
+  "192.168.50.7/28 192.168.50.3 192.168.50.0/28" "192.168.4.64/22,10.0.0.5/8 10.9.9.9 10.9.0.0/16" "192.168.4.64/22 8.8.8.8 none"; do
+  read -r wn wp ww <<< "$v"; [ "$ww" != none ] || ww=""
+  got="$(AGENT_BRIDGE_SELF=x AGENT_BRIDGE_MY_NETS="$wn" bash "$root/lib/pair/pair.sh" _wide_net "$wp" 2>&1)"
+  if [ "$got" = "$ww" ]; then ok "the whole network for $wp on $wn (bash): ${ww:-none}"; else bad "the whole network for $wp on $wn (bash): [$got], wanted [$ww]"; fi
+  if [ -n "$have_pwsh" ]; then
+    got="$(AGENT_BRIDGE_SELF=x AGENT_BRIDGE_MY_NETS="$wn" "${PS_PAIR[@]}" _wide_net "$wp" 2>&1 | tr -d '\r')"
+    if [ "$got" = "$ww" ]; then ok "the whole network for $wp on $wn (PowerShell): ${ww:-none}"; else bad "the whole network for $wp on $wn (PowerShell): [$got], wanted [$ww]"; fi
+  fi
+done
+
 if [ -z "$win" ]; then
 # Two fake machines; a folder is the network. side <dir> <name> <ip>: an env file for that machine
 side() {

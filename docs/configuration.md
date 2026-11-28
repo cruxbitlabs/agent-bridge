@@ -172,4 +172,4 @@ The folders follow `XDG_CONFIG_HOME` (the config), `XDG_CACHE_HOME` (the cache: 
 these pages are the defaults.
 
 The tests use a few more (`AGENT_BRIDGE_TEST_LOCAL`, `AGENT_BRIDGE_TEST_BASH`, `AGENT_BRIDGE_TEST_LOAD`,
-`AGENT_BRIDGE_TEST_HOLD`, `AGENT_BRIDGE_TEST_LIVE_MDNS`, `AGENT_BRIDGE_SSHD_ETC`): see [Development](development.md).
+`AGENT_BRIDGE_TEST_HOLD`, `AGENT_BRIDGE_TEST_LIVE_MDNS`, `AGENT_BRIDGE_SSHD_ETC`, `AGENT_BRIDGE_MY_NETS`): see [Development](development.md).

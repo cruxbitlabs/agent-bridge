@@ -470,10 +470,24 @@ function Show-CodeWindow([string]$PeerName, [string]$Code, [int]$Seconds) {
 # addresses it announced, for a machine that moves between DHCP leases there. Offered only to the owner (the prompt or
 # dialog that asks for the code), only when that's a LAN network and the addresses weren't chosen otherwise (--network,
 # a fleet's network). The network, or ''.
+# Its whole network is the one this machine shares with it, as wide as this machine's interface there says (a /22 at
+# home, a /16 in an office; never wider than /16); when they share none, the /24 around the peer's first address.
+# (AGENT_BRIDGE_MY_NETS, "<address>/<bits>,...": this machine's networks, for the tests.)
+function Get-NetOf([string]$Ip, [int]$Bits) {
+    $o = [uint32[]]($Ip -split '\.'); $i = ($o[0] -shl 24) + ($o[1] -shl 16) + ($o[2] -shl 8) + $o[3]
+    $m = [uint32](([uint64]4294967295 -shl (32 - $Bits)) -band 4294967295); $i = [uint32]($i -band $m)
+    "$(($i -shr 24) -band 255).$(($i -shr 16) -band 255).$(($i -shr 8) -band 255).$($i -band 255)"
+}
 function Get-WideNet([string]$PeerIps, [string]$From) {
     $first = ($PeerIps -split ',')[0]
     if (-not $first -or $From -cne $PeerIps -or -not (Test-IPv4 $first)) { return '' }
-    $n = ($first -replace '\.\d+$', '.0') + '/24'
+    $nets = if ($env:AGENT_BRIDGE_MY_NETS) { @($env:AGENT_BRIDGE_MY_NETS -split ',' | Where-Object { $_ -match '^[\d.]+/\d+$' } | ForEach-Object { $a, $b = $_ -split '/'; @{ Addr = $a; Bits = [int]$b } }) } else { @(Get-LanAddrs) }
+    $bits = 24
+    foreach ($l in $nets) {
+        if (-not (Test-IPv4 $l.Addr) -or $l.Bits -lt 1 -or $l.Bits -gt 32) { continue }
+        if ((Get-NetOf $first $l.Bits) -eq (Get-NetOf $l.Addr $l.Bits)) { $bits = [Math]::Max(16, $l.Bits); break }
+    }
+    $n = "$(Get-NetOf $first $bits)/$bits"
     if (Test-LanCidr $n) { $n } else { '' }
 }
 # The owner's dialog on Windows: a window of its own process, on top, closed after "secs" like macOS' (so a dialog
@@ -1088,6 +1102,7 @@ switch ($cmd) {
     'advertise' { Invoke-Advertise $rest }
     'fleet' { Invoke-Fleet $rest }
     'lookup' { Invoke-Lookup ([string]$rest[0]) ([string]$rest[1]) }
+    '_wide_net' { Out-Line (Get-WideNet $rest[0] $rest[0]) }   # (for the tests: the whole network offered for a peer at these addresses)
     '_crypto' { switch ($rest[0]) { 'commit' { Out-Line (Get-Commit $rest[1]) } 'code' { Out-Line (Get-Code $rest[1] $rest[2]) } 'mac' { Out-Line (Get-Mac $rest[1] $rest[2] $rest[3] $rest[4]) } default { Stop-Usage '_crypto commit <side> | code <a> <b> | mac <key> <signer> <a> <b>' } } }
     default { Stop-Usage 'pair.ps1: discover | pair | unpair | advertise' }
 }

@@ -134,9 +134,10 @@ Windows firewall rule). An address outside that list is refused: the link fails 
 
 - **Default: exactly the addresses the other machine announced.** Each machine announces the addresses of its LAN
   interfaces only, not VPN tunnels or container and VM bridges.
-- **The whole network** (`192.0.2.0/24` around the other machine's address): for a laptop that moves between Wi-Fi,
-  a cable and new DHCP leases. Offered at the confirm prompt or dialog, only to you, and only for a private (LAN)
-  range.
+- **The whole network** the two machines share, as wide as this machine's own network there is (a home /24 or /22,
+  an office /16; never wider than /16), or the `/24` around the other machine's address when they share none: for a
+  laptop that moves between Wi-Fi, a cable and new DHCP leases. Offered at the confirm prompt or dialog, only to you,
+  and only for a private (LAN) range.
 - **A network you name:** `agent-bridge pair --network 192.0.2.0/24` (LAN ranges only, /16 or narrower). The other
   machine's agent can't widen this for you: `--network` is something you pass, and the dialog checks it shows you
   what will actually be applied.

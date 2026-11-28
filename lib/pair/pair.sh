@@ -79,14 +79,31 @@ self="${AGENT_BRIDGE_SELF:-$(cfg .self)}"
 [ -n "$self" ] || self="$(hostname -s 2>/dev/null | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-\n' '-' | sed 's/^-*//' | cut -c1-24)"
 [[ $self =~ ^[a-z0-9][a-z0-9-]{0,23}$ ]] || die "this machine's name '$self' must be lowercase letters, digits and dashes (set \"self\" in $user_cfg)"
 
-case "$(uname -s)" in Darwin) my_os=macos ;; Linux) my_os=linux ;; *) [ "${1:-}" = _crypto ] || die "pair.sh runs on macOS and Linux (Windows: bin/agent-bridge.ps1)"; my_os=other ;; esac   # (_crypto, the arithmetic alone: anywhere, for the tests)
+case "$(uname -s)" in Darwin) my_os=macos ;; Linux) my_os=linux ;; *) case "${1:-}" in _crypto|_wide_net) ;; *) die "pair.sh runs on macOS and Linux (Windows: bin/agent-bridge.ps1)" ;; esac; my_os=other ;; esac   # (the arithmetic alone: anywhere, for the tests)
 my_user="${AGENT_BRIDGE_USER:-${USER:-$(id -un)}}"
 my_host="${DS_HOST:-$(ds_host)}"
-# This machine's IPv4 addresses with their interfaces, "<interface> <address>" (ifconfig: macOS, older Linux; else ip)
+# This machine's IPv4 addresses with their interfaces and their network's prefix length, "<interface> <address> <bits>"
+# (ifconfig: macOS "netmask 0xffffff00", net-tools "netmask 255.255.255.0" or "Mask:255.255.255.0"; else ip's /24)
 if_addrs() {
   if command -v ifconfig >/dev/null 2>&1; then
-    ifconfig 2>/dev/null | awk '/^[^ \t]/ { i = $1; sub(/:$/, "", i) } $1 == "inet" { a = $2; sub("addr:", "", a); print i, a }'
-  else ip -4 -o addr show 2>/dev/null | awk '{ a = $4; sub("/.*", "", a); print $2, a }'; fi
+    ifconfig 2>/dev/null | awk '
+      function bits(m,   n, i, b, x, p) {
+        n = 0
+        if (m ~ /^0x/) { m = tolower(substr(m, 3)); for (i = 1; i <= length(m); i++) { x = index("0123456789abcdef", substr(m, i, 1)) - 1; for (b = 3; b >= 0; b--) if (int(x / 2 ^ b) % 2) n++ } }
+        else { split(m, p, "."); for (i = 1; i <= 4; i++) for (b = 7; b >= 0; b--) if (int(p[i] / 2 ^ b) % 2) n++ }
+        return n
+      }
+      /^[^ \t]/ { i = $1; sub(/:$/, "", i) }
+      $1 == "inet" { a = $2; sub("addr:", "", a); m = ""
+        for (k = 3; k < NF; k++) if ($k == "netmask") m = $(k + 1)
+        for (k = 3; k <= NF; k++) if ($k ~ /^Mask:/) { m = $k; sub("Mask:", "", m) }
+        print i, a, (m == "" ? 24 : bits(m)) }'
+  else ip -4 -o addr show 2>/dev/null | awk '{ split($4, x, "/"); print $2, x[1], (x[2] == "" ? 24 : x[2]) }'; fi
+}
+ip_int() { local IFS=.; set -- $1; echo $(( (10#$1 << 24) + (10#$2 << 16) + (10#$3 << 8) + 10#$4 )); }
+net_of() { # <address> <bits>: the network's address
+  local i m; i=$(ip_int "$1"); m=$(( (0xFFFFFFFF << (32 - $2)) & 0xFFFFFFFF ))
+  i=$(( i & m )); echo "$(( (i >> 24) & 255 )).$(( (i >> 16) & 255 )).$(( (i >> 8) & 255 )).$(( i & 255 ))"
 }
 # Interfaces that aren't the LAN, whose addresses a peer would be let in from for nothing: VPN tunnels, container and VM
 # networks. (A peer reached over a VPN: AGENT_BRIDGE_MY_IPS, or pair --network on the other side.)
@@ -695,14 +712,27 @@ pair_cleanup() {
 # Never from an argument, a pipe or a file, so an agent can't confirm a pairing in the owner's place.
 # 0 and two lines: the code, and the addresses the owner was told the peer would be let in from; 1 not confirmed;
 # 2 no terminal and no desktop to ask on.
-# The owner may let the peer in from its whole network (the /24 around its first address) instead of only the
-# addresses it announced, for a machine that moves between DHCP leases there. Offered only to the owner (the prompt or
-# dialog that asks for the code), only when that's a LAN network and the addresses weren't chosen otherwise (--network,
-# a fleet's network). Prints the network, or nothing.
+# The owner may let the peer in from its whole network instead of only the addresses it announced, for a machine that
+# moves between DHCP leases there. Offered only to the owner (the prompt or dialog that asks for the code), only when
+# that's a LAN network and the addresses weren't chosen otherwise (--network, a fleet's network). Its whole network is
+# the one this machine shares with it, as wide as this machine's interface there says (a /22 at home, a /16 in an
+# office; never wider than /16); when they share none, the /24 around the peer's first address. Prints the network, or
+# nothing. (AGENT_BRIDGE_MY_NETS, "<address>/<bits>,...": this machine's networks, for the tests.)
+lan_nets() { # "<address> <bits>" per LAN address of this machine
+  if [ -n "${AGENT_BRIDGE_MY_NETS:-}" ]; then tr ',' '\n' <<< "$AGENT_BRIDGE_MY_NETS" | awk -F/ 'NF == 2 { print $1, $2 }'; return; fi
+  local all lan
+  all="$(if_addrs | awk '$2 !~ /^(127|169\.254)\./')"
+  lan="$(awk -v x="$NOT_LAN_IF" '$1 !~ x' <<< "$all")"
+  awk '{ print $2, $3 }' <<< "${lan:-$all}"
+}
 wide_net() { # <peer addresses> <what it would be let in from>
-  local first="${1%%,*}" n
+  local first="${1%%,*}" n bits=24 a b
   [ -n "$first" ] && [ "$2" = "$1" ] && valid_ipv4 "$first" || return 0
-  n="${first%.*}.0/24"; if valid_lan_cidr "$n"; then printf '%s' "$n"; fi
+  while read -r a b; do
+    valid_ipv4 "$a" && [[ $b =~ ^[0-9]+$ ]] && (( b >= 1 && b <= 32 )) || continue
+    if [ "$(net_of "$first" "$b")" = "$(net_of "$a" "$b")" ]; then bits=$(( b < 16 ? 16 : b )); break; fi
+  done < <(lan_nets)
+  n="$(net_of "$first" "$bits")/$bits"; if valid_lan_cidr "$n"; then printf '%s' "$n"; fi
 }
 ask_owner_code() {
   local peer addr fp from msg c="" out btn="" wide=0 net w
@@ -1136,5 +1166,6 @@ case $cmd in
   lookup) do_lookup "$@" ;;
   _crypto) do_selftest "$@" ;;
   _sshd_allows) if sshd_allows "${1:?}"; then echo allows; else echo "doesn't allow"; fi ;;   # (for the tests)
+  _wide_net) wide_net "${1:?}" "$1"; echo ;;   # (for the tests: the whole network offered for a peer at these addresses)
   *) die "pair.sh: discover | pair | unpair | advertise" ;;
 esac
