@@ -70,6 +70,10 @@ if ($fresh) { Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction Sil
 try {
 Set-Service sshd -StartupType Automatic
 Start-Service sshd   # creates the default sshd_config on first start
+# The host key's public half is public (every client sees it): let this machine's users read it, so pairing can
+# announce it without an elevated shell. The private keys stay as the installer set them.
+$hkPub = "$env:ProgramData\ssh\ssh_host_ed25519_key.pub"
+if (Test-Path -LiteralPath $hkPub) { icacls $hkPub /grant '*S-1-5-11:R' | Out-Null }
 
 # 2. Hardening. sshd uses the FIRST value it reads, so the block goes at the top; a re-run replaces it.
 $cfg = "$env:ProgramData\ssh\sshd_config"

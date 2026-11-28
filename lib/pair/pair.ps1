@@ -153,6 +153,25 @@ function Test-LanCidr([string]$a) {
 function Test-List([scriptblock]$Test, [string]$List) { $xs = @($List -split ',' | Where-Object { $_ }); $xs.Count -gt 0 -and -not @($xs | Where-Object { -not (& $Test $_) }).Count }
 function Test-Key([string]$k) { $k -cmatch '^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}=*$' }
 function Test-Name([string]$n) { $n -cmatch '^[a-z0-9][a-z0-9-]{0,23}$' }
+# This machine's SSH host key (its public half), or $null. On Windows the server's installer lets only elevated
+# administrators read even the .pub; setup/enable-ssh-windows.ps1 makes it readable (it is public). Until then the
+# running server is asked on the loopback, as anyone on the LAN could ask it, but only when the port's listener is the
+# sshd service itself: on Windows any program may listen on port 22.
+function Get-HostKey {
+    try { $k = ((Get-Content -LiteralPath $HostKeyFile -TotalCount 1 -ErrorAction Stop) -split ' ')[1]; if (Test-Key $k) { return $k } } catch { }
+    if (-not $IsWindows -or $env:AGENT_BRIDGE_HOST_KEY) { return $null }
+    try {
+        $svcPid = (Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction Stop).ProcessId
+        $port = 22; $pl = @(Get-Content -LiteralPath (Join-Path $env:ProgramData 'ssh/sshd_config') -ErrorAction Stop | Where-Object { $_ -match '^\s*Port\s+(\d+)' } | Select-Object -First 1)
+        if ($pl -and $pl[0] -match '^\s*Port\s+(\d+)') { $port = [int]$Matches[1] }
+        if (-not $svcPid -or -not @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop | Where-Object OwningProcess -eq $svcPid).Count) { return $null }
+        # every build there is, the one the link uses first: an older one may not speak the server's key exchange
+        $kss = @(@(Get-SshTool 'ssh-keyscan') + @(Get-Command ssh-keyscan -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object Source) + (Join-Path $env:ProgramFiles 'OpenSSH/ssh-keyscan.exe') |
+                Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+        foreach ($ks in $kss) { foreach ($l in @(& $ks -T 5 -t ed25519 -p $port 127.0.0.1 2>$null)) { $k = ("$l" -split ' ')[2]; if (Test-Key $k) { return $k } } }
+    } catch { }
+    $null
+}
 function Get-Fp([string]$k) { try { ("ssh-ed25519 $k" | & $KeygenExe -lf - 2>$null) -split ' ' | Select-Object -Index 1 } catch { '?' } }
 # Off Windows the file is the user's only (known_hosts: readable by all, as ssh keeps it), like the bash side's; on
 # Windows the profile's own permissions cover it
@@ -582,7 +601,8 @@ function Get-CheckLines([bool]$Accept) {
         if (-not (Get-NetFirewallRule -Name 'agent-bridge-mdns' -ErrorAction SilentlyContinue)) { & $warn "no firewall rule for agent-bridge's mDNS yet: the setup script adds it ($setup)" }
     }
     if ($Accept) {
-        if (Test-Path -LiteralPath $HostKeyFile) { & $ok "SSH host key: $(Get-Fp (((Get-Content -LiteralPath $HostKeyFile -TotalCount 1) -split ' ')[1]))" }
+        if ($hk0 = Get-HostKey) { & $ok "SSH host key: $(Get-Fp $hk0)" }
+        elseif ($IsWindows -and (Test-Path -LiteralPath $HostKeyFile)) { & $need "the SSH host key, which only an elevated administrator may read until the setup script makes it readable ($setup)" }
         elseif ($IsWindows) { & $need "the SSH server, $setup; or pair --no-accept (this machine then only connects out)" }
         else { & $need "SSH host keys: sudo ssh-keygen -A (or pair --no-accept: this machine then only connects out)" }
         if ($IsWindows) {
@@ -745,11 +765,9 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     if ($MyUser -notmatch '^[A-Za-z0-9._-]{1,64}$') { Stop-Failed "this user name ($MyUser) can't be used for pairing (letters, digits, . _ - only)" }
     $hk = '-'
     if ($accept) {
-        if (-not (Test-Path -LiteralPath $HostKeyFile)) {
-            Stop-Failed "no SSH host key here ($HostKeyFile): set up the SSH server first, in an elevated PowerShell 7: & '$(Join-Path $Root 'setup/enable-ssh-windows.ps1')' (it lets nobody in yet: pairing adds each peer); or pair with --no-accept (this machine then only connects out)"
-        }
-        $hk = ((Get-Content -LiteralPath $HostKeyFile -TotalCount 1) -split ' ')[1]
-        if (-not (Test-Key $hk)) { Stop-Failed "$HostKeyFile isn't an ssh-ed25519 public key" }
+        $hk = Get-HostKey
+        if (-not $hk -and (Test-Path -LiteralPath $HostKeyFile)) { Stop-Failed "this machine's SSH host key ($HostKeyFile) isn't readable here, or isn't an ssh-ed25519 key: run the setup script once, in an elevated PowerShell 7: & '$(Join-Path $Root 'setup/enable-ssh-windows.ps1')' (it makes the public key readable and lets nobody in yet: pairing adds each peer); or pair with --no-accept (this machine then only connects out)" }
+        if (-not $hk) { Stop-Failed "no SSH host key here ($HostKeyFile): set up the SSH server first, in an elevated PowerShell 7: & '$(Join-Path $Root 'setup/enable-ssh-windows.ps1')' (it lets nobody in yet: pairing adds each peer); or pair with --no-accept (this machine then only connects out)" }
     }
     if ($Disc -eq 'off') { Stop-Failed 'discovery is off here (AGENT_BRIDGE_DISCOVERY=off): pairing needs it' }
     if ($env:PAIR_RELAY_HOST) {   # (pair --host: the records travel over SSH)
@@ -961,7 +979,7 @@ function Get-AdvProcs { if ($IsWindows) { @(Get-CimInstance Win32_Process -Filte
 function Invoke-Advertise([string[]]$A) {
     switch ($A[0]) {
         '--run' {
-            $hk = '-'; if (Test-Path -LiteralPath $HostKeyFile) { $k = ((Get-Content -LiteralPath $HostKeyFile -TotalCount 1) -split ' ')[1]; if (Test-Key $k) { $hk = $k } }
+            $hk = '-'; if ($k = Get-HostKey) { $hk = $k }
             $h = $null; $last = ''; $tick = 0; $tried = @{}
             # Fleet joins: with a fleet key and "fleet": {"accept": true}, answer a member's `pair --fleet` aimed at this machine
             $fk = Get-FleetHex; $fl = ''; $w = $null

@@ -66,6 +66,9 @@ try {
         $got = if (Test-Path -LiteralPath $sf) { ([IO.File]::ReadAllText($sf) | ConvertFrom-Json).prompt } else { '(no session file)' }
         if ($got -ceq "caf$([char]0xe9) $([char]0x4e2d)") { Ok 'a hook payload passes through Git Bash to the journal, non-ASCII text intact' } else { Bad "hook payload through Git Bash: got [$got]" $o }
     } else { Skip 'bin/agent-bridge from Git Bash (no Git Bash here)' }
+    # pair --check reads only; the host key's .pub may be an administrator's alone here (the server's installer)
+    $o = @(& $pw -NoProfile -File "$root/lib/pair/pair.ps1" pair --check 2>&1 | ForEach-Object { "$_" }); $txt = $o -join "`n"
+    if ($txt -match 'SSH host key|the SSH server' -and $txt -notmatch 'denied|Exception|at line') { Ok 'pair --check says where the SSH host key stands (and never fails reading it)' } else { Bad 'pair --check' $o }
     $o = & cmd /d /c "`"$root\bin\agent-bridge.cmd`" version" 2>&1; $rc = $LASTEXITCODE; Test-Out 'bin\agent-bridge.cmd runs the PowerShell client' $ver $o
     $o = & cmd /d /c "`"$root\bin\agent-bridge.cmd`" nosuch status" 2>&1; $rc = $LASTEXITCODE; Test-Rc 'and passes its exit code back (2: an unknown peer)' 2 $o
 
