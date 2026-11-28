@@ -139,6 +139,7 @@ rm "$T/here/.agent-bridge.local.json"
 if [ -n "$have_pwsh" ]; then
   expect_out "PowerShell client: same config" "repo=$T/peer" pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" config
   expect_out "PowerShell client: {project}" "repo=C:/src/here" pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" config
+  expect_out "PowerShell client: the presets in the same order" "presets: hello, pair" pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" config
 fi
 # The plugin's monitor runs `watch --quiet` in every session: on a machine without jq it must stay silent, not fail
 if [ ! -x /usr/bin/jq ]; then

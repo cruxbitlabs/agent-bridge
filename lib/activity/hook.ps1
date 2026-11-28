@@ -29,7 +29,8 @@ try {
             if ($l -and $l.LinkType -and $l.LinkTarget -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge")) { [void](New-Item -ItemType SymbolicLink -Force -Path $abCur -Target $abRoot) }
         }
     }
-    $payload = [Console]::In.ReadToEnd()
+    # UTF-8 whatever the console's code page (Windows reads stdin as the OEM one, which garbles prompts' text)
+    $payload = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)).ReadToEnd()
     if ($payload.Length -gt 1MB) { exit 0 }
     if ($ev -eq 'mail') {   # (at a session's start, not in the background) a count of what waits in this project's mailbox
         $pj = try { $payload | ConvertFrom-Json -AsHashtable } catch { $null }

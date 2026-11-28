@@ -295,7 +295,8 @@ function Op-JobStart {
         bg = ($AB_BG -eq '1'); session = $AB_SESSION; reply_to = $AB_REPLY_TO; fail_fast = ($AB_FAIL_FAST -eq '1'); task = $AB_TASK; task_floor = $(if (Get-Variable AB_TASK_FLOOR -ErrorAction SilentlyContinue) { [string]$AB_TASK_FLOOR } else { '0' }); max_jobs = $AB_MAX_JOBS
         back_ssh = $AB_BACK_SSH; back_recv = $AB_BACK_RECV; steps = @($steps | ForEach-Object Id); env = $envMap
         cargo_target = ($AB_CARGO_TARGET -ne '0'); jobs = $AB_JOBS; started = (Get-Date -Format o); project = $ProjName
-        expect = @((Get-Unb64 $AB_EXPECT_B64) -split "`n" | Where-Object { $_ }) }
+        expect = @((Get-Unb64 $AB_EXPECT_B64) -split "`n" | Where-Object { $_ })
+        local_appdata = $env:LOCALAPPDATA }   # (the runner starts through WMI, with the account's default environment)
     [IO.File]::WriteAllText("$jd/job.json", ($job | ConvertTo-Json -Depth 4))
     [IO.File]::WriteAllText("$jd/origin", $Pfx)
     [IO.File]::WriteAllText("$jd/user.ps1", $user)

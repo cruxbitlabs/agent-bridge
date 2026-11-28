@@ -108,6 +108,7 @@ function Get-MyIPs {
     try { @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object IPAddress) -join ',' }
     catch { try { (@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | ForEach-Object { $_.GetIPProperties().UnicastAddresses } | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and -not [Net.IPAddress]::IsLoopback($_.Address) -and -not $_.Address.ToString().StartsWith('169.254.') } | ForEach-Object { $_.Address.ToString() })) -join ',' } catch { '?' } }
 }
+function Get-SortedKeys($Map) { $k = [string[]]@($Map.Keys); [Array]::Sort($k, [StringComparer]::Ordinal); $k }   # (as jq's keys)
 function Get-KV([string]$Key, [string]$Text) { foreach ($l in ($Text -split "`n")) { $l = $l.TrimEnd("`r"); if ($l.StartsWith("$Key=")) { return $l.Substring($Key.Length + 1) } }; '' }
 # What another machine answers, or a file holds, is data: only a plain number is ever used as one
 function Test-Num([string]$s) { $s -cmatch '\A[0-9]{1,18}\z' }   # (\z: .NET's $ also matches before a last newline)
@@ -1346,7 +1347,7 @@ try {
         if ($Opt.f) { if (-not (Test-Path -LiteralPath $Opt.f)) { Stop-Usage "no such file: $($Opt.f)" }; return ([IO.File]::ReadAllText((Resolve-Path -LiteralPath $Opt.f).Path) -replace "`r", '') }
         $parts = @()
         foreach ($pn in $Opt.preset) {
-            if (-not $P.Presets.Contains($pn)) { Stop-Usage "no preset '$pn' for $Peer (presets: $(@($P.Presets.Keys) -join ', '))" }
+            if (-not $P.Presets.Contains($pn)) { Stop-Usage "no preset '$pn' for $Peer (presets: $((Get-SortedKeys $P.Presets) -join ', '))" }
             $v = $P.Presets[$pn]
             if ($v -is [string]) { $parts += "# step: $pn`n$v" } else { $j = 0; foreach ($c in $v) { $j++; $parts += "# step: $pn-$j`n$c" } }
         }
@@ -2185,8 +2186,9 @@ try {
             # when the owner set "watch": {"channel": true} (the plugin's monitors then stay silent, so nothing arrives twice).
             $chProcs = @(); $chJobs = @()
             $chOut = { param($o) [Console]::Out.Write((ConvertTo-Json -InputObject $o -Compress -Depth 8) + "`n"); [Console]::Out.Flush() }
+            $chIn = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false))   # (UTF-8, not the console's code page)
             try {
-                while ($null -ne ($line = [Console]::In.ReadLine())) {
+                while ($null -ne ($line = $chIn.ReadLine())) {
                     $q = try { $line | ConvertFrom-Json -AsHashtable } catch { $null }
                     if ($q -isnot [Collections.IDictionary]) { continue }
                     $m = if ($q['method'] -is [string]) { $q['method'] } else { '' }; $hasId = $q.Contains('id')
@@ -2238,7 +2240,7 @@ try {
             foreach ($n in @($Peers.Keys)) {
                 $x = Get-PeerMap $n
                 "peer ${n}: os=$($x.Os) ssh=$($x.Ssh)$(if ($x.HostName) { " name=$($x.HostName)" })$(if ($x.Addrs) { " addresses=$($x.Addrs -join ',')" }) repo=$(if ($x.Repo) { $x.Repo } else { '<found on first use>' }) build=$(if ($x.Build) { $x.Build } else { '<repo>/.claude/agent-bridge/build' }) jobs=$(if ($x.Jobs) { $x.Jobs } else { '-' }) back_ssh=$(if ($x.Back) { $x.Back } else { '-' }) allowed_from=$(if ($x.Allowed) { $x.Allowed } else { '-' })"
-                if ($x.Presets.Count) { "  presets: $(@($x.Presets.Keys) -join ', ')" }
+                if ($x.Presets.Count) { "  presets: $((Get-SortedKeys $x.Presets) -join ', ')" }
                 if ($x.EnvMap.Count) { "  env: $(@($x.EnvMap.Keys) -join ' ')" }
             }
         }

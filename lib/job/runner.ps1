@@ -12,6 +12,8 @@ $jd = $PSScriptRoot
 $job = [IO.File]::ReadAllText("$jd/job.json") | ConvertFrom-Json
 $log = "$jd\log.txt"
 $tag = "[$($job.peer) job $($job.name)]"
+# The folders of the session that started it (WMI gives this process the account's defaults, not that session's)
+if ($job.local_appdata) { $env:LOCALAPPDATA = [string]$job.local_appdata }
 # This machine's activity journal (the peer's journal functions, saved by job_start): the job's queue, steps and end
 if (Test-Path -LiteralPath "$jd/journal.ps1") { try { . "$jd/journal.ps1" } catch { } }
 $script:AbjMachine = $job.peer
