@@ -125,7 +125,7 @@ foreach ($s in @($job.steps)) {
         Add-Log "$tag step ${s}: skipped (an earlier step failed)"; continue
     }
     $psi = [Diagnostics.ProcessStartInfo]::new($env:ComSpec)
-    $psi.Arguments = "/d /s /c `"`"$pwsh`" -NoProfile -NonInteractive -File `"$jd\step.ps1`" `"$jd\steps\$s.ps1`" > `"$slog`" 2>&1`""
+    $psi.Arguments = "/d /s /c `"`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$jd\step.ps1`" `"$jd\steps\$s.ps1`" > `"$slog`" 2>&1`""
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true
     $sstart = [DateTimeOffset]::Now.ToUnixTimeSeconds(); Add-Sample; $lastSample = Get-Date
     Set-JobState 'running' @{ step = $s; steps = $nsteps; started = $t0 }

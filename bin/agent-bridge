@@ -149,7 +149,7 @@ case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*)   # Git Bash on Windows:
   pw="$(command -v pwsh || command -v pwsh.exe || true)"
   [ -n "$pw" ] || { echo "agent-bridge: on Windows it runs in PowerShell 7: winget install Microsoft.PowerShell" >&2; exit 2; }
   ps1="$plugin/bin/agent-bridge.ps1"; command -v cygpath >/dev/null 2>&1 && ps1="$(cygpath -w "$ps1")"
-  MSYS2_ARG_CONV_EXCL='*' exec "$pw" -NoProfile -File "$ps1" "$@" ;;
+  MSYS2_ARG_CONV_EXCL='*' exec "$pw" -NoProfile -ExecutionPolicy Bypass -File "$ps1" "$@" ;;
 esac
 jq="$(command -v jq || true)"; [ -n "$jq" ] || [ -x /usr/bin/jq ] && jq="${jq:-/usr/bin/jq}"
 
@@ -641,7 +641,7 @@ peer_op() {
   if [ "$p_os" = windows ]; then lib="$plugin/lib/peer/windows.ps1"; pre+=$'\n'"$(cat "$plugin/lib/activity/journal.ps1")"$'\n'"$(cat "$plugin/lib/msg/check.ps1")"$'\n'"$(cat "$lib")"$'\n'"Invoke-AbOp $(q_ps "$op")"$'\n'
   else lib="$plugin/lib/peer/posix.sh"; pre+=$'\n'"$(tr -d '\r' < "$plugin/lib/activity/journal.sh")"$'\n'"$(tr -d '\r' < "$lib")"$'\n'"ab_op $(q_sh "$op")"$'\n'; fi
   printf '%s' "$pre" | b64 > "$tmpd/payload"; echo >> "$tmpd/payload"
-  if [ "$p_os" = windows ]; then ssh_call "$t" "$tmpd/payload" "pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $BOOT; exit \$LASTEXITCODE"
+  if [ "$p_os" = windows ]; then ssh_call "$t" "$tmpd/payload" "pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $BOOT; exit \$LASTEXITCODE"
   else ssh_call "$t" "$tmpd/payload" "$POSIX_RUN"; fi
 }
 job_files() { # the runner files for the peer's OS, as peer_op arguments

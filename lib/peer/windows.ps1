@@ -306,7 +306,7 @@ function Op-JobStart {
     [IO.File]::WriteAllText("$jd/journal.ps1", (Get-Unb64 $AB_F_JOURNAL))   # the runner writes the job's progress into this machine's journal
     [IO.File]::WriteAllText("$jd/log.txt", '')
     [IO.File]::WriteAllText("$jd/started", (Get-Date -Format o))
-    $procId = Start-Detached "`"$Pwsh`" -NoProfile -NonInteractive -File `"$jdWin\runner.ps1`"" $jdWin
+    $procId = Start-Detached "`"$Pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$jdWin\runner.ps1`"" $jdWin
     [IO.File]::WriteAllText("$jd/pid", "$procId")
     $st = Get-ProcStart ([int]$procId); if ($st) { [IO.File]::WriteAllText("$jd/pid.start", $st) }
     if ($AB_BG -eq '1') {

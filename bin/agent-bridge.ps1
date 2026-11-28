@@ -656,7 +656,7 @@ function Invoke-PeerOp([string]$Op, [System.Collections.Specialized.OrderedDicti
     $sb = [Text.StringBuilder]::new()
     foreach ($k in $all.Keys) { if ($P.Os -eq 'windows') { [void]$sb.Append("`$$k = $(QPs ([string]$all[$k]))`n") } else { [void]$sb.Append("$k=$(QSh ([string]$all[$k]))`n") } }
     # The peer's activity journal (lib/activity) goes ahead of the peer side, which records what this machine does there
-    if ($P.Os -eq 'windows') { [void]$sb.Append("`n" + [IO.File]::ReadAllText("$Plugin/lib/activity/journal.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/msg/check.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/peer/windows.ps1") + "`nInvoke-AbOp $(QPs $Op)`n"); $rc = "pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $Boot; exit `$LASTEXITCODE" }
+    if ($P.Os -eq 'windows') { [void]$sb.Append("`n" + [IO.File]::ReadAllText("$Plugin/lib/activity/journal.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/msg/check.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/peer/windows.ps1") + "`nInvoke-AbOp $(QPs $Op)`n"); $rc = "pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand $Boot; exit `$LASTEXITCODE" }
     else { [void]$sb.Append("`n" + ([IO.File]::ReadAllText("$Plugin/lib/activity/journal.sh") -replace "`r", '') + "`n" + ([IO.File]::ReadAllText("$Plugin/lib/peer/posix.sh") -replace "`r", '') + "`nab_op $(QSh $Op)`n"); $rc = $PosixRun }
     Invoke-Ssh $rc ((B64 $sb.ToString()) + "`n") $Timeout -Capture:$Capture -Quiet:$Quiet
 }

@@ -73,7 +73,7 @@ function Invoke-PeerSide([string]$o, [System.Collections.IDictionary]$Vars) {
         foreach ($k in $all.Keys) { [void]$sb.Append("`$$k = $(QPs ([string]$all[$k]))`n") }
         [void]$sb.Append("`n" + [IO.File]::ReadAllText("$Plugin/lib/activity/journal.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/msg/check.ps1") + "`n" + [IO.File]::ReadAllText("$Plugin/lib/peer/windows.ps1") + "`nInvoke-AbOp $(QPs $o)`n")
         $f = Join-Path $tmp 'run.ps1'; [IO.File]::WriteAllText($f, $sb.ToString())
-        $out = @($null | & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $f)
+        $out = @($null | & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $f)
     }
     else {
         foreach ($k in $all.Keys) { [void]$sb.Append("$k=$(QSh ([string]$all[$k]))`n") }
