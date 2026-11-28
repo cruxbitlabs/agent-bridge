@@ -348,7 +348,8 @@ save_repo() {
   CFG="$("$jq" --arg p "$peer" --arg proj "$project" --arg r "$1" '.peers[$p].repos[$proj] = $r' <<< "$CFG")"
   say "found $project on $peer at $1 (kept in $user_cfg as peers.$peer.repos.$project)"
 }
-SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+SSH_F=(); [ -z "${AGENT_BRIDGE_SSH_CONFIG:-}" ] || SSH_F=(-F "$AGENT_BRIDGE_SSH_CONFIG")   # an ssh config of its own for the link (the tests')
+SSH_OPTS=(${SSH_F[@]+"${SSH_F[@]}"} -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/agent-bridge"
 # One SSH connection per peer, kept a minute and shared by every call (watch, top, a job's sync-run-fetch): no new
 # handshake each time. The socket path must fit a Unix socket (about 100 bytes); AGENT_BRIDGE_MUX=off turns it off.
@@ -367,7 +368,7 @@ name_failed() { grep -qiE 'Could not resolve hostname|Name or service not known|
 disc_done=""; disc_addrs=""
 discovered_addrs() {
   [ "${AGENT_BRIDGE_DISCOVERY:-}" != off ] && ! test_local || return 0
-  local alias; alias="$(ssh -G -- "$p_ssh" 2>/dev/null | awk '$1 == "hostkeyalias" { print $2; exit }')"
+  local alias; alias="$(ssh ${SSH_F[@]+"${SSH_F[@]}"} -G -- "$p_ssh" 2>/dev/null | awk '$1 == "hostkeyalias" { print $2; exit }')"
   say "looking for $peer on the LAN (mDNS)..."
   run_limited 15 bash "$plugin/lib/pair/pair.sh" lookup "$peer" "${alias:-$p_ssh}" < /dev/null 2>/dev/null | paste -sd' ' - || true
 }
@@ -399,7 +400,7 @@ remember_addr() {
   local ip="$cur_addr" hn
   if [ -z "$ip" ]; then
     [ -f "$addr_cache" ] && [ -z "$(find "$addr_cache" -mmin +60 2>/dev/null)" ] && return 0
-    hn="$(ssh -G ${CONN[@]+"${CONN[@]}"} -- "$p_ssh" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')"
+    hn="$(ssh ${SSH_F[@]+"${SSH_F[@]}"} -G ${CONN[@]+"${CONN[@]}"} -- "$p_ssh" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')"
     [ -n "$hn" ] || return 0
     ip="$(resolve_ipv4 "$hn")" || return 0
   fi
@@ -1517,7 +1518,7 @@ case "$cmd" in
     ok() { echo "ok    $*"; }; bad() { echo "FAIL  $*"; fails=$((fails + 1)); }; warn() { echo "warn  $*"; }
     ok "this machine: $self, project $project, session $session, peer $peer ($p_os) at ${p_repo:-(its clone not found yet)}"
     if (( ${#cfg_files[@]} )); then ok "config: ${cfg_files[*]}"; else bad "no config file (see agent-bridge config)"; fi
-    sshg="$(ssh -G ${CONN[@]+"${CONN[@]}"} -- "$p_ssh" 2>/dev/null || true)"
+    sshg="$(ssh ${SSH_F[@]+"${SSH_F[@]}"} -G ${CONN[@]+"${CONN[@]}"} -- "$p_ssh" 2>/dev/null || true)"
     hn="$(awk '$1 == "hostname" { print $2 }' <<< "$sshg")"; user="$(awk '$1 == "user" { print $2 }' <<< "$sshg")"
     port="$(awk '$1 == "port" { print $2 }' <<< "$sshg")"; port="${port:-22}"
     idf="$(awk '$1 == "identityfile" { print $2; exit }' <<< "$sshg")"; idf="${idf/#\~/$HOME}"

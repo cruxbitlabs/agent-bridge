@@ -31,12 +31,15 @@ $Root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $Mdns = Join-Path $Root 'lib/discovery/mdns.ps1'
 $Pwsh = (Get-Process -Id $PID).Path
 $PT = '_agent-bridge-pair._tcp'; $AT = '_agent-bridge._tcp'; $Proto = 'agent-bridge-pair/1'
+. (Join-Path $PSScriptRoot 'ssh.ps1')
+$SshExe = Get-SshTool 'ssh'; $KeygenExe = Get-SshTool 'ssh-keygen'
 
 function Say([string]$m) { [Console]::Error.WriteLine("agent-bridge: $m") }
 function Stop-Usage([string]$m) { Say $m; exit 2 }
 function Out-Line([string]$m) { [Console]::Out.WriteLine($m); [Console]::Out.Flush() }
 
-$HomeDir = if ($env:HOME) { $env:HOME } else { $env:USERPROFILE }
+# On Windows the profile ($HOME follows USERPROFILE), where Windows' ssh looks, whatever HOME a Git Bash sets
+$HomeDir = if ($IsWindows -or -not $env:HOME) { $HOME } else { $env:HOME }
 # (the same folders as bin/agent-bridge.ps1 and the bash side: XDG_CONFIG_HOME and XDG_CACHE_HOME when they are set)
 $UserCfg = if ($env:AGENT_BRIDGE_CONFIG) { $env:AGENT_BRIDGE_CONFIG } else { Join-Path $(if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HomeDir '.config' }) 'agent-bridge/peers.json' }
 $CacheDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } elseif ($env:XDG_CACHE_HOME) { Join-Path $env:XDG_CACHE_HOME 'agent-bridge' } else { Join-Path $HomeDir '.cache/agent-bridge' }
@@ -150,7 +153,7 @@ function Test-LanCidr([string]$a) {
 function Test-List([scriptblock]$Test, [string]$List) { $xs = @($List -split ',' | Where-Object { $_ }); $xs.Count -gt 0 -and -not @($xs | Where-Object { -not (& $Test $_) }).Count }
 function Test-Key([string]$k) { $k -cmatch '^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}=*$' }
 function Test-Name([string]$n) { $n -cmatch '^[a-z0-9][a-z0-9-]{0,23}$' }
-function Get-Fp([string]$k) { try { ("ssh-ed25519 $k" | & ssh-keygen -lf - 2>$null) -split ' ' | Select-Object -Index 1 } catch { '?' } }
+function Get-Fp([string]$k) { try { ("ssh-ed25519 $k" | & $KeygenExe -lf - 2>$null) -split ' ' | Select-Object -Index 1 } catch { '?' } }
 # Off Windows the file is the user's only (known_hosts: readable by all, as ssh keeps it), like the bash side's; on
 # Windows the profile's own permissions cover it
 function Write-Atomic([string]$Path, [string]$Text) {
@@ -521,7 +524,7 @@ function Set-RelayRecs([string[]]$Lines) {   # "SELF <name>", then that machine'
 }
 function Invoke-RelayLoop {   # (a process of its own beside the worker: pair --relay-loop)
     while ($true) {
-        $out = @((@("SELF $Self") + @(Get-RelayRecs)) -join "`n" | & ssh -o BatchMode=yes -o ConnectTimeout=10 -- $env:PAIR_RELAY_HOST 'agent-bridge pair --relay-sync' 2>$null)
+        $out = @((@("SELF $Self") + @(Get-RelayRecs)) -join "`n" | & $SshExe -o BatchMode=yes -o ConnectTimeout=10 -- $env:PAIR_RELAY_HOST 'agent-bridge pair --relay-sync' 2>$null)
         if ($LASTEXITCODE -eq 0) { [void](Set-RelayRecs @($out | ForEach-Object { "$_" })) }
         Start-Sleep -Seconds 1
     }
@@ -564,7 +567,7 @@ function Get-CheckLines([bool]$Accept) {
     $lines = [Collections.Generic.List[string]]::new()
     $ok = { param($m) $lines.Add("ok    $m") }; $warn = { param($m) $lines.Add("warn  $m") }; $need = { param($m) $lines.Add("needs the owner: $m") }
     & $ok "PowerShell $($PSVersionTable.PSVersion)"
-    if (Get-Command ssh-keygen -ErrorAction SilentlyContinue) { & $ok 'OpenSSH client (ssh-keygen)' } else { & $need 'the OpenSSH client (Settings > System > Optional features > OpenSSH Client)' }
+    if ($KeygenExe) { & $ok "OpenSSH: $KeygenExe" } else { & $need 'the OpenSSH client (Settings > System > Optional features > OpenSSH Client)' }
     if ($Disc -eq 'off') { & $need 'discovery is off here (AGENT_BRIDGE_DISCOVERY=off): pairing needs it' } else { & $ok "finding machines on the LAN: $Disc" }
     $ips = Get-MyIPs
     if (Test-List { param($x) Test-IPv4 $x } $ips) { & $ok "this machine: $Self ($MyOs, $MyUser@$MyHost, $ips)" } else { & $need 'a LAN IPv4 address: this machine has none' }
@@ -655,7 +658,7 @@ function Invoke-Pair([string[]]$A) {
     if ($hostT -and -not $env:PAIR_RELAY_HOST) {
         if ($fleet) { Stop-Usage '--host pairs with one machine, not with a fleet' }
         if (Test-WorkerAlive) { Stop-Usage 'a pairing is already running here (agent-bridge pair --status, or --cancel)' }
-        $rout = @(& ssh -o ConnectTimeout=15 -- $hostT 'agent-bridge pair --relay-start' 2>&1 | ForEach-Object { "$_".TrimEnd("`r") })
+        $rout = @(& $SshExe -o ConnectTimeout=15 -- $hostT 'agent-bridge pair --relay-start' 2>&1 | ForEach-Object { "$_".TrimEnd("`r") })
         if ($LASTEXITCODE) { Stop-Usage "couldn't start the pairing on ${hostT}: $(@($rout | Where-Object { $_ }) | Select-Object -Last 1). It takes an SSH login you already have there, and agent-bridge on its PATH (agent-bridge install-cli on that machine)" }
         $rline = [string](@($rout | Where-Object { $_ -cmatch '\ARELAY ' }) | Select-Object -First 1)
         if ($rline -cnotmatch ' self=([a-z0-9][a-z0-9-]{0,23}) client=(\d{1,3}(?:\.\d{1,3}){3}) ') { Stop-Usage "$hostT didn't answer as agent-bridge pair --relay-start does: $(@($rout) | Select-Object -Last 1)" }
@@ -781,7 +784,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     $kf = Get-KeyFile $peer
     New-Item -ItemType Directory -Force $SshDir | Out-Null
     if (-not (Test-Path -LiteralPath $kf)) {
-        $psi = [Diagnostics.ProcessStartInfo]::new('ssh-keygen'); foreach ($x in @('-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge $Self to $peer", '-f', $kf)) { $psi.ArgumentList.Add($x) }
+        $psi = [Diagnostics.ProcessStartInfo]::new($KeygenExe); foreach ($x in @('-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge $Self to $peer", '-f', $kf)) { $psi.ArgumentList.Add($x) }
         $psi.UseShellExecute = $false; $kp = [Diagnostics.Process]::Start($psi); $kp.WaitForExit()
         if ($kp.ExitCode -ne 0) { Stop-Failed 'ssh-keygen failed' }
         $script:NewKey = $kf

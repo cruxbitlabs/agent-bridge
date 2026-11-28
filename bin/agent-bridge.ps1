@@ -213,9 +213,11 @@ if ($Self -cnotmatch '^[a-z0-9][a-z0-9-]{0,23}$') { Say "this machine's name '$S
 $Session = if ($env:AGENT_BRIDGE_SESSION) { $env:AGENT_BRIDGE_SESSION } elseif ($Here) { "$(git -C $Here branch --show-current 2>$null)" } else { '' }
 if (-not $Session) { $Session = if ($Here) { Split-Path -Leaf $Here } else { $Self } }
 $Session = $Session -replace '[^A-Za-z0-9._/-]', '-'
-$SshExe = (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-$ScpExe = (Get-Command scp -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-$SshOpts = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4')
+. "$Plugin/lib/pair/ssh.ps1"
+$SshExe = Get-SshTool 'ssh'
+$ScpExe = Get-SshTool 'scp'
+$SshFOpts = @(Get-SshConfigOpts)
+$SshOpts = $SshFOpts + @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4')
 $CacheDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } elseif ($env:XDG_CACHE_HOME) { Join-Path $env:XDG_CACHE_HOME 'agent-bridge' } else { Join-Path (Join-Path $HOME '.cache') 'agent-bridge' }
 function Test-IPv4([string]$a) { $a -match '^\d{1,3}(\.\d{1,3}){3}$' }
 function Test-IP([string]$a) { (Test-IPv4 $a) -or $a -match '^[0-9A-Fa-f]*:[0-9A-Fa-f:]+$' }
@@ -329,6 +331,12 @@ function Save-PeerRepo([string]$Path) {
     Say "found $Project on $Peer at $Path (kept in $UserCfg as peers.$Peer.repos.$Project)"
 }
 function Test-LocalMode { $env:AGENT_BRIDGE_TEST_LOCAL -eq '1' -and $script:P.Os -ne 'windows' }
+# The fake peer's bash: on Windows Git's, by its full path (.NET looks in System32 first, where bash.exe is WSL's)
+function Get-TestBash {
+    if ($env:AGENT_BRIDGE_TEST_BASH) { return $env:AGENT_BRIDGE_TEST_BASH }
+    if (-not $OnWindows) { return 'bash' }
+    @(Get-Command bash -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object Source | Where-Object { $_ -notmatch '\\(System32|WindowsApps)\\' })[0]
+}
 
 # Run a program with a wall-clock limit (0 = none). Its stdin is ours to write and then closed, so a child never
 # inherits this session's stdin. Code 124 means it was killed.
@@ -369,7 +377,7 @@ function Get-ConnOpts { if ($P.CurAddr) { @('-o', "HostName=$($P.CurAddr)") } el
 # the LAN (only when it announces the pinned host key), then the peer's "addresses"
 function Get-DiscoveredAddrs {
     if ($env:AGENT_BRIDGE_DISCOVERY -eq 'off' -or (Test-LocalMode)) { return @() }
-    $alias = (@(& $SshExe -G -- $P.Ssh 2>$null) | Where-Object { $_ -like 'hostkeyalias *' } | Select-Object -First 1) -replace '^hostkeyalias ', ''
+    $alias = (@(& $SshExe @SshFOpts -G -- $P.Ssh 2>$null) | Where-Object { $_ -like 'hostkeyalias *' } | Select-Object -First 1) -replace '^hostkeyalias ', ''
     if (-not $alias) { $alias = $P.Ssh }
     Say "looking for $Peer on the LAN (mDNS)..."
     $r = Invoke-Native (Get-Process -Id $PID).Path @('-NoProfile', '-File', "$Plugin/lib/pair/pair.ps1", 'lookup', $Peer, $alias) 15 -Capture
@@ -392,7 +400,7 @@ function Save-PeerAddr {
         $ip = $P.CurAddr
         if (-not $ip) {
             if ((Test-Path -LiteralPath $P.AddrCache) -and ((Get-Date) - (Get-Item -LiteralPath $P.AddrCache).LastWriteTime).TotalMinutes -lt 60) { return }
-            $hn = (@(& $SshExe -G @(Get-ConnOpts) -- $P.Ssh 2>$null) | Where-Object { $_ -like 'hostname *' } | Select-Object -First 1) -replace '^hostname ', ''
+            $hn = (@(& $SshExe @SshFOpts -G @(Get-ConnOpts) -- $P.Ssh 2>$null) | Where-Object { $_ -like 'hostname *' } | Select-Object -First 1) -replace '^hostname ', ''
             if (-not $hn) { return }
             $ip = Resolve-IPv4 $hn
         }
@@ -405,7 +413,7 @@ function Invoke-Ssh([string]$RemoteCmd, [string]$InputText, [int]$TimeoutSec = 9
     $attempt = 0
     while ($true) {
         [IO.File]::WriteAllText($log, '')
-        if (Test-LocalMode) { $r = Invoke-Native 'bash' @('-c', $RemoteCmd) $TimeoutSec $InputText -Capture:$Capture }
+        if (Test-LocalMode) { $r = Invoke-Native (Get-TestBash) @('-c', $RemoteCmd) $TimeoutSec $InputText -Capture:$Capture }
         else {
             if (-not $SshExe) { Stop-Usage 'no ssh on PATH (Windows: Settings > Optional features > OpenSSH Client)' }
             $r = Invoke-Native $SshExe ($SshOpts + @(Get-ConnOpts) + @('-E', $log, '--', $P.Ssh, $RemoteCmd)) $TimeoutSec $InputText -Capture:$Capture
@@ -1564,7 +1572,7 @@ try {
             $hn = $P.Ssh; $port = 22
             if (Test-LocalMode) { 'ok    test mode: the peer is this machine' }
             else {
-                $sshCfg = @(& $SshExe -G @(Get-ConnOpts) -- $P.Ssh 2>$null)
+                $sshCfg = @(& $SshExe @SshFOpts -G @(Get-ConnOpts) -- $P.Ssh 2>$null)
                 $hn = ($sshCfg | Where-Object { $_ -like 'hostname *' } | Select-Object -First 1) -replace '^hostname ', ''
                 $user = ($sshCfg | Where-Object { $_ -like 'user *' } | Select-Object -First 1) -replace '^user ', ''
                 $pl = ($sshCfg | Where-Object { $_ -like 'port *' } | Select-Object -First 1) -replace '^port ', ''; if ($pl) { $port = [int]$pl }

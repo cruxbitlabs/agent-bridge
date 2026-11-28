@@ -154,6 +154,7 @@ after it (`bridge-<self>-<job>`) and messages come `from` it, so:
 | `AGENT_BRIDGE_ADMIN_SECONDS` | How long a password dialog may stay open (default 180). |
 | `AGENT_BRIDGE_LOOKUP_SECONDS` | How long a LAN lookup listens (default 3-4). |
 | `AGENT_BRIDGE_USER`, `AGENT_BRIDGE_HOST_KEY`, `AGENT_BRIDGE_SSH_DIR` | The user name pairing announces, the SSH host key file, and the folder instead of `~/.ssh` (mostly for tests). |
+| `AGENT_BRIDGE_SSH_CONFIG` | An ssh config file the link uses instead of `~/.ssh/config` (`ssh -F`; mostly for tests). On Windows agent-bridge runs the Windows OpenSSH client, not Git's own `ssh` (which a PowerShell started from Git Bash finds first): the one that uses the Windows ssh-agent. |
 
 **The link**
 
@@ -170,5 +171,5 @@ The folders follow `XDG_CONFIG_HOME` (the config), `XDG_CACHE_HOME` (the cache: 
 `XDG_STATE_HOME` (the activity journal) and `XDG_DATA_HOME` (`install-cli`'s link) when they are set; the paths in
 these pages are the defaults.
 
-The tests use a few more (`AGENT_BRIDGE_TEST_LOCAL`, `AGENT_BRIDGE_TEST_LOAD`, `AGENT_BRIDGE_TEST_HOLD`,
-`AGENT_BRIDGE_TEST_LIVE_MDNS`, `AGENT_BRIDGE_SSHD_ETC`): see [Development](development.md).
+The tests use a few more (`AGENT_BRIDGE_TEST_LOCAL`, `AGENT_BRIDGE_TEST_BASH`, `AGENT_BRIDGE_TEST_LOAD`,
+`AGENT_BRIDGE_TEST_HOLD`, `AGENT_BRIDGE_TEST_LIVE_MDNS`, `AGENT_BRIDGE_SSHD_ETC`): see [Development](development.md).
