@@ -434,12 +434,16 @@ function Start-WithStdin([string]$Exe, [string[]]$ArgList, [string]$Text) {
     $p.StandardInput.Write($Text); $p.StandardInput.Close()
     $p
 }
+# A window needs a desktop: on Windows not session 0 (services, and SSH sessions run there) and not an SSH session
+function Test-Desktop { $IsWindows -and [Environment]::UserInteractive -and (Get-Process -Id $PID).SessionId -ne 0 -and -not $env:SSH_CONNECTION }
 function Show-CodeWindow([string]$PeerName, [string]$Code, [int]$Seconds) {
     if ($env:AGENT_BRIDGE_PAIR_NOTIFY -eq 'off') { return }
     $text = "This machine ($Self) shows code $Code for pairing with $PeerName. Type it into agent-bridge's dialog on $PeerName (not on this machine)."
     try {
         if ($IsWindows) {
-            $ps = "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('$($text -replace "'", "''")', 'agent-bridge pair')`n"
+            if (-not (Test-Desktop)) { return }
+            # (on top of the other windows: the hidden pairing worker opens it, which Windows would put behind them)
+            $ps = "Add-Type -AssemblyName System.Windows.Forms; [void][Windows.Forms.MessageBox]::Show('$($text -replace "'", "''")', 'agent-bridge pair', 'OK', 'Information', 'Button1', 'DefaultDesktopOnly')`n"
             $script:CodeProc = Start-WithStdin $Pwsh @('-NoProfile', '-NonInteractive', '-Command', '-') $ps
         } elseif (Get-Command osascript -ErrorAction SilentlyContinue) {
             [void](Start-WithStdin 'osascript' @('-') "display notification `"Code ${Code}: type it on $PeerName.`" with title `"agent-bridge pair`"`n")
@@ -462,6 +466,24 @@ function Get-WideNet([string]$PeerIps, [string]$From) {
     $n = ($first -replace '\.\d+$', '.0') + '/24'
     if (Test-LanCidr $n) { $n } else { '' }
 }
+# The owner's dialog on Windows: a window of its own process, on top, closed after "secs" like macOS' (so a dialog
+# nobody answers can't hold the pairing), with the whole-network choice as a box to tick. What it shows comes on stdin,
+# never as an argument; it prints "W|<code>" (the whole network) or "N|<code>", or nothing when cancelled.
+$WinOwnerDialog = @'
+$q = [Console]::In.ReadToEnd() | ConvertFrom-Json
+Add-Type -AssemblyName System.Windows.Forms
+[Windows.Forms.Application]::EnableVisualStyles()
+$f = [Windows.Forms.Form]@{ Text = 'agent-bridge pair'; TopMost = $true; StartPosition = 'CenterScreen'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false; ClientSize = [Drawing.Size]::new(520, 210) }
+$l = [Windows.Forms.Label]@{ Text = $q.msg; Location = [Drawing.Point]::new(12, 12); Size = [Drawing.Size]::new(496, 96) }
+$t = [Windows.Forms.TextBox]@{ Location = [Drawing.Point]::new(12, 112); Width = 140; MaxLength = 7 }
+$w = [Windows.Forms.CheckBox]@{ Text = $q.ask; Location = [Drawing.Point]::new(12, 142); Size = [Drawing.Size]::new(496, 24); Visible = [bool]$q.ask }
+$ok = [Windows.Forms.Button]@{ Text = 'Pair'; Location = [Drawing.Point]::new(352, 176); DialogResult = 'OK' }
+$no = [Windows.Forms.Button]@{ Text = 'Cancel'; Location = [Drawing.Point]::new(434, 176); DialogResult = 'Cancel' }
+$f.Controls.AddRange(@($l, $t, $w, $ok, $no)); $f.AcceptButton = $ok; $f.CancelButton = $no
+$tm = [Windows.Forms.Timer]@{ Interval = [Math]::Max(1, [int]$q.secs) * 1000 }; $tm.add_Tick({ $tm.Stop(); $f.DialogResult = 'Cancel'; $f.Close() }); $tm.Start()
+$f.add_Shown({ $f.Activate(); [void]$t.Focus() })
+if ($f.ShowDialog() -eq 'OK') { "$(if ($w.Checked) { 'W' } else { 'N' })|$($t.Text)" }
+'@
 function Read-OwnerCode {
     $t = Get-StateText
     $kv = { param($k) if ($t -match "(?m)^$k=(.*)$") { $Matches[1].Trim() } else { '' } }
@@ -478,9 +500,14 @@ function Read-OwnerCode {
         [Console]::Error.WriteLine($msg); $c = Read-Host 'Code'
         if ($net -and (Read-Host "Let $peerName in from $from only (Enter), or from all of $net (w)?") -ceq 'w') { $script:Wide = '1' }
     } elseif ($IsWindows) {
+        if (-not (Test-Desktop)) { return $null }
         try {
-            Add-Type -AssemblyName Microsoft.VisualBasic; $c = [Microsoft.VisualBasic.Interaction]::InputBox($msg, 'agent-bridge pair', '')
-            if ($c -and $net -and [Microsoft.VisualBasic.Interaction]::MsgBox("Let $peerName in from all of $net (its network) instead of $from only?", 'YesNo,Question,DefaultButton2', 'agent-bridge pair') -eq 'Yes') { $script:Wide = '1' }
+            $secs = 240; $ask = if ($net) { "Let $peerName in from all of $net (its network), not only $from" } else { '' }
+            $p = Start-WithStdin $Pwsh @('-NoProfile', '-NonInteractive', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($WinOwnerDialog))) (@{ msg = $msg; ask = $ask; secs = $secs } | ConvertTo-Json -Compress)
+            if (-not $p.WaitForExit(($secs + 15) * 1000)) { try { $p.Kill($true) } catch { }; return '' }
+            $out = $p.StandardOutput.ReadToEnd().Trim()
+            if (-not $out.Contains('|')) { return '' }
+            $wf, $c = $out -split '\|', 2; if ($wf -ceq 'W') { $script:Wide = '1' }
         } catch { return $null }
     } elseif (Get-Command osascript -ErrorAction SilentlyContinue) {
         $out = & osascript -e 'on run argv' -e 'if item 2 of argv is "" then' -e 'set b to {"Cancel", "Pair"}' -e 'else' `
