@@ -41,6 +41,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $MdnsIP = [Net.IPAddress]::Parse('224.0.0.251')
 $MdnsEP = [Net.IPEndPoint]::new($MdnsIP, 5353)
+# The LAN's interfaces, by one address each: mDNS joins the group and speaks on each of them, never on the route
+# Windows would pick (a VPN or WSL adapter often has the lowest metric), and each one's A record holds its own address
+. (Join-Path $PSScriptRoot 'lan.ps1')
+$LanAddrs = @(Get-LanAddrs | ForEach-Object { $_.Addr })
 
 function Get-Labels([string]$Name) { @($Name.TrimEnd('.') -split '\.' | Where-Object { $_ -ne '' }) }
 function Add-Name([Collections.Generic.List[byte]]$Buf, [string[]]$Labels) {
@@ -116,11 +120,27 @@ function New-Socket([int]$BindPort) {
         try { $s.ExclusiveAddressUse = $false } catch { }
     }
     $s.Client.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Any, $BindPort))
-    if ($BindPort) { $s.JoinMulticastGroup($MdnsIP); $s.MulticastLoopback = $true }
+    if ($BindPort) {
+        $joined = 0
+        foreach ($a in $LanAddrs) { try { $s.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::IP, [Net.Sockets.SocketOptionName]::AddMembership, [Net.Sockets.MulticastOption]::new($MdnsIP, [Net.IPAddress]::Parse($a))); $joined++ } catch { } }
+        if (-not $joined) { $s.JoinMulticastGroup($MdnsIP) }
+        $s.MulticastLoopback = $true
+    }
     # Windows reports an ICMP "port unreachable" for an earlier unicast reply as a reset on the next Receive: turn that off
     if ($IsWindows) { try { [void]$s.Client.IOControl(-1744830452, [byte[]](0, 0, 0, 0), $null) } catch { } }   # SIO_UDP_CONNRESET
     $s.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::IP, [Net.Sockets.SocketOptionName]::MulticastTimeToLive, 255)
     $s
+}
+# Send to the group on each LAN interface: & $Make <that interface's address> makes the packet (no LAN interface: once,
+# the way the system routes it, with every address)
+function Send-Each($Sock, [scriptblock]$Make) {
+    if (-not $LanAddrs.Count) { $sePkt = & $Make ''; [void]$Sock.Send($sePkt, $sePkt.Length, $MdnsEP); return }
+    foreach ($a in $LanAddrs) {
+        try {
+            $Sock.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::IP, [Net.Sockets.SocketOptionName]::MulticastInterface, [BitConverter]::ToInt32([Net.IPAddress]::Parse($a).GetAddressBytes(), 0))
+            $sePkt = & $Make $a; [void]$Sock.Send($sePkt, $sePkt.Length, $MdnsEP)
+        } catch { }
+    }
 }
 function Get-MyIPv4 {
     @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
@@ -156,8 +176,8 @@ if ($Announce) {
     $strings = @($Txt -split '\|' | Where-Object { $_ })
     $ttl = [Math]::Max(10, 2 * $Interval)
 
-    function New-Answer([int]$Ttl, [int]$Id = 0, $Question = $null) {
-        $ips = Get-MyIPv4
+    function New-Answer([int]$Ttl, [int]$Id = 0, $Question = $null, [string[]]$Ips = @()) {
+        $ips = @($Ips | Where-Object { $_ }); if (-not $ips) { $ips = if ($LanAddrs.Count) { $LanAddrs } else { Get-MyIPv4 } }
         $b = [Collections.Generic.List[byte]]::new()
         Add-U16 $b $Id; Add-U16 $b 0x8400; Add-U16 $b $(if ($Question) { 1 } else { 0 }); Add-U16 $b (3 + $ips.Count); Add-U16 $b 0; Add-U16 $b 0
         if ($Question) { Add-Name $b (Get-Labels $Question.Name); Add-U16 $b $Question.Type; Add-U16 $b 1 }
@@ -182,7 +202,7 @@ if ($Announce) {
         while ([DateTime]::UtcNow -lt $deadline) {
             $now = [DateTime]::UtcNow
             if ($now -ge $next) {
-                & $send (New-Answer $ttl) $MdnsEP
+                Send-Each $out { param($a) New-Answer $ttl -Ips $a }
                 $sent++
                 $next = if ($sent -eq 1) { $now.AddSeconds(1) } elseif ($sent -eq 2) { $now.AddSeconds(2) } else { $now.AddSeconds($Interval) }
             }
@@ -199,13 +219,13 @@ if ($Announce) {
                         if (-not (Test-SameNet $ep.Address)) { break }
                         & $send (New-Answer ([Math]::Min($ttl, 10)) $q.Id $qq) $ep
                     }
-                    else { & $send (New-Answer $ttl) $MdnsEP }
+                    else { Send-Each $out { param($a) New-Answer $ttl -Ips $a } }
                     break
                 }
             } elseif (-not $mc) { Start-Sleep -Milliseconds 250 }
         }
     } finally {
-        try { & $send (New-Answer 0) $MdnsEP } catch { }   # goodbye
+        try { Send-Each $out { param($a) New-Answer 0 -Ips $a } } catch { }   # goodbye
         $out.Dispose(); if ($mc -and $mc -ne $out) { $mc.Dispose() }
     }
     exit 0
@@ -258,8 +278,9 @@ if ($Browse) {
         Add-U16 $b ($rnd.Next(1, 65535)); Add-U16 $b 0; Add-U16 $b 1; Add-U16 $b 0; Add-U16 $b 0; Add-U16 $b 0
         Add-Name $b $Labels; Add-U16 $b $QType; Add-U16 $b 1
         $p = $b.ToArray()
-        [void]$uc.Send($p, $p.Length, $MdnsEP)                   # legacy unicast: answers come to $uc
-        if ($mc) { [void]$mc.Send($p, $p.Length, $MdnsEP) }       # a full mDNS query: answers are multicast
+        $one = { param($a) $p }.GetNewClosure()
+        Send-Each $uc $one                   # legacy unicast: answers come to $uc
+        if ($mc) { Send-Each $mc $one }      # a full mDNS query: answers are multicast
     }
     $next = [DateTime]::UtcNow; $asked = 0
     try {

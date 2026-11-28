@@ -61,22 +61,12 @@ $MyOs = if ($IsWindows) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'linu
 $MyUser = if ($env:AGENT_BRIDGE_USER) { $env:AGENT_BRIDGE_USER } elseif ($env:USERNAME) { $env:USERNAME } else { $env:USER }
 $MyHost = if ($env:DS_HOST) { $env:DS_HOST } else { (([Net.Dns]::GetHostName() -split '\.')[0]) + '.local' }
 $HostKeyFile = if ($env:AGENT_BRIDGE_HOST_KEY) { $env:AGENT_BRIDGE_HOST_KEY } elseif ($IsWindows) { Join-Path $env:ProgramData 'ssh/ssh_host_ed25519_key.pub' } else { '/etc/ssh/ssh_host_ed25519_key.pub' }
-# Interfaces that aren't the LAN, whose addresses a peer would be let in from for nothing: VPN tunnels, container and VM
-# networks (on Windows by the adapter's type and driver description, which the owner can't rename; elsewhere by name).
-# A peer reached over a VPN: AGENT_BRIDGE_MY_IPS, or pair --network on the other side.
-$NotLanName = '^(lo|utun|tun|tap|wg|ipsec|ppp|gif|stf|awdl|llw|anpi|bridge[1-9][0-9][0-9]|docker|br-|veth|virbr|vmnet|vboxnet|vnic|cni|flannel|cali|kube|lxc|lxd|incus|podman|tailscale|zt)'
-$NotLanDesc = 'Hyper-V|VirtualBox|VMware|Docker|WSL|TAP-|WireGuard|Wintun|Tailscale|ZeroTier|OpenVPN|Npcap|Cisco AnyConnect|Fortinet|Pulse Secure'
-function Test-LanInterface($n) {
-    if ($n.NetworkInterfaceType -in 'Loopback', 'Tunnel', 'Ppp') { return $false }
-    if ($IsWindows) { $n.Description -notmatch $NotLanDesc -and $n.Name -notlike 'vEthernet*' } else { $n.Name -notmatch $NotLanName }
-}
+# This machine's LAN interfaces (lib/discovery/lan.ps1: not VPN tunnels, container or VM networks). A peer reached over
+# a VPN: AGENT_BRIDGE_MY_IPS, or pair --network on the other side.
+. (Join-Path $Root 'lib/discovery/lan.ps1')
 function Get-MyIPs {
     if ($env:AGENT_BRIDGE_MY_IPS) { return $env:AGENT_BRIDGE_MY_IPS }
-    $up = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' })
-    $lan = @($up | Where-Object { Test-LanInterface $_ }); if (-not $lan) { $lan = $up }   # nothing but those: better them than none
-    (@($lan |
-            ForEach-Object { $_.GetIPProperties().UnicastAddresses } | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } |
-            ForEach-Object { $_.Address.ToString() } | Where-Object { $_ -notlike '127.*' -and $_ -notlike '169.254.*' } | Select-Object -Unique |
+    (@(Get-LanAddrs | ForEach-Object { $_.Addr } |
             Sort-Object { if ($_ -match '^(192\.168|10)\.') { 0 } elseif ($_ -match '^172\.(1[7-9]|2\d|3[01])\.') { 2 } else { 1 } })) -join ',' | ForEach-Object {
         $out = ''; foreach ($a in ($_ -split ',')) { if (($out.Length + $a.Length + 1) -gt 200) { break }; $out = if ($out) { "$out,$a" } else { $a } }; $out }   # fits one TXT entry
 }
