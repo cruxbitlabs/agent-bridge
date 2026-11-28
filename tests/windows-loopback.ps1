@@ -117,6 +117,11 @@ try {
     [IO.File]::WriteAllText("$d\a-real.json", '{"self":"alpha","peers":{"beta":{"ssh":"lb-real","os":"windows","repo":"' + "$dd/peer" + '"}}}')
     [IO.File]::WriteAllText("$d\a-mo.json", '{"self":"alpha","peers":{"beta":{"ssh":"lb-mo","os":"windows"}}}')
 
+    if ($bash) {   # an agent in Git Bash names a local file /tmp/...: the client gets it as typed, and must find it
+        $o = & $bash -c "printf 'LF:10\nLH:9\n' > /tmp/ab-lb-$PID.lcov && cd '$dd/here' && AGENT_BRIDGE_CONFIG='$dd/a.json' '$r/bin/agent-bridge' guard lbcov --lcov /tmp/ab-lb-$PID.lcov; c=`$?; rm -f /tmp/ab-lb-$PID.lcov; exit `$c" 2>&1
+        $script:rc = $LASTEXITCODE; Test-Rc 'from Git Bash, a /tmp path to a local file (guard --lcov) is found' 0 $o
+    }
+
     # 4. The Windows peer side, over the test's sshd (and the machine's own, set up above, with -WithSetup)
     $passes = @(@{ L = 'loopback'; Cfg = "$d\a.json" }) + @(if ($WithSetup) { @{ L = 'port 22'; Cfg = "$d\a-real.json" } })
     Push-Location "$d\here"

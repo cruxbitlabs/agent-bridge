@@ -108,6 +108,11 @@ function Get-MyIPs {
     try { @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object IPAddress) -join ',' }
     catch { try { (@([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | ForEach-Object { $_.GetIPProperties().UnicastAddresses } | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' -and -not [Net.IPAddress]::IsLoopback($_.Address) -and -not $_.Address.ToString().StartsWith('169.254.') } | ForEach-Object { $_.Address.ToString() })) -join ',' } catch { '?' } }
 }
+# A POSIX path from Git Bash (/tmp/x, /c/x, ~ already expanded by bash) as Windows reads it; anything else as it is
+function ConvertFrom-MsysPath([string]$p) {
+    if ($p -notmatch '^/' -or -not (Get-Command cygpath -CommandType Application -ErrorAction SilentlyContinue)) { return $p }
+    $w = "$(& cygpath -w -- $p 2>$null)"; if ($LASTEXITCODE -eq 0 -and $w) { $w } else { $p }
+}
 function Get-SortedKeys($Map) { $k = [string[]]@($Map.Keys); [Array]::Sort($k, [StringComparer]::Ordinal); $k }   # (as jq's keys)
 function Get-KV([string]$Key, [string]$Text) { foreach ($l in ($Text -split "`n")) { $l = $l.TrimEnd("`r"); if ($l.StartsWith("$Key=")) { return $l.Substring($Key.Length + 1) } }; '' }
 # What another machine answers, or a file holds, is data: only a plain number is ever used as one
@@ -131,7 +136,7 @@ if ($Command -in '', 'help', '-h', '--help') { Get-Help $PSCommandPath -Detailed
 if ($Command -in 'version', '--version') { "agent-bridge $AbVersion"; exit 0 }
 if ($Command -eq 'is-job') {
     if ($args.Count -lt 2) { Say 'is-job <path>'; exit 2 }
-    $gd = "$(git -C ([string]$args[1]) rev-parse --absolute-git-dir 2>$null)"
+    $gd = "$(git -C $(if ($env:MSYSTEM) { ConvertFrom-MsysPath ([string]$args[1]) } else { [string]$args[1] }) rev-parse --absolute-git-dir 2>$null)"
     if ($LASTEXITCODE -or -not $gd -or -not (Test-Path -LiteralPath "$gd/agent-bridge-job")) { exit 1 }
     ((Get-Content -LiteralPath "$gd/agent-bridge-job") -join ' '); exit 0
 }
@@ -1336,6 +1341,13 @@ try {
         elseif ($a -eq '--') { $Pos += @($ArgList[($i + 1)..($ArgList.Count - 1)] | ForEach-Object { [string]$_ }); break }
         elseif ($a -match '^--?[A-Za-z]' -and $a -notmatch '\s') { Stop-Usage "unknown option $a (agent-bridge help)" }
         else { $Pos += $a }
+    }
+    # From Git Bash, bin/agent-bridge hands every argument over as typed (a job's command or a path on the peer must stay
+    # as it is), so a file here given as /tmp/x or /c/x is turned into its Windows path now: the options that name one
+    if ($env:MSYSTEM -and $OnWindows) {
+        foreach ($k in 'f', 'lcov', 'bodyfile', 'out') { if ($Opt[$k]) { $Opt[$k] = ConvertFrom-MsysPath $Opt[$k] } }
+        $Opt.attach = @($Opt.attach | ForEach-Object { ConvertFrom-MsysPath $_ })
+        if ($Command -eq 'get' -and $Pos.Count -gt 2) { $Pos[2] = ConvertFrom-MsysPath $Pos[2] }
     }
     foreach ($k in 'n', 'timeout', 'interval', 'staledays') { if ([string]$Opt[$k] -notmatch '^\d+$') { Stop-Usage "--$k takes a number" }; $Opt[$k] = [int]$Opt[$k] }
     if ($Opt.interval -lt 2) { Stop-Usage '--interval takes seconds (2 or more)' }
