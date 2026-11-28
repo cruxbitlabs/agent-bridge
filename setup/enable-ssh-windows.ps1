@@ -64,11 +64,14 @@ $keyTag = if ($PubKey) { (($PubKey -split ' ', 3) + '')[2] } else { '' }   # "ag
 #    first starts with its default settings (passwords on), and a failure below stops it again.
 $svc = Get-Service sshd -ErrorAction SilentlyContinue
 $fresh = -not $svc; $wasRunning = $svc -and $svc.Status -eq 'Running'; $startType = if ($svc) { $svc.StartType } else { 'Manual' }
-$cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*'
-if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name $cap.Name | Out-Null }
-if ($fresh) { Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule }
+if ($fresh) {   # (an installed server, from Windows' optional features or the MSI, is used as it is: no slow, online lookup)
+    $cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*'
+    if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name $cap.Name | Out-Null }
+    Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+}
 try {
-Set-Service sshd -StartupType Automatic
+# Started at boot on a server this run installs (or one that was disabled); an existing one keeps the owner's choice
+if ($fresh -or $startType -eq 'Disabled') { Set-Service sshd -StartupType Automatic }
 Start-Service sshd   # creates the default sshd_config on first start
 # The host key's public half is public (every client sees it): let this machine's users read it, so pairing can
 # announce it without an elevated shell. The private keys stay as the installer set them.
@@ -103,13 +106,17 @@ LoginGraceTime 30
 $end
 
 "@
-# A copy first; the new config goes live only if sshd accepts it, otherwise the copy comes back
+# A copy first; the new config goes live only if sshd accepts it, otherwise the copy comes back. The one from before
+# agent-bridge ever changed it stays too (.agent-bridge-orig).
 $backup = "$cfg.agent-bridge-prev"
+if (-not (Test-Path -LiteralPath "$cfg.agent-bridge-orig")) { Copy-Item -LiteralPath $cfg -Destination "$cfg.agent-bridge-orig" }
 Copy-Item -LiteralPath $cfg -Destination $backup -Force
 Set-Content -Path $cfg -Value ($block + $text) -Encoding utf8NoBOM -NoNewline
-$sshdExe = (Get-Command sshd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+# Checked by the sshd the service runs (a machine may have more than one OpenSSH: the first on PATH may be another)
+$sshdExe = ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\sshd' -ErrorAction SilentlyContinue).ImagePath -replace '^"([^"]+)".*$', '$1')
+if (-not $sshdExe -or -not (Test-Path -LiteralPath $sshdExe)) { $sshdExe = (Get-Command sshd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
 if (-not $sshdExe) { $sshdExe = "$env:WINDIR\System32\OpenSSH\sshd.exe" }
-$check = & $sshdExe -t 2>&1
+$check = & $sshdExe -t -f $cfg 2>&1
 if ($LASTEXITCODE) {
     Copy-Item -LiteralPath $backup -Destination $cfg -Force
     throw "sshd rejected the new configuration, so the previous one is back: $($check -join ' ')"
@@ -142,6 +149,7 @@ if ($isAdmin) {
 
 # 4. Firewall: the SSH port from the source addresses only. The installer's own rule allows any address: turn it off.
 #    The rule is changed in place, so no moment passes without it (or with it admitting more).
+$instOn = [string](Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue).Enabled -eq 'True'
 Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
 $remote = @($SourceIPs)
 $old = Get-NetFirewallRule -Name 'agent-bridge-ssh' -ErrorAction SilentlyContinue
@@ -162,6 +170,12 @@ if ($pw) {
     New-NetFirewallRule -Name 'agent-bridge-mdns' -DisplayName 'mDNS for agent-bridge (local subnet)' -Direction Inbound -Protocol UDP -LocalPort 5353 `
         -RemoteAddress LocalSubnet -Program $pw -Action Allow -Profile Private, Domain | Out-Null
 }
+# Other enabled rules that let the SSH port (or sshd itself) in still do, whatever this one admits: the owner hears of them
+# (all filters at once: this script runs elevated, where that is allowed and takes a second; rule by rule takes half a minute)
+$alsoOpen = @(@(Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | Where-Object { "$($_.Protocol)" -eq 'TCP' -and @($_.LocalPort) -contains "$Port" } | Get-NetFirewallRule -ErrorAction SilentlyContinue) +
+    @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*\sshd.exe' } | Get-NetFirewallRule -ErrorAction SilentlyContinue) |
+    Where-Object { "$($_.Enabled)" -eq 'True' -and "$($_.Direction)" -eq 'Inbound' -and "$($_.Action)" -eq 'Allow' -and $_.Name -ne 'agent-bridge-ssh' } | Sort-Object Name -Unique |
+    ForEach-Object { "'$($_.DisplayName)' (from $((@(($_ | Get-NetFirewallAddressFilter).RemoteAddress)) -join ', '))" })
 
 # 5. PowerShell 7 as the SSH shell (agent-bridge sends PowerShell)
 $pwsh = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
@@ -182,6 +196,8 @@ Write-Host ("ADDRESSES: " + ((Get-NetIPAddress -AddressFamily IPv4 | Where-Objec
 Write-Host "PORT: $Port"
 if ($PubKey) { Write-Host "KEY: allowed from $($SourceIPs -join ', ') in $keys$(if ($replaced -gt 0) { " (replaced the key's old line)" })" }
 Write-Host $(if ($remote) { "FIREWALL: port $Port from $($remote -join ', ') (Private and Domain networks; a network marked Public stays closed)" } else { "FIREWALL: port $Port admits nobody yet (agent-bridge pair adds each peer's addresses)" })
+if ($instOn) { Write-Host "FIREWALL: turned off the OpenSSH installer's rule, which let port $Port in from any address" }
+foreach ($o in $alsoOpen) { Write-Warning "another firewall rule still lets SSH in: $o. agent-bridge's rule doesn't limit it: turn it off (wf.msc) if only the listed addresses should reach this machine." }
 Write-Host "HOST KEY:"
 ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub"
 Write-Host "sshd: $((Get-Service sshd).Status), default shell: $(if ($pwsh) { $pwsh } else { 'unchanged' })"
