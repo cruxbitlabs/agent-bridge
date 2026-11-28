@@ -3,60 +3,180 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-  The Windows peer side over a real sshd on the loopback: setup/enable-ssh-windows.ps1, lib/peer/windows.ps1 and the
-  job runner, driven by the PowerShell client. For a machine that may be changed, such as a CI runner: it installs and
-  configures the OpenSSH server, lets a key of its own in from 127.0.0.1, and adds a Host to this user's ssh config.
-  It refuses to run anywhere else unless you pass -ThisMachineMayBeChanged.
+  Windows end to end: the launchers, and the Windows peer side (lib/peer/windows.ps1, serve.ps1, the job runner) over
+  a real sshd on the loopback, driven by the PowerShell client: what tests/smoke.sh section 13 does on macOS and Linux.
+
+.DESCRIPTION
+  It changes nothing on the machine. The sshd is one of its own, run as this user (the machine's sshd.exe, not its
+  service) on a free 127.0.0.1 port, with its own host key, keys and config; the client uses an ssh config of its own
+  (AGENT_BRIDGE_SSH_CONFIG), and both sides keep their files (LOCALAPPDATA, USERPROFILE) in the test's folder, which
+  goes at the end (-Keep keeps it). It needs PowerShell 7 as the machine's SSH shell (DefaultShell), as agent-bridge
+  does.
+
+  -WithSetup first runs setup/enable-ssh-windows.ps1 against the machine's real SSH server (the test's key from
+  127.0.0.1, a firewall rule, PowerShell 7 as the SSH shell), then runs the same tests through it on port 22 as well.
+  That changes the machine, so it runs only on a GitHub Actions runner, or with -ThisMachineMayBeChanged.
 #>
-param([switch]$ThisMachineMayBeChanged)
+param([switch]$WithSetup, [switch]$ThisMachineMayBeChanged, [switch]$Keep)
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'This runs on Windows only (tests/smoke.sh section 13 does the same on macOS and Linux).' }
-if (-not $env:CI -and -not $ThisMachineMayBeChanged) { throw 'This changes the machine''s SSH server: run it on a CI runner, or pass -ThisMachineMayBeChanged.' }
+if ($WithSetup -and -not ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_TEMP) -and -not $ThisMachineMayBeChanged) {
+    throw '-WithSetup changes the machine''s SSH server: run it on a CI runner, or add -ThisMachineMayBeChanged.'
+}
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)   # (what the client prints is UTF-8)
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$d = Join-Path $(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }) ("ab-lb-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-[void](New-Item -ItemType Directory -Force $d)
-$pass = 0; $fail = 0
+$r = $root -replace '\\', '/'
+. "$root/lib/pair/ssh.ps1"
+$d = Join-Path $(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }) ('ab-lb-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+[void](New-Item -ItemType Directory -Force $d); $dd = $d -replace '\\', '/'
+$pw = (Get-Process -Id $PID).Path
+$realAb = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'agent-bridge'; $t0 = Get-Date   # (this user's own: never written to)
+$pass = 0; $fail = 0; $sshd = $null
 function Ok([string]$m) { $script:pass++; "ok    $m" }
 function Bad([string]$m, $out) { $script:fail++; "FAIL  $m"; if ($out) { @($out) | Select-Object -Last 12 | ForEach-Object { "      $_" } } }
-function AB { $o = & pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" @args 2>&1; $script:rc = $LASTEXITCODE; @($o | ForEach-Object { "$_" }) }
-
-# 1. A key of the test's own, and the machine's SSH server set up by the project's own script
-& ssh-keygen -q -t ed25519 -N '""' -f "$d\id" -C lb-win
-if (-not (Test-Path "$d\id.pub")) { throw 'ssh-keygen made no key' }
-$pub = ((Get-Content "$d\id.pub" -Raw).Trim() -split ' ')[0..1] -join ' '
-& pwsh -NoProfile -ExecutionPolicy Bypass -File "$root/setup/enable-ssh-windows.ps1" -SourceIPs 127.0.0.1 -PubKey "$pub agent-bridge alpha to beta" -User $env:USERNAME
-if ($LASTEXITCODE) { Bad "setup/enable-ssh-windows.ps1 exits 0 (it exited $LASTEXITCODE)" } else { Ok 'setup/enable-ssh-windows.ps1 sets the server up and lets the key in' }
-
-# 2. This user's ssh config: one Host for the loopback, its host key pinned
-$sshDir = Join-Path $HOME '.ssh'; [void](New-Item -ItemType Directory -Force $sshDir)
-$scan = @(& ssh-keyscan -t ed25519 127.0.0.1 2>$null | Where-Object { $_ -match ' ssh-ed25519 ' })
-if (-not $scan.Count) { Bad 'the server answers on 127.0.0.1:22 (ssh-keyscan got nothing)' }
-[IO.File]::AppendAllText((Join-Path $sshDir 'known_hosts'), (($scan -join "`n") + "`n"))
-[IO.File]::AppendAllText((Join-Path $sshDir 'config'), "`nHost lb-win`n  HostName 127.0.0.1`n  User $($env:USERNAME)`n  IdentityFile $($d -replace '\\', '/')/id`n  IdentitiesOnly yes`n  StrictHostKeyChecking yes`n")
-$who = "$(& ssh -o BatchMode=yes lb-win 'Write-Output over-ssh' 2>&1)"
-if ($who -match 'over-ssh') { Ok 'the key logs in from the loopback, into PowerShell 7' } else { Bad 'ssh lb-win runs a PowerShell command' $who }
-
-# 3. A project with a clone for each side, and the client's config
-$dd = $d -replace '\\', '/'
-git init -q --bare "$dd/o.git"; git clone -q "$dd/o.git" "$dd/here" 2>$null
-git -C "$dd/here" -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m 'one windows loopback'; git -C "$dd/here" push -q origin HEAD:main
-git clone -q -b main "$dd/o.git" "$dd/peer" 2>$null
-[IO.File]::WriteAllText("$d\a.json", (@{ self = 'alpha'; peers = @{ beta = @{ ssh = 'lb-win'; os = 'windows'; repo = "$dd/peer" } } } | ConvertTo-Json -Depth 5))
-$env:AGENT_BRIDGE_CONFIG = "$d\a.json"; $env:AGENT_BRIDGE_SESSION = 'lead'; $env:AGENT_BRIDGE_DISCOVERY = 'off'
-Push-Location "$d\here"
-try {
-    $o = AB beta ping; if ("$o" -match 'beta up ') { Ok 'ping: the Windows peer side answers' } else { Bad 'ping' $o }
-    $o = AB beta run -c 'Write-Output "hello over ssh"'; if ("$o" -match 'hello over ssh') { Ok 'run over ssh' } else { Bad 'run' $o }
-    $o = AB beta sync lbw; if ("$o" -match 'worktree ') { Ok 'sync sends a bundle and makes the job worktree' } else { Bad 'sync' $o }
-    $o = AB beta job lbw -c 'Write-Output a' -c 'exit 7'; if ($rc -eq 7) { Ok "a job's exit code comes back (the Windows runner)" } else { Bad "job exit code (got $rc, wanted 7)" $o }
-    $o = AB beta ls; if ("$o" -match 'job=lbw') { Ok 'ls shows the job' } else { Bad 'ls' $o }
-    $o = AB beta msg any --request 'over a real link to Windows'; $id = @($o | Where-Object { $_ -match '^\d{8}T\d{6}-' })[0]
-    if ($id -and (Test-Path "$d\peer\.git\agent-bridge-mail\inbox\$id.json")) { Ok "a message is delivered into the clone's mailbox" } else { Bad 'msg' $o }
-    $o = AB beta msg any 'for the machine' --machine; $id = @($o | Where-Object { $_ -match '^\d{8}T\d{6}-' })[0]
-    if ($id -and (Test-Path (Join-Path $env:LOCALAPPDATA "agent-bridge\mail\inbox\$id.json"))) { Ok "and one into the machine's own mailbox" } else { Bad 'msg --machine' $o }
-    $o = AB beta doctor; "--- doctor (shown, not judged)"; @($o) | Select-Object -Last 25 | ForEach-Object { "      $_" }
-    $o = AB beta done lbw --force; if ($rc -eq 0) { Ok 'done removes the job' } else { Bad 'done' $o }
+function Skip([string]$m) { "skip  $m" }
+function Test-Out([string]$m, [string]$Want, $Out) { if ((@($Out) -join "`n").Contains($Want)) { Ok $m } else { Bad "$m (wanted '$Want')" $Out } }
+function Test-Rc([string]$m, [int]$Want, $Out) { if ($script:rc -eq $Want) { Ok $m } else { Bad "$m (exit $($script:rc), wanted $Want)" $Out } }
+function AB { $o = & $pw -NoProfile -File "$root/bin/agent-bridge.ps1" @args 2>&1; $script:rc = $LASTEXITCODE; @($o | ForEach-Object { "$_" }) }
+function Read-Shared([string]$f) {   # a file another process is writing (Windows won't let Get-Content share it)
+    try { $s = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite'); try { [IO.StreamReader]::new($s).ReadToEnd() } finally { $s.Dispose() } } catch { '' }
 }
-finally { Pop-Location }
+function Protect-Key([string]$f) {   # sshd and ssh refuse a key that others can read
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $o = icacls $f /inheritance:r /grant:r "*${sid}:F" '*S-1-5-18:F' 2>&1; if ($LASTEXITCODE) { throw "icacls $f`: $o" }
+}
+
+# Both sides keep their files in here; the client reads its ssh config from here
+$env:AGENT_BRIDGE_DISCOVERY = 'off'; $env:AGENT_BRIDGE_SESSION = 'lead'
+$env:LOCALAPPDATA = "$d\a-local"; $env:USERPROFILE = "$d\a-home"; $env:AGENT_BRIDGE_SSH_CONFIG = "$d\ssh_config"
+foreach ($x in 'a-local', 'a-home', 'b-local', 'b-home') { [void](New-Item -ItemType Directory -Force "$d\$x") }
+$keygen = Get-SshTool 'ssh-keygen'; $ssh = Get-SshTool 'ssh'
+"ssh: $ssh"
+
+try {
+    # 1. The launchers: bin/agent-bridge from Git Bash (what Claude Code's hooks run, with a Windows path), and the .cmd
+    $bash = @(Get-Command bash -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object Source | Where-Object { $_ -notmatch '\\(System32|WindowsApps)\\' })[0]
+    $ver = (AB version) -join ''
+    if ($bash) {
+        $o = & $bash -c "`"$root\bin/agent-bridge`" version" 2>&1; Test-Out 'bin/agent-bridge from Git Bash, the plugin given as a Windows path (as hooks.json gets it)' $ver $o
+        [IO.File]::WriteAllText("$d\a.json", '{"self":"alpha","peers":{"beta":{"ssh":"lb-full","os":"windows","repo":"' + "$dd/peer" + '"}}}')
+        $env:AGENT_BRIDGE_CONFIG = "$d\a.json"
+        $o = '{"session_id":"lb-1","cwd":"' + $dd + '","prompt":"caf' + [char]0xe9 + ' ' + [char]0x4e2d + '"}' | & $bash -c "`"$root\bin/agent-bridge`" hook prompt --agent claude" 2>&1
+        $sf = "$d\a-local\agent-bridge\activity\sessions\claude-lb-1.json"
+        $got = if (Test-Path -LiteralPath $sf) { ([IO.File]::ReadAllText($sf) | ConvertFrom-Json).prompt } else { '(no session file)' }
+        if ($got -ceq "caf$([char]0xe9) $([char]0x4e2d)") { Ok 'a hook payload passes through Git Bash to the journal, non-ASCII text intact' } else { Bad "hook payload through Git Bash: got [$got]" $o }
+    } else { Skip 'bin/agent-bridge from Git Bash (no Git Bash here)' }
+    $o = & cmd /d /c "`"$root\bin\agent-bridge.cmd`" version" 2>&1; $rc = $LASTEXITCODE; Test-Out 'bin\agent-bridge.cmd runs the PowerShell client' $ver $o
+    $o = & cmd /d /c "`"$root\bin\agent-bridge.cmd`" nosuch status" 2>&1; $rc = $LASTEXITCODE; Test-Rc 'and passes its exit code back (2: an unknown peer)' 2 $o
+
+    # 2. Keys, an sshd of the test's own, and the client's ssh config
+    $shell = (Get-ItemProperty HKLM:\SOFTWARE\OpenSSH -ErrorAction SilentlyContinue).DefaultShell
+    if ($WithSetup) {
+        $pub0 = $null   # (made below, with the others)
+    } elseif ($shell -notmatch 'pwsh(\.exe)?$') {
+        Skip "the peer side over ssh: this machine's SSH shell isn't PowerShell 7 (DefaultShell: $(if ($shell) { $shell } else { 'cmd.exe' })); setup/enable-ssh-windows.ps1 sets it"
+        return
+    }
+    foreach ($k in 'hostkey', 'id', 'id-mo') { & $keygen -q -t ed25519 -N '' -f "$d\$k" -C "lb-$k"; if (-not (Test-Path "$d\$k.pub")) { throw "ssh-keygen made no $k" }; Protect-Key "$d\$k" }
+    $pub = ((Get-Content "$d\id.pub" -Raw).Trim() -split ' ')[0..1] -join ' '
+    $pubMo = ((Get-Content "$d\id-mo.pub" -Raw).Trim() -split ' ')[0..1] -join ' '
+    # (sshd runs a forced command through PowerShell 7 -c, which exits 0 or 1 unless told the code: hence "; exit")
+    [IO.File]::WriteAllText("$d\ak", "from=`"127.0.0.1,::1`",restrict $pub lb-full`nfrom=`"127.0.0.1,::1`",restrict,command=`"& '$r/bin/agent-bridge.ps1' serve --peer alpha; exit `$LASTEXITCODE`" $pubMo lb-mo`n")
+    $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
+    $sshdExe = @(@((Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue).PathName -replace '"', '') + "$env:SystemRoot\System32\OpenSSH\sshd.exe" + @(Get-SshTool 'sshd') | Where-Object { $_ -and (Test-Path -LiteralPath $_) })[0]
+    [IO.File]::WriteAllText("$d\sshd_config", (@(
+        "Port $port", 'ListenAddress 127.0.0.1', "HostKey $dd/hostkey", "PidFile $dd/sshd.pid", "AuthorizedKeysFile $dd/ak",
+        'PasswordAuthentication no', 'KbdInteractiveAuthentication no', 'PubkeyAuthentication yes', 'StrictModes no',
+        "Subsystem sftp $((Join-Path (Split-Path $sshdExe) 'sftp-server.exe') -replace '\\', '/')",   # (scp speaks SFTP)
+        "SetEnv `"LOCALAPPDATA=$dd/b-local`" `"USERPROFILE=$dd/b-home`" `"AGENT_BRIDGE_CONFIG=$dd/b.json`""
+    ) -join "`n") + "`n")
+    [IO.File]::WriteAllText("$d\kh", "[127.0.0.1]:$port $(((Get-Content "$d\hostkey.pub" -Raw).Trim() -split ' ')[0..1] -join ' ')`n")
+    $hostBlock = { param($n, $p, $id, $kh) "Host $n`n  HostName 127.0.0.1`n  Port $p`n  User $($env:USERNAME)`n  IdentityFile $dd/$id`n  IdentitiesOnly yes`n  UserKnownHostsFile $dd/$kh`n  StrictHostKeyChecking yes`n" }
+    [IO.File]::WriteAllText("$d\ssh_config", (& $hostBlock 'lb-full' $port 'id' 'kh') + (& $hostBlock 'lb-mo' $port 'id-mo' 'kh') + (& $hostBlock 'lb-real' 22 'id' 'kh-real'))
+    if ($WithSetup) {   # the machine's SSH server set up by the project's own script, the test's key let in from 127.0.0.1
+        & $pw -NoProfile -ExecutionPolicy Bypass -File "$root/setup/enable-ssh-windows.ps1" -SourceIPs 127.0.0.1 -PubKey "$pub agent-bridge alpha to beta" -User $env:USERNAME
+        if ($LASTEXITCODE) { Bad "setup/enable-ssh-windows.ps1 exits 0 (it exited $LASTEXITCODE)" } else { Ok 'setup/enable-ssh-windows.ps1 sets the server up and lets the key in' }
+        $scan = @(& (Get-SshTool 'ssh-keyscan') -t ed25519 127.0.0.1 2>$null | Where-Object { $_ -match ' ssh-ed25519 ' })
+        if ($scan.Count) { [IO.File]::WriteAllText("$d\kh-real", ($scan -join "`n") + "`n") } else { Bad 'the server answers on 127.0.0.1:22 (ssh-keyscan got nothing)' }
+    }
+    "sshd: $sshdExe on 127.0.0.1:$port"
+    $sshd = Start-Process -FilePath $sshdExe -ArgumentList @('-D', '-f', "`"$d\sshd_config`"", '-E', "`"$d\sshd.log`"") -PassThru -WindowStyle Hidden
+    for ($i = 0; $i -lt 20 -and -not (Read-Shared "$d\sshd.log").Contains('Server listening'); $i++) { Start-Sleep -Milliseconds 250 }
+    $who = "$(& $ssh -F "$d\ssh_config" -o BatchMode=yes lb-full 'Write-Output "over-ssh $env:LOCALAPPDATA"' 2>&1)"
+    if ($who -match 'over-ssh .*b-local') { Ok "an sshd of the test's own lets the key in, into PowerShell 7, with the test's folders" }
+    else { Bad 'ssh lb-full runs a PowerShell command' (@($who) + @((Read-Shared "$d\sshd.log") -split "`n" | Select-Object -Last 6)); return }
+
+    # 3. A project with a clone for each side
+    git init -q --bare "$dd/o.git"; git clone -q "$dd/o.git" "$dd/here" 2>$null
+    git -C "$dd/here" -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m 'one windows loopback'; git -C "$dd/here" push -q origin HEAD:main 2>$null
+    git clone -q -b main "$dd/o.git" "$dd/peer" 2>$null
+    [IO.File]::WriteAllText("$d\b.json", '{"self":"beta","serve":{"repos":["' + "$dd/peer" + '"],"search":false}}')
+    [IO.File]::WriteAllText("$d\a-real.json", '{"self":"alpha","peers":{"beta":{"ssh":"lb-real","os":"windows","repo":"' + "$dd/peer" + '"}}}')
+    [IO.File]::WriteAllText("$d\a-mo.json", '{"self":"alpha","peers":{"beta":{"ssh":"lb-mo","os":"windows"}}}')
+
+    # 4. The Windows peer side, over the test's sshd (and the machine's own, set up above, with -WithSetup)
+    $passes = @(@{ L = 'loopback'; Cfg = "$d\a.json" }) + @(if ($WithSetup) { @{ L = 'port 22'; Cfg = "$d\a-real.json" } })
+    Push-Location "$d\here"
+    try {
+        foreach ($ps in $passes) {
+            $L = $ps.L; $env:AGENT_BRIDGE_CONFIG = $ps.Cfg
+            $o = AB beta ping; Test-Out "${L}: ping: the Windows peer side answers" 'beta up ' $o
+            $o = AB beta run -c 'Write-Output "hello over ssh"'; Test-Out "${L}: run over ssh" 'hello over ssh' $o
+            $uni = "caf$([char]0xe9) $([char]0x4e2d)"
+            $o = AB beta run -c "Write-Output '$uni'"; Test-Out "${L}: run: non-ASCII output comes back intact" $uni $o
+            $o = AB beta sync lbw; Test-Out "${L}: sync sends a bundle and makes the job worktree" 'worktree ' $o
+            $o = AB beta job lbw -c 'Write-Output a' -c 'exit 7'; Test-Rc "${L}: a job's exit code comes back (the Windows runner)" 7 $o
+            $o = AB beta logs lbw; Test-Out "${L}: its log too" 'exit 7' $o
+            if ($L -eq 'loopback') {   # the runner starts outside the session (WMI), yet records where that session does
+                $ev = (Get-ChildItem "$d\b-local\agent-bridge\activity\events-*.jsonl" -ErrorAction SilentlyContinue | ForEach-Object { Read-Shared $_.FullName }) -join ''
+                if ($ev.Contains('"src":"job"')) { Ok "${L}: the job's runner records in the peer session's journal" } else { Bad "${L}: no job events in the peer session's journal" }
+            }
+            $o = AB beta job lbw --expect made.txt -c 'Write-Output x'; Test-Rc "${L}: an expected output that isn't made: exit 65" 65 $o
+            $o = AB beta job lbw -c "Set-Content -LiteralPath made.txt -Value made-on-beta" -c 'git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m from-beta'
+            Test-Rc "${L}: a job that makes a file and a commit" 0 $o
+            $o = AB beta get lbw made.txt "$d\got.txt"; if ((Test-Path "$d\got.txt") -and (Get-Content "$d\got.txt" -Raw) -match 'made-on-beta') { Ok "${L}: get copies the job's file back" } else { Bad "${L}: get" $o }
+            Remove-Item "$d\got.txt" -ErrorAction SilentlyContinue
+            $o = AB beta fetch lbw; $null = git rev-parse -q --verify 'from-beta/lbw' 2>$null
+            if ($LASTEXITCODE -eq 0) { Ok "${L}: fetch brings the job's commit back as from-beta/lbw" } else { Bad "${L}: fetch" $o }
+            $o = AB beta ls; Test-Out "${L}: ls shows the job" 'job=lbw' $o
+            # In the background, a job outlives the ssh session that started it
+            $o = AB beta job lbw --bg -c 'Start-Sleep 5' -c 'Write-Output bg-done'; Test-Rc "${L}: job --bg returns at once" 0 $o
+            $o = AB beta wait lbw --timeout 120; Test-Rc "${L}: wait: the background job ran to its end after its session closed" 0 $o
+            $o = AB beta logs lbw; Test-Out "${L}: with its output in the log" 'bg-done' $o
+            $o = AB beta job lbw --bg -c 'Start-Sleep 300'
+            $o = AB beta wait lbw --timeout 3; Test-Rc "${L}: wait --timeout gives up with 124" 124 $o
+            $o = AB beta stop lbw; $o2 = AB beta wait lbw --timeout 60; Test-Rc "${L}: stop: the job ends with 143" 143 (@($o) + @($o2))
+            $o = AB beta msg any --request 'over a real link to Windows'; $id = @($o | Where-Object { $_ -match '^\d{8}T\d{6}-' })[0]
+            if ($id -and (Test-Path "$d\peer\.git\agent-bridge-mail\inbox\$id.json")) { Ok "${L}: a message is delivered into the clone's mailbox" } else { Bad "${L}: msg" $o }
+            $o = AB beta msg any 'for the machine' --machine; $id = @($o | Where-Object { $_ -match '^\d{8}T\d{6}-' })[0]
+            $mb = if ($L -eq 'loopback') { "$d\b-local" } else { [Environment]::GetFolderPath('LocalApplicationData') }
+            if ($id -and (Test-Path (Join-Path $mb "agent-bridge\mail\inbox\$id.json"))) { Ok "${L}: and one into the machine's own mailbox" } else { Bad "${L}: msg --machine" $o }
+            $o = AB beta status; Test-Rc "${L}: status" 0 $o
+            $o = AB monitor --once; Test-Out "${L}: monitor --once shows the machines" 'MACHINES' $o
+            $o = AB beta doctor; "--- ${L}: doctor (shown, not judged)"; @($o) | Select-Object -Last 25 | ForEach-Object { "      $_" }
+            $o = AB beta done lbw --force; Test-Rc "${L}: done removes the job" 0 $o
+            $o = AB beta clean; Test-Rc "${L}: clean" 0 $o
+        }
+
+        # 5. A key whose forced command is this plugin's serve: whatever is asked for, serve runs
+        $x = "$('agent-bridge-x' | & $ssh -F "$d\ssh_config" -o BatchMode=yes lb-mo 'Write-Output ran-a-command' 2>&1)"
+        if ($x -match 'SERVE_ONLY=1' -and $x -notmatch 'ran-a-command') { Ok 'the messages-only key runs serve, whatever command is asked for' } else { Bad 'the messages-only key answered' $x }
+        $env:AGENT_BRIDGE_CONFIG = "$d\a-mo.json"
+        $o = AB beta ping; Test-Out 'a messages-only key: ping (through serve)' 'beta up ' $o
+        if (([IO.File]::ReadAllText("$d\a-mo.json") | ConvertFrom-Json).peers.beta.link -eq 'messages') { Ok 'and the link is noted as messages-only' } else { Bad 'the link is noted' ([IO.File]::ReadAllText("$d\a-mo.json")) }
+        $o = AB beta msg any 'over the messages-only key'; $id = @($o | Where-Object { $_ -match '^\d{8}T\d{6}-' })[0]
+        if ($id -and (Test-Path "$d\peer\.git\agent-bridge-mail\inbox\$id.json")) { Ok 'a message is delivered through serve' } else { Bad 'msg through serve' $o }
+        $o = AB beta run -c 'Write-Output no'; Test-Out 'run is refused there' 'takes only messages' $o
+    } finally { Pop-Location }
+} finally {
+    if ($sshd -and -not $sshd.HasExited) { Stop-Process -Id $sshd.Id -Force -ErrorAction SilentlyContinue }
+    Get-CimInstance Win32_Process -Filter "Name='sshd.exe' or Name='sshd-session.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*$d*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if ($Keep) { "kept: $d" } else { Start-Sleep -Milliseconds 500; Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }
+}
+if (-not $WithSetup) {
+    $leak = @(Get-ChildItem (Join-Path $realAb 'activity/jobs/alpha-*-lbw.json'), (Join-Path $realAb 'mail/inbox/*.json') -ErrorAction SilentlyContinue | Where-Object LastWriteTime -gt $t0)
+    if ($leak.Count) { Bad "this user's own $realAb was written to" $leak.FullName } else { Ok "nothing of the test's in this user's own $realAb" }
+}
 ""; "$pass passed, $fail failed"
 if ($fail) { exit 1 }

@@ -79,7 +79,7 @@ self="${AGENT_BRIDGE_SELF:-$(cfg .self)}"
 [ -n "$self" ] || self="$(hostname -s 2>/dev/null | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-\n' '-' | sed 's/^-*//' | cut -c1-24)"
 [[ $self =~ ^[a-z0-9][a-z0-9-]{0,23}$ ]] || die "this machine's name '$self' must be lowercase letters, digits and dashes (set \"self\" in $user_cfg)"
 
-case "$(uname -s)" in Darwin) my_os=macos ;; Linux) my_os=linux ;; *) die "pair.sh runs on macOS and Linux (Windows: bin/agent-bridge.ps1)" ;; esac
+case "$(uname -s)" in Darwin) my_os=macos ;; Linux) my_os=linux ;; *) [ "${1:-}" = _crypto ] || die "pair.sh runs on macOS and Linux (Windows: bin/agent-bridge.ps1)"; my_os=other ;; esac   # (_crypto, the arithmetic alone: anywhere, for the tests)
 my_user="${AGENT_BRIDGE_USER:-${USER:-$(id -un)}}"
 my_host="${DS_HOST:-$(ds_host)}"
 # This machine's IPv4 addresses with their interfaces, "<interface> <address>" (ifconfig: macOS, older Linux; else ip)

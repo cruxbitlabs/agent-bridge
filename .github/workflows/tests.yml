@@ -32,10 +32,11 @@ jobs:
           bash tests/smoke.sh
   windows:
     # The PowerShell side on real Windows: every script parses, and the one rule for what a message is gives the
-    # fixtures' answers there too. The smoke test has never run on Windows: its step shows how far it gets and doesn't
-    # fail the run. The last step sets the runner's own SSH server up with setup/enable-ssh-windows.ps1 and drives the
-    # Windows peer side and job runner through it (tests/windows-loopback.ps1); it has not run yet either, so it
-    # doesn't fail the run until it has been seen to pass.
+    # fixtures' answers there too. The smoke test runs what needs no macOS/Linux fake peer (it passes on a Windows 11
+    # machine; on the runner it doesn't fail the run until it has been seen to pass there too). The last step drives the
+    # Windows peer side and job runner over an sshd of the test's own on the loopback, and, with -WithSetup, sets the
+    # runner's own SSH server up with setup/enable-ssh-windows.ps1 first and runs the same tests through it on port 22
+    # (tests/windows-loopback.ps1; it passes on a Windows 11 machine, without -WithSetup).
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -73,4 +74,4 @@ jobs:
       - name: The Windows peer side over a real sshd on the loopback
         continue-on-error: true
         shell: pwsh
-        run: ./tests/windows-loopback.ps1
+        run: ./tests/windows-loopback.ps1 -WithSetup

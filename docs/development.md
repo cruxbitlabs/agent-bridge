@@ -81,6 +81,23 @@ also starts the smoke test, which has never run on Windows, without letting it f
 Windows peer side yet (`lib/peer/windows.ps1`, the Windows runner and setup script): that needs a real SSH server
 on the runner.
 
+**On Windows** (Git Bash, in a shell that isn't elevated), `tests/smoke.sh` runs what needs no macOS/Linux fake peer:
+the syntax, the manifests, the summaries, config and paths, the message rule, the pairing arithmetic and the hooks,
+with the profile, `LOCALAPPDATA`, `APPDATA` and the temp folder inside its own folder; every part it skips says why.
+The Windows peer side has a test of its own:
+
+```
+pwsh -File tests/windows-loopback.ps1
+```
+
+It starts an sshd of its own (the machine's `sshd.exe`, as you, on a free loopback port, with its own host key, keys and
+config) and drives the PowerShell client through it: ping, run, sync, jobs and their exit codes, background jobs,
+`stop`, `wait`, `get`, `fetch`, messages, a messages-only key, `monitor`, `doctor`, `done`; and the launchers (the
+hooks' command through Git Bash, `agent-bridge.cmd`). Nothing on the machine changes. It needs PowerShell 7 as the
+machine's SSH shell, which `setup/enable-ssh-windows.ps1` sets. With `-WithSetup` (CI) it first runs that script
+against the machine's real SSH server and repeats the tests through it on port 22; off a CI runner it refuses
+unless you add `-ThisMachineMayBeChanged`.
+
 Some rules the tests keep:
 
 - They never touch the real `~/.ssh`, `/etc/ssh` or `peers.json`: every fake machine has its own folder, with

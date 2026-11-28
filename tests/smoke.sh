@@ -30,6 +30,10 @@
 # file may contain any of its terms (case-insensitive).
 set -uo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+# On Windows (Git Bash) bin/agent-bridge hands over to the PowerShell client, so both "clients" here are that one, and
+# the fake peers below are macOS/Linux ones: the parts that need one are skipped there (tests/windows-loopback.ps1
+# tests the Windows peer side over a real sshd). Paths are E:/... there, which bash, git, pwsh and .NET all read alike.
+win=""; case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) win=1; root="$(cygpath -m "$root")" ;; esac
 AB="$root/bin/agent-bridge"
 pass=0; fail=0
 ok() { pass=$((pass + 1)); echo "ok    $*"; }
@@ -37,15 +41,21 @@ bad() { fail=$((fail + 1)); echo "FAIL  $*"; }
 check() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
 expect_out() { # description, expected substring, command...
   local d=$1 want=$2 out; shift 2
-  out="$("$@" 2>&1)"
+  out="$("$@" 2>&1)"; [ -z "$win" ] || out="${out//$'\r'/}"   # (PowerShell and Windows programs end lines with CRLF)
   case $out in *"$want"*) ok "$d" ;; *) bad "$d (wanted '$want')"; printf '%s\n' "$out" | sed 's/^/      /' | tail -15 ;; esac
 }
 expect_rc() { # description, expected exit code, command...
   local d=$1 want=$2 rc=0 out; shift 2
-  out="$("$@" 2>&1)" || rc=$?
+  out="$("$@" 2>&1)" || rc=$?; [ -z "$win" ] || out="${out//$'\r'/}"
   if [ "$rc" = "$want" ]; then ok "$d"; else bad "$d (exit $rc, wanted $want)"; printf '%s\n' "$out" | sed 's/^/      /' | tail -15; fi
 }
 have_pwsh=""; command -v pwsh >/dev/null 2>&1 && have_pwsh=1
+win_skip() { echo "skip  $1 (Windows: ${2:-the fake peer is a macOS/Linux one; tests/windows-loopback.ps1 tests the Windows peer side})"; }
+if [ -n "$win" ]; then
+  # An elevated shell could reach the real SSH server and firewall (setup/enable-ssh-windows.ps1): never
+  if net session > /dev/null 2>&1; then echo "run tests/smoke.sh in a shell that isn't elevated"; exit 2; fi
+  jq() { command jq -b "$@"; }; export -f jq   # (jq.exe writes CRLF unless told otherwise)
+fi
 export AGENT_BRIDGE_DISCOVERY=off   # never the real LAN; section 8 uses a folder instead
 command -v jq >/dev/null 2>&1 || { echo "jq is needed"; exit 2; }
 
@@ -105,6 +115,11 @@ echo "== 4. config and paths"
 T="$(mktemp -d "${TMPDIR:-/tmp}/agent-bridge-smoke.XXXXXX")"
 trap 'rm -rf "$T"' EXIT
 export XDG_CACHE_HOME="$T/xdg-cache" XDG_STATE_HOME="$T/xdg-state"   # never this user's own job history or activity journal
+if [ -n "$win" ]; then   # the PowerShell side keeps its files under the profile and LOCALAPPDATA: those go in here too
+  T="$(cygpath -m "$T")"; mkdir -p "$T/win/home" "$T/win/local" "$T/win/roaming" "$T/win/tmp"
+  export USERPROFILE="$T/win/home" HOME="$T/win/home" LOCALAPPDATA="$T/win/local" APPDATA="$T/win/roaming" TEMP="$T/win/tmp" TMP="$T/win/tmp"
+  export AGENT_BRIDGE_PAIR_SSHD=skip AGENT_BRIDGE_UNATTENDED=1 AGENT_BRIDGE_PAIR_NOTIFY=off
+fi
 git init -q --bare "$T/origin.git"
 git clone -q "$T/origin.git" "$T/here" 2>/dev/null
 git clone -q "$T/origin.git" "$T/peer" 2>/dev/null
@@ -142,7 +157,8 @@ if [ -n "$have_pwsh" ]; then
   expect_out "PowerShell client: the presets in the same order" "presets: hello, pair" pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" config
 fi
 # The plugin's monitor runs `watch --quiet` in every session: on a machine without jq it must stay silent, not fail
-if [ ! -x /usr/bin/jq ]; then
+if [ -n "$win" ]; then win_skip "watch --quiet without jq" "Git Bash's ln -s copies whole folders"
+elif [ ! -x /usr/bin/jq ]; then
   mkdir -p "$T/nojq"; IFS=: read -ra pd <<< "$PATH"
   for d in "${pd[@]}"; do for f in "$d"/*; do n="${f##*/}"; [ "$n" = jq ] || [ -e "$T/nojq/$n" ] || ln -s "$f" "$T/nojq/$n" 2>/dev/null; done; done
   check "watch --quiet without jq: exit 0, nothing printed" sh -c "out=\$(env PATH='$T/nojq' '$AB' watch --new --quiet --once 2>&1); test \$? = 0 -a -z \"\$out\""
@@ -181,6 +197,7 @@ got="$(bash -c "$js"$'\n''json_str "$1"' _ "$weird" | jq -r .)"
 if [ "$got" = "$weird" ]; then ok "runner json_str round-trips quotes, backslashes, tabs, newlines"; else bad "json_str: [$got]"; fi
 
 echo "== 6. flows against a fake peer"
+if [ -z "$win" ]; then
 flows() { # <label> <client...>
   local L=$1; shift
   local C=("$@") wt="$T/peer/.claude/worktrees/bridge-alpha-f$L"
@@ -461,6 +478,8 @@ for L in bash pwsh; do
 done
 export AGENT_BRIDGE_CONFIG="$T/user.json"
 
+else win_skip "sections 6 to 7"; fi
+
 echo "== 8. discovery and pairing"
 (
   . "$root/lib/discovery/dnssd.sh"
@@ -491,6 +510,7 @@ if [ -n "$have_pwsh" ]; then
   expect_out "pairing code (PowerShell) is the same" 521948 env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto code "$sa" "$sb"
 fi
 
+if [ -z "$win" ]; then
 # Two fake machines; a folder is the network. side <dir> <name> <ip>: an env file for that machine
 side() {
   local d=$1; mkdir -p "$d/ssh"; ssh-keygen -q -t ed25519 -N '' -f "$d/hostkey" -C host >/dev/null
@@ -845,7 +865,10 @@ fleet_flow fleet-join sh sh join
 if [ -n "$have_pwsh" ]; then fleet_flow fleet-same-mixed sh ps same; fleet_flow fleet-join-pwsh ps sh join; fi
 expect_rc "fleet join refuses something that isn't a key" 2 sh -c "echo nope | AGENT_BRIDGE_CONFIG='$T/fk/peers.json' AGENT_BRIDGE_SELF=x bash '$root/lib/pair/pair.sh' fleet join"
 
+else win_skip "pairing between fake machines" "the PowerShell side opens real dialogs, and pair.sh doesn't run there"; fi
+
 echo "== 9. messages v2 and tasks"
+if [ -z "$win" ]; then
 sed -n "/^TASK_FOLD='/,/^  | . as \$t/p" "$AB" | sed "1s/^TASK_FOLD='//; \$s/'\$//" > "$T/fold.jq"   # the client's own fold
 task_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   local L=$1 D="$T/tk-$1" tid tid2 mid
@@ -906,6 +929,8 @@ task_flow tasks-bash sh sh
 task_flow "tasks in a path with spaces" sh sh
 if [ -n "$have_pwsh" ]; then task_flow tasks-mixed sh ps; task_flow tasks-pwsh ps ps; fi
 
+else win_skip "section 9"; fi
+
 echo "== 9b. the mailbox: one rule, refusals, damaged files, two pulls, no clone, the link per peer, stamps, text"
 # The rule itself: every file in tests/fixtures/messages gets the answer written beside it, from jq and from PowerShell
 # (id ID, delivered by beta, for alpha)
@@ -919,6 +944,7 @@ if [ "$fx_bad" = 0 ] && [ "$fx_n" -gt 20 ]; then ok "lib/msg/check.jq gives the 
 if [ -n "$have_pwsh" ]; then
   expect_out "lib/msg/check.ps1 gives the same answers" "ps mismatches: 0" pwsh -NoProfile -Command ". '$root/lib/msg/check.ps1'; \$bad = 0; foreach (\$f in Get-ChildItem '$root/tests/fixtures/messages/*.json') { \$want = (Get-Content (\$f.FullName -replace '\.json\$', '.expected') -Raw).TrimEnd(\"\`n\"); \$got = Get-AbMsgReason ([IO.File]::ReadAllText(\$f.FullName)) ID beta alpha; if (\$got -cne \$want) { \$bad++; \"\$(\$f.Name): got [\$got] want [\$want]\" } }; \"ps mismatches: \$bad\""
 fi
+if [ -z "$win" ]; then
 mbox_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   local L=$1 CA=$2 CB=$3 D="$T/mb-$1" ha hbb tid mid id x n
   git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
@@ -1386,8 +1412,11 @@ OUT"
 done
 export AGENT_BRIDGE_CONFIG="$T/user.json"
 
+else win_skip "sections 9b (the mailbox flows) to 10"; fi
+
 echo "== 11. the activity journal: hooks, the peer side, jobs, monitor"
 export XDG_STATE_HOME="$T/state"   # this machine's journal (the fake peer is this machine: it writes here too)
+[ -z "$win" ] || export LOCALAPPDATA="$T/state"   # (the PowerShell side's journal: the same folder below it)
 hw="$T/here"; hc=("$root/bin/agent-bridge"); [ -z "$have_pwsh" ] || hcp=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1")
 for c in sh ${have_pwsh:+ps}; do
   rm -rf "$T/state"
@@ -1424,6 +1453,7 @@ for c in sh ${have_pwsh:+ps}; do
 done
 mkdir -p "$T/hooktmp"; echo '{}' | TMPDIR="$T/hooktmp" "${hc[@]}" hook tool
 check "the hook leaves no temp folder behind" test -z "$(ls -A "$T/hooktmp")"
+if [ -n "$win" ]; then win_skip "monitor against a fake peer"; else
 for c in sh ${have_pwsh:+ps}; do
   if [ "$c" = ps ]; then M=("${hcp[@]}"); else M=("${hc[@]}"); fi
   rm -rf "$T/state"
@@ -1440,9 +1470,11 @@ for c in sh ${have_pwsh:+ps}; do
   expect_out "monitor ($c): it works outside a repo" "MACHINES" sh -c "cd '$T' && $(printf '%q ' "${M[@]}") monitor --once"
   "${M[@]}" beta done mon --force > /dev/null 2>&1
 done
-export XDG_STATE_HOME="$T/xdg-state"
+fi
+export XDG_STATE_HOME="$T/xdg-state"; [ -z "$win" ] || export LOCALAPPDATA="$T/win/local"
 
 echo "== 12. the CLI on PATH (install-cli), and other agent CLIs (integrate)"
+if [ -n "$win" ]; then win_skip "install-cli and integrate" "they edit the user's PATH in the registry"; else
 abv="$("$AB" version)"
 for c in sh ${have_pwsh:+ps}; do
   if [ "$c" = ps ]; then IC=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else IC=("$AB"); fi
@@ -1466,6 +1498,8 @@ for c in sh ${have_pwsh:+ps}; do
   ic "${IC[@]}" install-cli --uninstall > /dev/null
   check "install-cli --uninstall ($c): the command and the link are gone" test ! -e "$F/.local/bin/agent-bridge" -a ! -L "$cur"
 done
+
+fi
 
 echo "== 13. over a real sshd on the loopback (only with AGENT_BRIDGE_TEST_SSHD=1)"
 # Everything above runs the peer side on this machine without SSH. Here a real sshd (as this user, on a loopback port,
@@ -1496,6 +1530,7 @@ lb_flow() { # <label> <client: sh|ps>
   expect_out "$L: run is refused" "takes only messages" LA "$LB/a-mo-$L.json" beta run -c 'echo no'
 }
 if [ "${AGENT_BRIDGE_TEST_SSHD:-0}" != 1 ]; then echo "skip  (set AGENT_BRIDGE_TEST_SSHD=1 to run it)"
+elif [ -n "$win" ]; then echo "skip  (Windows: tests/windows-loopback.ps1 is this section there)"
 elif ! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]; then echo "skip  no sshd on this machine"
 else
   LB="$(cd "$T" && pwd -P)/lb"; mkdir -p "$LB/bin"; chmod 700 "$LB"
