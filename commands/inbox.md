@@ -1,5 +1,5 @@
 ---
-description: Handle what other machines' agents sent here: tasks and requests for this session, messages, done notices
+description: "Handle what other machines' agents sent here: tasks and requests for this session, messages, done notices"
 argument-hint: "[task or message id]"
 allowed-tools: Bash(agent-bridge inbox:*), Bash(agent-bridge task ls:*), Bash(agent-bridge task show:*), Bash(agent-bridge read:*), Bash(agent-bridge exchange:*)
 ---

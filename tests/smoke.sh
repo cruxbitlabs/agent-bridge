@@ -70,6 +70,8 @@ check "marketplace.json lists the plugin" jq -e '.plugins[0].name == "agent-brid
 for f in "$root"/examples/*.json; do check "example ${f##*/} is JSON" jq -e . "$f"; done
 check "hooks.json runs the activity hook for every event, in the background (the unread-mail line at a session's start aside)" jq -e '[.hooks[][] .hooks[]] | length >= 7 and all((.async == true or (.command | test("hook mail "))) and (.command | test("agent-bridge\" hook ")))' "$root/hooks/hooks.json"
 for f in "$root"/skills/*/SKILL.md "$root"/commands/*.md; do check "frontmatter ${f#"$root"/}" grep -q '^description: ' "$f"; done
+# YAML: a plain value can't hold ": " or " #" (Claude Code then drops the whole frontmatter, silently): quote it
+check "frontmatter values with ': ' are quoted" sh -c "! awk 'FNR == 1 { fm = 1; next } fm && /^---/ { fm = 0 } fm { v = \$0; sub(/^[a-z-]+: /, \"\", v); c = substr(v, 1, 1); if (c != \"\\\"\" && c != sprintf(\"%c\", 39) && v ~ /: | #/) { print FILENAME \": \" \$0; bad = 1 } } END { exit !bad }' '$root'/skills/*/SKILL.md '$root'/commands/*.md"
 # A command a slash command runs must match its pre-approved rule: the peer goes in --peer, after the command
 check "slash commands name the peer with --peer, after the command" sh -c "! grep -n '\$ARGUMENTS [a-z]' '$root'/commands/*.md"
 check "enable-ssh-windows.ps1 refuses Windows PowerShell 5.1 (#Requires 7.4)" grep -qx '#Requires -Version 7.4' "$root/setup/enable-ssh-windows.ps1"

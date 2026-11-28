@@ -1,5 +1,5 @@
 ---
-description: What every machine and agent is doing right now: who is connected where, jobs, and the latest activity
+description: "What every machine and agent is doing right now: who is connected where, jobs, and the latest activity"
 argument-hint: "[peer]"
 allowed-tools: Bash(agent-bridge monitor:*), Bash(agent-bridge peers:*)
 ---
