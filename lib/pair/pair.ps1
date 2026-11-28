@@ -195,8 +195,12 @@ function Get-Mac([string]$Key, [string]$Signer, [string]$A, [string]$B) {
 function Write-Secret([string]$Path, [string]$Text) {   # created empty and locked down first, then written
     [IO.File]::WriteAllText($Path, ''); Protect-File $Path; [IO.File]::WriteAllText($Path, $Text)
 }
-function Protect-File([string]$Path) {   # only this user can read it
-    if ($IsWindows) { $null = & icacls $Path /inheritance:r /grant:r "$($env:USERNAME):F" 2>$null } else { & chmod 600 $Path }
+function Protect-File([string]$Path) {   # only this user can read it (and SYSTEM, on Windows, as for the user's profile)
+    if (-not $IsWindows) { & chmod 600 $Path; return }
+    # By SID: a name may not resolve (a domain or Microsoft account), and ssh refuses a key others can read
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $o = & icacls $Path /inheritance:r /grant:r "*${sid}:F" '*S-1-5-18:F' 2>&1
+    if ($LASTEXITCODE) { Say "couldn't make $Path readable by this user alone: $o" }
 }
 function Invoke-Fleet([string[]]$A) {
     $sub = if ($A.Count) { $A[0] } else { 'status' }
@@ -795,6 +799,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         $psi = [Diagnostics.ProcessStartInfo]::new($KeygenExe); foreach ($x in @('-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge $Self to $peer", '-f', $kf)) { $psi.ArgumentList.Add($x) }
         $psi.UseShellExecute = $false; $kp = [Diagnostics.Process]::Start($psi); $kp.WaitForExit()
         if ($kp.ExitCode -ne 0) { Stop-Failed 'ssh-keygen failed' }
+        Protect-File $kf   # (it takes its folder's permissions: an ssh folder outside the profile may let others read it)
         $script:NewKey = $kf
     }
     $ck = ((Get-Content -LiteralPath "$kf.pub" -TotalCount 1) -split ' ')[1]
