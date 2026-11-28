@@ -166,6 +166,12 @@ try {
             $o = AB beta clean; Test-Rc "${L}: clean" 0 $o
         }
 
+        if ($WithSetup) {   # unpair's part in sshd (elevated): the key goes from administrators' keys, and lets nobody in
+            & $pw -NoProfile -ExecutionPolicy Bypass -File "$root/setup/enable-ssh-windows.ps1" -Remove 'agent-bridge alpha to beta'
+            $x = "$(& $ssh -F "$d\ssh_config" -o BatchMode=yes lb-real 'Write-Output still-in' 2>&1)"
+            if ($LASTEXITCODE -ne 0 -and $x -notmatch 'still-in') { Ok 'setup -Remove: the unpaired key no longer logs in' } else { Bad 'setup -Remove: the key still logs in' $x }
+        }
+
         # 5. A key whose forced command is this plugin's serve: whatever is asked for, serve runs
         $x = "$('agent-bridge-x' | & $ssh -F "$d\ssh_config" -o BatchMode=yes lb-mo 'Write-Output ran-a-command' 2>&1)"
         if ($x -match 'SERVE_ONLY=1' -and $x -notmatch 'ran-a-command') { Ok 'the messages-only key runs serve, whatever command is asked for' } else { Bad 'the messages-only key answered' $x }

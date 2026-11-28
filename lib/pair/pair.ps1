@@ -279,11 +279,7 @@ function Set-ScBlock([string]$p, [string]$u, [string]$h) {
 }
 function Remove-ScBlock([string]$p) { if (Test-Path -LiteralPath $ScFile) { Write-Atomic $ScFile (((Get-ScStripped $p) -join "`n") + "`n") } }
 function Get-AkTag([string]$p) { "agent-bridge $p to $Self" }
-function Get-AkFiles {
-    $f = @($AkFile)
-    if ($IsWindows -and -not $env:AGENT_BRIDGE_SSH_DIR) { $f += (Join-Path $env:ProgramData 'ssh/administrators_authorized_keys') }
-    $f
-}
+function Get-AkFiles { @($AkFile) }   # (on Windows administrators' keys are in ProgramData: Revoke-PeerSshd, elevated)
 function Set-Config([string]$p, [string]$os, [string]$h, [string]$ips, [string]$back, [string]$af) {   # re-reads the file first
     New-Item -ItemType Directory -Force (Split-Path $UserCfg) | Out-Null
     Save-Backup $UserCfg
@@ -363,6 +359,20 @@ function Grant-Peer([string]$p, [string]$ck, [string]$from) {
         } catch { }
     }
     "sshd: NOT updated. The owner runs, in an elevated PowerShell 7 here: & '$script' -Add -SourceIPs $from -PubKey '$line' -User $MyUser"
+}
+# Windows: the setup script, elevated, takes the peer's key out of both key files (administrators' is in ProgramData, and
+# only an elevated shell may write it, keeping the permissions sshd insists on) and its addresses out of the firewall rule
+function Revoke-PeerSshd([string]$p) {
+    $script = Join-Path $Root 'setup/enable-ssh-windows.ps1'
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Remove', (Get-AkTag $p))
+    if (Test-Admin) { & $Pwsh @a | Out-Host; if ($LASTEXITCODE -eq 0) { return "sshd: $p's key no longer lets it in, and the firewall rule keeps only other peers' addresses" } }
+    elseif ($env:AGENT_BRIDGE_UNATTENDED -ne '1') {
+        try {
+            $proc = Start-Process -FilePath $Pwsh -ArgumentList (ConvertTo-ArgList $a) -Verb RunAs -Wait -PassThru
+            if ($proc.ExitCode -eq 0) { return "sshd: $p's key no longer lets it in, and the firewall rule keeps only other peers' addresses (approved in the UAC prompt)" }
+        } catch { }
+    }
+    "sshd: NOT updated: $p's key may still let it in here. The owner runs, in an elevated PowerShell 7: & '$script' -Remove '$(Get-AkTag $p)'"
 }
 function Revoke-Peer([string]$p) {
     $tag = " $(Get-AkTag $p)"; $left = @()
@@ -982,7 +992,7 @@ function Invoke-Unpair([string[]]$A) {
     foreach ($x in $A) { if ($x -in '--yes', '-y') { $yes = $true } elseif ($x.StartsWith('-')) { Stop-Usage 'unpair <peer> [--yes]' } else { $p = $x } }
     if (-not (Test-Name $p)) { Stop-Usage 'unpair <peer> [--yes]' }
     Out-Line "This removes, on this machine only: the bridge-$p host-key pin, the 'Host bridge-$p' block, $p in $UserCfg, the"
-    Out-Line "authorized_keys line tagged '$(Get-AkTag $p)', and the key $(Get-KeyFile $p). The firewall rule's addresses are left as they are."
+    Out-Line "authorized_keys line tagged '$(Get-AkTag $p)', and the key $(Get-KeyFile $p).$(if ($IsWindows -and $env:AGENT_BRIDGE_PAIR_SSHD -ne 'skip') { " On Windows also (elevated) that line in administrators_authorized_keys, and $p's addresses in the firewall rule that no other peer uses." } else { " The firewall rule's addresses are left as they are." })"
     if (-not $yes) {
         if (-not (Test-Tty)) { Stop-Usage 'add --yes to remove them (the owner''s decision)' }
         if ((Read-Host 'Remove them? [y/N]') -notin 'y', 'Y', 'yes') { Out-Line 'Nothing removed.'; return }
@@ -990,7 +1000,8 @@ function Invoke-Unpair([string[]]$A) {
     Remove-Pin $p; Remove-ScBlock $p; Remove-Config $p
     $left = Revoke-Peer $p
     Remove-Item -LiteralPath (Get-KeyFile $p), "$(Get-KeyFile $p).pub", (Join-Path $CacheDir "$p.addr") -ErrorAction SilentlyContinue
-    foreach ($f in $left) { Out-Line "Couldn't edit $f (it needs an elevated PowerShell): remove the line ending in '$(Get-AkTag $p)' there." }
+    foreach ($f in $left) { Out-Line "Couldn't edit $f`: remove the line ending in '$(Get-AkTag $p)' there." }
+    if ($IsWindows -and $env:AGENT_BRIDGE_PAIR_SSHD -ne 'skip') { Out-Line (Revoke-PeerSshd $p) }
     Out-Line "Unpaired $p here. Run 'agent-bridge unpair $Self' on $p too."
 }
 

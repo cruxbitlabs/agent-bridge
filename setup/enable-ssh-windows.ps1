@@ -44,11 +44,60 @@ param(
     [ValidatePattern('^((ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+( .*)?)?$')][string]$PubKey = '',
     [string]$User = $env:USERNAME,
     [int]$Port = 22,
-    [switch]$Add
+    [switch]$Add,
+    [ValidatePattern('^(agent-bridge [a-z0-9-]+ to [a-z0-9-]+)?$')][string]$Remove = ''
 )
 $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this in an elevated PowerShell (Run as administrator).' }
+
+# Where sshd reads $User's keys: ProgramData for an administrator (Windows' default sshd_config, "Match Group
+# administrators"), else the user's profile. By SID: a name may differ from its profile folder (Microsoft accounts) or
+# be translated, and an administrator elevated with another's credentials runs this as someone else.
+$userSid = try { ([Security.Principal.NTAccount]::new($User)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { '' }
+$isAdmin = ($userSid -and @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | Where-Object { "$($_.SID)" -eq $userSid }).Count -gt 0) -or
+    ($userSid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)   # (this elevated shell is that user's)
+$adminKeys = "$env:ProgramData\ssh\administrators_authorized_keys"
+$userHome = if ($userSid) { (Get-CimInstance Win32_UserProfile -Filter "SID='$userSid'" -ErrorAction SilentlyContinue).LocalPath }
+if (-not $userHome) { $userHome = $HOME }
+$keys = if ($isAdmin) { $adminKeys } else { "$userHome\.ssh\authorized_keys" }
+function Protect-AdminKeys { icacls $adminKeys /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null }   # (else sshd ignores it)
+# An address list entry as the firewall keeps it ("192.0.2.0/255.255.255.0"), or as from= has it, as address/bits
+function ConvertTo-Cidr([string]$e) {
+    $a, $m = $e -split '/', 2
+    if (-not $m) { return "$a/32" }
+    if ($m -match '^\d+$') { return "$a/$m" }
+    $bits = 0; foreach ($b in ([Net.IPAddress]::Parse($m)).GetAddressBytes()) { for ($i = 7; $i -ge 0; $i--) { if ($b -band (1 -shl $i)) { $bits++ } } }
+    "$a/$bits"
+}
+
+# -Remove 'agent-bridge <peer> to <this>' (agent-bridge unpair): that peer's key lines go, from both key files, and the
+# firewall rule keeps only the addresses other keys still use. Nothing else changes (sshd reads the files at each login).
+if ($Remove) {
+    $gone = @(); $kept = @()
+    foreach ($kf in @($adminKeys, "$userHome\.ssh\authorized_keys") | Select-Object -Unique) {
+        if (-not (Test-Path -LiteralPath $kf)) { continue }
+        $lines = @(Get-Content -LiteralPath $kf)
+        $out = @($lines | Where-Object { -not $_.EndsWith(" $Remove") })
+        $kept += $out
+        if ($out.Count -eq $lines.Count) { continue }
+        $gone += @($lines | Where-Object { $_.EndsWith(" $Remove") })
+        Set-Content -LiteralPath $kf -Value $out -Encoding ascii
+        if ($kf -eq $adminKeys) { Protect-AdminKeys }
+        Write-Host "KEY: removed the line tagged '$Remove' from $kf"
+    }
+    $fromOf = { param($l) if ($l -match '^from="([^"]*)"') { @($Matches[1] -split ',' | ForEach-Object { ConvertTo-Cidr $_ }) } }
+    $used = @($kept | ForEach-Object { & $fromOf $_ })
+    $drop = @($gone | ForEach-Object { & $fromOf $_ } | Where-Object { $_ -notin $used } | Select-Object -Unique)
+    $rule = Get-NetFirewallRule -Name 'agent-bridge-ssh' -ErrorAction SilentlyContinue
+    if ($rule -and $drop) {
+        $rest = @(($rule | Get-NetFirewallAddressFilter).RemoteAddress | Where-Object { $_ -and $_ -ne 'Any' -and (ConvertTo-Cidr $_) -notin $drop })
+        if ($rest) { Set-NetFirewallRule -Name 'agent-bridge-ssh' -RemoteAddress $rest; Write-Host "FIREWALL: port $Port from $($rest -join ', ')" }
+        else { Disable-NetFirewallRule -Name 'agent-bridge-ssh'; Write-Host "FIREWALL: agent-bridge's rule admits nobody now (turned off)" }
+    }
+    if (-not $gone) { Write-Host "KEY: no line tagged '$Remove' here" }
+    exit 0
+}
 # "a,b" arrives as one string through pwsh -File (agent-bridge pair passes it so): split it
 $SourceIPs = @($SourceIPs | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($ip in $SourceIPs) {
@@ -127,11 +176,7 @@ if ($LASTEXITCODE) {
 if ($PubKey) {
 $opts = 'from="' + ($SourceIPs -join ',') + '",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty'
 $line = "$opts $PubKey"
-# Windows reads administrators' keys from ProgramData, other users' from their profile
-$isAdmin = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*\$User" }).Count -gt 0
-if ($isAdmin) { $keys = "$env:ProgramData\ssh\administrators_authorized_keys" }
-else { $home2 = (Get-CimInstance Win32_UserProfile | Where-Object { $_.LocalPath -like "*\$User" } | Select-Object -First 1).LocalPath
-    if (-not $home2) { $home2 = $HOME }; New-Item -ItemType Directory -Force "$home2\.ssh" | Out-Null; $keys = "$home2\.ssh\authorized_keys" }
+if (-not $isAdmin) { New-Item -ItemType Directory -Force "$userHome\.ssh" | Out-Null }   # ($keys: above)
 $existing = @(if (Test-Path $keys) { Get-Content $keys } else { @() })
 if ($keyTag -cmatch '^agent-bridge [a-z0-9-]+ to [a-z0-9-]+$') {
     # From pairing: that peer's earlier line goes (a reinstalled peer has a new key), and an agent-bridge line for this
