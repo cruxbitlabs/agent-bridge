@@ -43,10 +43,17 @@ by you, the owner, at the machine concerned.
 
 - **Key-only, one user, nothing forwarded.** For the paired user, from the allowed addresses only, the SSH server
   takes no passwords and allows no forwarding of any kind (agent, X11, ports, tunnels), with few auth tries. Other
-  users and other addresses keep the server's own settings.
+  users and other addresses keep the server's own settings. On Windows these settings are the whole server's (its
+  setup script puts them at the top of `sshd_config`, outside any `Match` block): no passwords for anyone, only the
+  users it let in (and any other `AllowUsers` in the file), and PowerShell 7 as the shell of every SSH login.
 - **The key works only from your addresses.** Each machine's key is allowed with `from="<addresses>"` (and
   `restrict`, or the Windows equivalents) in `authorized_keys`; on Windows a firewall rule admits the SSH port from
   those addresses only, on Private and Domain networks. An address outside the list is refused: it fails closed.
+  Another enabled firewall rule that lets SSH in (one of your own, another program's) still does: the setup script
+  names each one, and turns off only the OpenSSH installer's any-address rule.
+- **On Windows, an administrator's SSH logins are elevated.** Windows' sshd gives an administrator a full token, so
+  what a paired machine runs there (jobs, `run`, `sync`'s git) runs as an elevated administrator, which a macOS or
+  Linux peer never does. If that is more than you want, pair a standard user account on that machine instead.
 - **Host keys are pinned** (`StrictHostKeyChecking yes`) under the ssh alias (`HostKeyAlias bridge-<peer>`), not an
   address, so a peer can move to a new address and keep its pin, while a different machine at its name or old
   address fails the check. A changed host key stops the link: never remove the pin to get past it; compare the new

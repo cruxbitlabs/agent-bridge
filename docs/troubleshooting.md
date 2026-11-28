@@ -135,5 +135,19 @@ right now, and why the others don't.
   need `-text` in `.gitattributes` (`doctor` warns).
 - **It hangs.** Windows `ssh.exe` can't connect out from inside an SSH session to that same machine; the Windows
   client refuses there with one line. Jobs start outside the session, so a job may use the client.
-- **`unpair` says it "couldn't edit administrators_authorized_keys".** That file can be changed only from an
-  elevated PowerShell: remove the line it names there.
+- **`unpair` says "sshd: NOT updated".** An administrator's keys are in `administrators_authorized_keys`, which
+  only an elevated PowerShell may change, and the UAC prompt wasn't approved: run the command it prints, in an
+  elevated PowerShell 7 (`setup/enable-ssh-windows.ps1 -Remove 'agent-bridge <peer> to <this machine>'`). Until
+  then the peer's key still lets it in.
+- **`pair` or `pair --check` says the SSH host key isn't readable.** The OpenSSH installer lets only elevated
+  administrators read even the public half; when the server is running, pairing asks it on the loopback instead.
+  Otherwise run the setup script once (elevated): it makes the public key readable.
+- **"... is not properly encoded", or "'pwsh' is not recognized", from a Windows peer.** Its SSH shell is still
+  `cmd.exe`: run the setup script there (it makes PowerShell 7 the SSH shell), or set it yourself:
+  `New-ItemProperty HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Value (Get-Command pwsh).Source -Force`.
+- **A firewall prompt for PowerShell** when pairing or advertising: allow it on Private networks. Answering
+  "Block" (or cancelling) leaves Block rules for `pwsh.exe`, which win over the setup script's rule: remove them in
+  `wf.msc` (Inbound Rules, "PowerShell 7").
+- **ssh works in a terminal but agent-bridge says "Permission denied".** agent-bridge runs the Windows OpenSSH
+  client, not Git's own `ssh` (which Git Bash finds first): a key that only Git's `ssh-agent` holds isn't seen. Add it
+  to Windows' agent (`ssh-add`, with the `ssh-agent` service running), or give the key no passphrase.
