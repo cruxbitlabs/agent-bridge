@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 690" width="1200" height="690" role="img" aria-labelledby="t d" xml:space="preserve">
+  <title id="t">agent-bridge</title>
+  <desc id="d">You ask the agent on your laptop to run the tests on the Windows machine. A macOS laptop and a Windows machine on the same LAN, linked by one SSH connection. The laptop's agent sends a git bundle and runs the tests on the Windows machine; step results come back, and the agents exchange tasks. Both machines showed the same 6-digit code when they were paired. Below, agent-bridge monitor lists the machines, agents and jobs.</desc>
+  <style>
+    .lan { fill: #f6f8fa; stroke: #d0d7de; }
+    .dev { fill: #ffffff; stroke: #1f2328; }
+    .ink { fill: #1f2328; }
+    .mut { fill: #59636e; }
+    .blue { fill: #0969da; } .blueS { stroke: #0969da; }
+    .grn { fill: #1a7f37; } .grnS { stroke: #1a7f37; }
+    .pur { fill: #8250df; } .purS { stroke: #8250df; }
+    .pill { fill: #ffffff; }
+    .dash { stroke: #8c959f; }
+    .gap { fill: #f6f8fa; }
+    .bubble { fill: #ffffff; stroke: #1f2328; }
+    .num { fill: #1f2328; } .numt { fill: #ffffff; }
+    .chip { fill: #ffffff; stroke: #1f2328; }
+    @media (prefers-color-scheme: dark) {
+      .lan { fill: #161b22; stroke: #30363d; }
+      .dev { fill: #0d1117; stroke: #e6edf3; }
+      .ink { fill: #e6edf3; }
+      .mut { fill: #9198a1; }
+      .blue { fill: #4493f8; } .blueS { stroke: #4493f8; }
+      .grn { fill: #3fb950; } .grnS { stroke: #3fb950; }
+      .pur { fill: #ab7df8; } .purS { stroke: #ab7df8; }
+      .pill { fill: #161b22; }
+      .dash { stroke: #6e7681; }
+      .gap { fill: #161b22; }
+      .bubble { fill: #0d1117; stroke: #e6edf3; }
+      .num { fill: #e6edf3; } .numt { fill: #0d1117; }
+      .chip { fill: #0d1117; stroke: #e6edf3; }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono, .mono text { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    /* the terminals are dark in both themes */
+    .term { fill: #0d1117; stroke: #30363d; }
+    .tt { fill: #e6edf3; } .tm { fill: #8b949e; } .tb { fill: #79c0ff; } .tg { fill: #3fb950; } .ta { fill: #d29922; } .tp { fill: #d2a8ff; }
+  </style>
+
+  <!-- the LAN -->
+  <rect class="lan" x="20" y="20" width="1160" height="510" rx="18" stroke-width="1.5" stroke-dasharray="6 6"/>
+  <text class="mut" x="44" y="54" font-size="14" font-weight="600" letter-spacing="1.5">YOUR LAN</text>
+  <text class="mut" x="1156" y="54" font-size="14" text-anchor="end">nothing leaves your network · no server · plain SSH and git</text>
+
+  <!-- 1. you ask -->
+  <g>
+    <circle class="ink" cx="66" cy="94" r="11"/>
+    <path class="ink" d="M46 132 a20 20 0 0 1 40 0 Z"/>
+    <path class="bubble" d="M108 74 H560 a12 12 0 0 1 12 12 V118 a12 12 0 0 1 -12 12 H150 L132 146 L134 130 H108 a12 12 0 0 1 -12 -12 V86 a12 12 0 0 1 12 -12 Z" stroke-width="2"/>
+    <text class="ink" x="120" y="109" font-size="19" font-weight="600">“Run the tests on the Windows machine.”</text>
+    <circle class="num" cx="590" cy="102" r="13"/><text class="numt" x="590" y="107" font-size="14" font-weight="700" text-anchor="middle">1</text>
+    <text class="mut" x="610" y="107" font-size="14">you ask, in your own words</text>
+  </g>
+
+  <g transform="translate(0,70)">
+  <!-- laptop -->
+  <rect class="dev" x="70" y="86" width="300" height="196" rx="12" stroke-width="2.5"/>
+  <rect class="term" x="82" y="98" width="276" height="172" rx="6"/>
+  <path class="dev" d="M40 286 H400 L382 304 H58 Z" stroke-width="2.5" stroke-linejoin="round"/>
+  <g class="mono" font-size="12.5">
+    <circle cx="96" cy="118" r="4.5" class="tg"/>
+    <text class="tt" x="108" y="122" font-weight="700">claude</text>
+    <text class="tm" x="164" y="122">feat-login@app</text>
+    <text class="tm" x="96" y="150">› Run the tests on the</text>
+    <text class="tm" x="96" y="168">  Windows machine</text>
+    <text class="tb" x="96" y="195" font-size="11.5">$ agent-bridge buildbox job tests</text>
+    <text class="tt" x="96" y="216">  01-lint</text><text class="tg" x="300" y="216">✓</text>
+    <text class="tt" x="96" y="236">  02-cargo-test</text><text class="tg" x="300" y="236">✓</text>
+    <text class="tt" x="96" y="256">  03-doc</text><text class="tm" x="300" y="256">…</text>
+  </g>
+  <text class="ink" x="220" y="336" font-size="17" font-weight="600" text-anchor="middle">laptop</text>
+  <text class="mut" x="220" y="356" font-size="14" text-anchor="middle">macOS · Claude Code</text>
+
+  <!-- Windows machine -->
+  <rect class="dev" x="830" y="86" width="300" height="196" rx="12" stroke-width="2.5"/>
+  <circle class="num" cx="1130" cy="86" r="13"/><text class="numt" x="1130" y="91" font-size="14" font-weight="700" text-anchor="middle">3</text>
+  <rect class="term" x="842" y="98" width="276" height="172" rx="6"/>
+  <rect class="dev" x="966" y="282" width="28" height="16" stroke-width="2.5"/>
+  <rect class="dev" x="922" y="296" width="116" height="9" rx="4.5" stroke-width="2.5"/>
+  <g class="mono" font-size="12.5">
+    <circle cx="856" cy="118" r="4.5" class="tg"/>
+    <text class="tt" x="868" y="122" font-weight="700">codex</text>
+    <text class="tm" x="918" y="122">main@app</text>
+    <text class="tm" x="856" y="148">worktree  tests (from laptop)</text>
+    <text class="tb" x="856" y="174">&gt; cargo test --workspace</text>
+    <text class="tt" x="856" y="196">   Compiling core v0.3.1</text>
+    <text class="tg" x="856" y="218">test result: ok. 214 passed</text>
+    <text class="tp" x="856" y="252">✉ task: port the loader</text>
+  </g>
+  <text class="ink" x="980" y="336" font-size="17" font-weight="600" text-anchor="middle">buildbox</text>
+  <text class="mut" x="980" y="356" font-size="14" text-anchor="middle">Windows · Codex, Claude Code…</text>
+
+  <!-- the link -->
+  <text class="blue" x="600" y="140" font-size="16" font-weight="700" text-anchor="middle">SSH · key-only · LAN only</text>
+  <line class="blueS" x1="374" y1="184" x2="826" y2="184" stroke-width="4" stroke-linecap="round"/>
+  <!-- bundle out -->
+  <rect class="pill blueS" x="396" y="166" width="184" height="36" rx="18" stroke-width="2"/>
+  <circle class="num" cx="416" cy="184" r="11"/><text class="numt" x="416" y="189" font-size="12.5" font-weight="700" text-anchor="middle">2</text>
+  <text class="blue mono" x="500" y="189" font-size="13.5" font-weight="600" text-anchor="middle">bundle 3f2a9c1 →</text>
+  <!-- results back -->
+  <rect class="pill grnS" x="620" y="166" width="186" height="36" rx="18" stroke-width="2"/>
+  <text class="grn mono" x="702" y="189" font-size="13.5" font-weight="600" text-anchor="middle">← 02-cargo-test ✓</text>
+  <circle class="num" cx="786" cy="184" r="11"/><text class="numt" x="786" y="189" font-size="12.5" font-weight="700" text-anchor="middle">4</text>
+  <!-- messages -->
+  <rect class="pill purS" x="500" y="222" width="200" height="36" rx="18" stroke-width="2"/>
+  <text class="pur mono" x="600" y="245" font-size="13.5" font-weight="600" text-anchor="middle">✉ task ⇄ reply</text>
+
+  <!-- and more machines -->
+  <g opacity="0.6">
+    <line class="dash" x1="600" y1="258" x2="600" y2="292" stroke-width="1.5" stroke-dasharray="4 5"/>
+    <rect class="dev" x="574" y="292" width="52" height="58" rx="6" stroke-width="2"/>
+    <line class="dash" x1="584" y1="306" x2="616" y2="306" stroke-width="2"/>
+    <line class="dash" x1="584" y1="316" x2="616" y2="316" stroke-width="2"/>
+    <circle class="mut" cx="600" cy="336" r="3"/>
+    <text class="mut" x="600" y="370" font-size="13" text-anchor="middle">+ a Linux box, and more</text>
+  </g>
+
+  <!-- pairing -->
+  <rect class="chip" x="148" y="384" width="144" height="44" rx="10" stroke-width="2"/>
+  <text class="ink mono" x="220" y="414" font-size="22" font-weight="700" text-anchor="middle" letter-spacing="2">482 915</text>
+  <rect class="chip" x="908" y="384" width="144" height="44" rx="10" stroke-width="2"/>
+  <text class="ink mono" x="980" y="414" font-size="22" font-weight="700" text-anchor="middle" letter-spacing="2">482 915</text>
+  <line class="dash" x1="300" y1="406" x2="900" y2="406" stroke-width="1.5" stroke-dasharray="5 6"/>
+  <rect class="gap" x="430" y="392" width="340" height="28"/>
+  <text class="mut" x="600" y="411" font-size="14" text-anchor="middle">paired once: the same code, confirmed on each side</text>
+
+  </g>
+
+  <!-- the monitor -->
+  <g transform="translate(0,70)">
+  <rect class="term" x="20" y="478" width="1160" height="124" rx="14" stroke-width="1.5"/>
+  <g class="mono" font-size="12.5">
+    <text class="tt" x="44" y="506" font-weight="700">agent-bridge monitor</text>
+    <text class="tm" x="236" y="506">every machine, agent and job at once</text>
+    <text class="tm" x="44" y="534" font-size="11" letter-spacing="1">MACHINES</text>
+    <text class="tt" x="44" y="556">laptop    macos    idle</text>
+    <text class="tt" x="44" y="578">buildbox  windows  busy  jobs 1</text>
+    <text class="tm" x="430" y="534" font-size="11" letter-spacing="1">AGENTS</text>
+    <text class="tt" x="430" y="556">laptop/claude   </text><text class="tg" x="560" y="556">working</text><text class="tm" x="626" y="556">Bash: agent-bridge…</text>
+    <rect x="420" y="563" width="372" height="22" rx="5" fill="#d29922" fill-opacity="0.16" stroke="#d29922" stroke-opacity="0.7"/>
+    <text class="tt" x="430" y="578">buildbox/codex  </text><text class="ta" x="560" y="578" font-weight="700">waiting</text><text class="ta" x="626" y="578">needs your approval</text>
+    <text class="tm" x="850" y="534" font-size="11" letter-spacing="1">JOBS</text>
+    <text class="tt" x="850" y="556">laptop → buildbox  tests</text>
+    <text class="tt" x="850" y="578">02-cargo-test of 3  </text><text class="tb" x="1020" y="578">running</text>
+  </g>
+  </g>
+</svg>

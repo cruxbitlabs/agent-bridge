@@ -11,6 +11,18 @@ agent-bridge buildbox fetch tests                 # its new commits, if any, as 
 agent-bridge buildbox done tests                  # remove it
 ```
 
+```mermaid
+flowchart LR
+  sync["sync<br/>a bundle of what the peer lacks"] --> job["job<br/>steps in its own worktree"]
+  job -->|foreground| res["each step: exit code<br/>and a one-line summary"]
+  job -->|--bg| bg["wait · logs --follow<br/>a done message when it ends"]
+  bg --> res
+  res -->|it made something| fetch["fetch: commits as from-peer/job<br/>get: a file from its build folder"]
+  res --> done["done<br/>the worktree goes"]
+  fetch --> done
+  res -. "fix, then sync again" .-> sync
+```
+
 All of these run inside the project's repo, on the client; `buildbox` is the peer's name (leave it out with a single
 peer, or set `default_peer`). In Claude Code, `/agent-bridge:offload` does this for a build or test run.
 

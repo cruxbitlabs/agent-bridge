@@ -45,7 +45,7 @@ the same 5 minutes (`--timeout S` changes that).
 
 ## Pairing in a terminal
 
-On each machine (with `agent-bridge` [on your PATH](install.md#2-put-agent-bridge-on-your-own-shells-path-optional-recommended)):
+On each machine (with `agent-bridge` [on your PATH](install.md#2-agent-bridge-in-your-terminal)):
 
 ```
 agent-bridge pair
@@ -357,6 +357,32 @@ from each, so when both screens show the same code, each machine holds the other
 its keys and nonce (a hash) before either reveals its nonce, so nothing in the middle can try codes until one
 matches: it would have to commit first, and then it's caught. Comparing the code replaces reading a fingerprint
 aloud. Nothing is written before your yes, and a wrong code or a timeout writes nothing.
+
+```mermaid
+sequenceDiagram
+  actor O as You (at both machines)
+  participant A as laptop
+  participant L as the LAN (mDNS)
+  participant B as buildbox
+  A->>L: announce: name, keys, and a commitment = hash(keys, nonce)
+  B->>L: announce the same
+  L-->>A: buildbox is pairing
+  L-->>B: laptop is pairing
+  Note over A,B: both have committed before either reveals its nonce
+  A->>L: reveal the nonce
+  B->>L: reveal the nonce
+  A->>A: buildbox's nonce matches its commitment?
+  B->>B: laptop's nonce matches its commitment?
+  Note over A,B: code = hash(both machines' names, users, addresses,<br/>host keys, client keys and both nonces)
+  A-->>O: CODE 482 913
+  B-->>O: CODE 482 913
+  O->>A: the same code? yes
+  O->>B: the same code? yes
+  Note over A,B: nothing is written before both yeses
+  A->>A: pin buildbox's host key, let its key in, sshd (your password)
+  B->>B: the same for laptop
+  A->>B: ping over SSH: the link works
+```
 
 That is also why an agent can start a pairing but never finish it: `pair --confirm` takes no code; it asks a person,
 at a terminal or in a dialog, for the code the other machine shows, and the code is never printed where the agent

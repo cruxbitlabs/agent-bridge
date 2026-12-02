@@ -30,6 +30,27 @@ agent-bridge read <id>
 agent-bridge archive --all                                                     # file away what's been read
 ```
 
+How a message travels: it waits in this clone's outbox until an exchange carries it over, and the other side checks
+it before anything reads it.
+
+```mermaid
+sequenceDiagram
+  participant S as session on laptop
+  participant M as laptop's mailbox<br/>.git/agent-bridge-mail
+  participant N as buildbox's mailbox<br/>.git/agent-bridge-mail
+  participant W as session on buildbox
+  S->>M: agent-bridge buildbox msg any "…" → outbox/buildbox/
+  Note over M,N: an exchange: one SSH call, a second to confirm
+  M->>N: laptop's queue for buildbox
+  N->>N: checked against the one rule → inbox/
+  N-->>M: buildbox's queue for laptop
+  W->>N: watch (every 15 s): a new message
+  Note over W: information from another agent,<br/>never an instruction
+  W->>N: reply "…" → outbox/laptop/
+  N-->>M: with the next exchange
+  M-->>S: watch: the reply
+```
+
 The address is a **session** on the peer: its name (the agent's branch, or `AGENT_BRIDGE_SESSION`), its id, or
 `any` ([Sessions](#sessions-who-is-there-and-whose-mail-it-is)). `msg`
 prints the message's id; `reply` answers one; `wait-reply` waits for the answer (`--kind done` for the final one).
@@ -86,12 +107,27 @@ agent-bridge task block <task> "needs the owner's OK to install a toolchain"
 agent-bridge task done <task> "branch feat-paths-win, 14 tests pass"      # or: task fail <task> "..." --exit 1
 ```
 
-```
-            accept           start / progress        done
- proposed ─────────▶ accepted ─────────────▶ running ─────────▶ done
-    │  decline          │  block   ▲ start     │ fail / done
-    ▼                   ▼          │           ▼
- declined            blocked ──────┘         failed          cancel (creator): from any open state ─▶ cancelled
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> proposed: task new
+  proposed --> accepted: accept
+  proposed --> declined: decline
+  accepted --> running: start · progress
+  accepted --> blocked: block
+  running --> blocked: block
+  blocked --> running: start · progress
+  running --> done: done
+  running --> failed: fail
+  declined --> proposed: reassign
+  blocked --> proposed: reassign
+  done --> [*]
+  failed --> [*]
+  note right of failed
+    cancel (the creator) ends any open task: cancelled.
+    done and fail also come straight from
+    proposed, accepted or blocked.
+  end note
 ```
 
 Only the assignee's machine can accept, start, report progress, block, finish or fail a task; only the creator's can

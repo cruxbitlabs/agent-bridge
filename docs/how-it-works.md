@@ -1,17 +1,67 @@
 # How it works
 
-```
- this machine (the client)                       a peer (over SSH: key-only, LAN-only)
- ─────────────────────────                       ──────────────────────────────────────────
- agent-bridge buildbox sync tests      ── bundle ──▶  <repo>/.claude/worktrees/bridge-<me>-tests  (branch bridge/<me>/tests-wt)
- agent-bridge buildbox job tests -c …  ── script ─▶  runner (detached): steps, logs, exit codes, summaries
- agent-bridge buildbox fetch tests     ◀─ bundle ──  new commits come back as branch from-buildbox/tests
- agent-bridge buildbox msg any "…"     ◀── JSON ──▶  <repo>/.git/agent-bridge-mail/{inbox,outbox,tasks,…}
- agent-bridge monitor                  ◀── JSON ──   the peer's activity journal
+```mermaid
+flowchart LR
+  subgraph here["this machine: the client"]
+    you([You]) --> agent["agent session<br/>Claude Code · Codex · Gemini · Grok"]
+    agent --> cli["agent-bridge client<br/>bin/agent-bridge · bin/agent-bridge.ps1"]
+    agent -. hooks .-> jhere[("activity journal")]
+    cli --- mhere[(".git/agent-bridge-mail<br/>outbox · inbox")]
+  end
+  subgraph peer["a peer: over SSH, key-only, LAN-only"]
+    side["peer side<br/>one script per command, on SSH's stdin"]
+    wt["job worktree + branch<br/>.claude/worktrees/bridge-&lt;me&gt;-&lt;job&gt;"]
+    runner["job runner, detached<br/>steps · logs · exit codes · summaries"]
+    mpeer[(".git/agent-bridge-mail")]
+    jpeer[("activity journal")]
+    side --> wt --> runner
+    side --- mpeer
+    side --- jpeer
+  end
+  cli == "sync: git bundle of what the peer lacks" ==> side
+  cli == "job · wait · logs · stop · done" ==> side
+  side -. "fetch: new commits, as a bundle" .-> cli
+  mhere <== "exchange: messages and tasks" ==> mpeer
+  jpeer -. "monitor: what happens there" .-> cli
 ```
 
 No server, no extra port, no cloud relay: SSH with a key that only works from your machine's addresses, and git on
 both sides.
+
+## A request, end to end
+
+What happens when you ask the agent on your laptop to run the tests on another machine:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor You
+  participant A as Claude Code (laptop)
+  participant C as agent-bridge client (laptop)
+  participant P as peer side (buildbox, over SSH)
+  participant R as job runner (buildbox)
+  You->>A: "Run the tests on the Windows machine"
+  A->>C: agent-bridge buildbox sync tests
+  C->>P: which commits do you have?
+  P-->>C: its branches
+  C->>P: a git bundle of only the missing commits
+  P->>P: worktree bridge-laptop-tests, on its own branch
+  A->>C: agent-bridge buildbox job tests -c 'cargo test --workspace'
+  C->>P: the job's steps
+  P->>R: start, detached from the SSH session
+  loop each step
+    R->>R: run it: its own log, exit code, one-line summary
+    R-->>C: the step's result
+  end
+  C-->>A: 01-cargo-test ✓ 214 passed
+  A-->>You: "The tests pass on Windows"
+  opt the job made commits
+    A->>C: agent-bridge buildbox fetch tests
+    P-->>C: a bundle, as branch from-buildbox/tests
+  end
+  A->>C: agent-bridge buildbox done tests
+  C->>P: remove the worktree and its build folder
+```
 
 ## Client and peer
 

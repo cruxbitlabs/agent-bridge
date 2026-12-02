@@ -1,5 +1,20 @@
 # agent-bridge
 
+**Your computers, working as one team of AI agents.** Let the agent on your laptop use your other machines: run the
+heavy builds on the fast one, test on Windows from a Mac, and hand work to the agent there. Nothing leaves your
+network.
+
+<p align="center"><img src="docs/images/hero.svg" alt="A macOS laptop and a Windows machine on one LAN, linked by SSH: the laptop's agent sends a git bundle and runs the tests there, results and tasks come back, and agent-bridge monitor shows every machine, agent and job." width="100%"></p>
+
+Once two machines are paired, just ask Claude:
+
+> *"Run the tests on the Windows machine."*\
+> *"Build this on the desktop, it's faster."*\
+> *"Hand the Linux packaging to the agent on buildbox."*\
+> *"What are the other machines doing?"*
+
+## What it does
+
 A Claude Code plugin that lets the agents on two or more machines on your LAN (macOS, Windows or Linux, in any mix)
 work together over plain SSH:
 
@@ -52,8 +67,7 @@ agent-bridge buildbox job tests -c 'cargo test --workspace'
 agent-bridge buildbox done tests
 ```
 
-Or ask Claude: "run the tests on the Windows machine", "hand the Linux packaging to the agent on buildbox", "what are
-the other machines doing?".
+Or ask Claude, in your own words (examples at the top).
 
 **Requirements:** git and OpenSSH everywhere; bash and jq on macOS and Linux (`avahi-utils` on Linux for pairing);
 PowerShell 7.4+ on Windows. `agent-bridge pair --check` tells you what's missing. Details in [Install](docs/install.md).
