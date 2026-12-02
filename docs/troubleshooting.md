@@ -13,10 +13,11 @@ right now, and why the others don't.
 
 ## Installing and running
 
-- **`agent-bridge: command not found` in a terminal.** The plugin puts it on Claude Code's PATH, not your shell's:
-  `agent-bridge install-cli` ([Install](install.md#2-put-agent-bridge-on-your-own-shells-path-optional-recommended)),
-  or the full path `agent-bridge config` prints under `plugin:`. If install-cli says `~/.local/bin` isn't on your
-  PATH, add it to your shell's profile and open a new terminal.
+- **`agent-bridge: command not found` in a terminal.** Open a new terminal window: the PATH line is read when a
+  terminal starts. Still missing? No Claude Code session has started since the plugin was installed (the session puts
+  the command in place), or you turned that off with `install-cli --uninstall`: run `agent-bridge install-cli`
+  ([Install](install.md#2-agent-bridge-in-your-terminal)) through Claude, or the full path `agent-bridge config`
+  prints under `plugin:`. `agent-bridge install-cli --status` and `pair --check` say what's missing.
 - **`agent-bridge: no plugin at .../current/bin/agent-bridge`.** The plugin moved (an update, a reinstall) and no
   Claude Code session has started since to point the link at its new folder: start one, or run
   `agent-bridge install-cli` again from the plugin.

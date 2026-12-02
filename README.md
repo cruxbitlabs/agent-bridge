@@ -35,7 +35,8 @@ Then, on both machines at about the same time, in Claude Code:
 /agent-bridge:pair
 ```
 
-or in a terminal (after `agent-bridge install-cli`, which puts the command on your shell's PATH):
+or in a terminal (the first Claude Code session after installing puts `agent-bridge` there; open a new terminal
+window):
 
 ```
 agent-bridge pair --check     # what this machine still needs, if anything

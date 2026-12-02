@@ -115,6 +115,7 @@ echo "== 4. config and paths"
 T="$(mktemp -d "${TMPDIR:-/tmp}/agent-bridge-smoke.XXXXXX")"
 trap 'rm -rf "$T"' EXIT
 export XDG_CACHE_HOME="$T/xdg-cache" XDG_STATE_HOME="$T/xdg-state"   # never this user's own job history or activity journal
+export AGENT_BRIDGE_CLI=off   # Claude Code's session hook leaves this user's own agent-bridge command alone (section 12 tests it)
 if [ -n "$win" ]; then   # the PowerShell side keeps its files under the profile and LOCALAPPDATA: those go in here too
   T="$(cygpath -m "$T")"; mkdir -p "$T/win/home" "$T/win/local" "$T/win/roaming" "$T/win/tmp"
   export USERPROFILE="$T/win/home" HOME="$T/win/home" LOCALAPPDATA="$T/win/local" APPDATA="$T/win/roaming" TEMP="$T/win/tmp" TMP="$T/win/tmp"
@@ -1492,7 +1493,7 @@ abv="$("$AB" version)"
 for c in sh ${have_pwsh:+ps}; do
   if [ "$c" = ps ]; then IC=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else IC=("$AB"); fi
   F="$T/cli-$c"; mkdir -p "$F"; cur="$F/.local/share/agent-bridge/current"
-  ic() { env HOME="$F" XDG_DATA_HOME= XDG_STATE_HOME="$F/state" PATH="$F/.local/bin:$PATH" "$@"; }
+  ic() { env -u AGENT_BRIDGE_CLI HOME="$F" XDG_DATA_HOME= XDG_STATE_HOME="$F/state" PATH="$F/.local/bin:$PATH" "$@"; }
   ic "${IC[@]}" install-cli > /dev/null
   expect_out "install-cli ($c): agent-bridge runs from any folder" "$abv" ic sh -c 'cd / && agent-bridge version'
   check "install-cli ($c): again, nothing to do" test -z "$(ic "${IC[@]}" install-cli | grep -E '^(write|link) ')"
@@ -1510,6 +1511,19 @@ for c in sh ${have_pwsh:+ps}; do
   check "integrate ($c): the approval hook is the one that marks a session as waiting" sh -c "jq -r '.hooks.PermissionRequest[0].hooks[0].command' '$F/.codex/hooks.json' | grep -q 'hook notify --agent codex'"
   ic "${IC[@]}" install-cli --uninstall > /dev/null
   check "install-cli --uninstall ($c): the command and the link are gone" test ! -e "$F/.local/bin/agent-bridge" -a ! -L "$cur"
+  # A Claude Code session puts the command in place by itself, and ~/.local/bin on the PATH of the login shell's profile
+  hk() { if [ "$c" = ps ]; then echo '{}' | env -u AGENT_BRIDGE_CLI -u ZDOTDIR HOME="$1" XDG_DATA_HOME= XDG_STATE_HOME="$1/state" SHELL=/bin/zsh PATH="/usr/bin:/bin:$(dirname "$(command -v pwsh)"):$(dirname "$(command -v jq)")" pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" hook session-start --agent claude
+                                else echo '{}' | env -u AGENT_BRIDGE_CLI -u ZDOTDIR HOME="$1" XDG_DATA_HOME= XDG_STATE_HOME="$1/state" SHELL=/bin/zsh PATH="/usr/bin:/bin:$(dirname "$(command -v jq)")" "$AB" hook session-start --agent claude; fi; }
+  A="$T/auto-$c"; mkdir -p "$A"; hk "$A"; hk "$A"
+  check "auto ($c): a session puts the command in place" grep -qF "written by agent-bridge install-cli" "$A/.local/bin/agent-bridge"
+  check "auto ($c): and ~/.local/bin in the profile, once" test "$(grep -c 'added by agent-bridge install-cli' "$A/.zprofile")" = 1
+  check "auto ($c): a new login shell has the command" sh -c "env -u ZDOTDIR HOME='$A' PATH=/usr/bin:/bin zsh -lc 'agent-bridge version' 2>/dev/null | grep -qF '$abv' || ! command -v zsh"
+  env -u ZDOTDIR HOME="$A" XDG_DATA_HOME= SHELL=/bin/zsh "${IC[@]}" install-cli --uninstall > /dev/null
+  check "auto ($c): --uninstall takes the profile line out" test ! -s "$A/.zprofile" -o "$(grep -c 'agent-bridge' "$A/.zprofile")" = 0
+  hk "$A"
+  check "auto ($c): and after --uninstall, sessions leave the command out" test ! -e "$A/.local/bin/agent-bridge"
+  A="$T/auto-$c-foreign"; mkdir -p "$A/.local/bin"; echo mine > "$A/.local/bin/agent-bridge"; hk "$A"
+  check "auto ($c): a file that isn't agent-bridge's stays as it is" test "$(cat "$A/.local/bin/agent-bridge")" = mine -a ! -e "$A/.local/share/agent-bridge/current" -a ! -e "$A/.zprofile"
 done
 
 fi

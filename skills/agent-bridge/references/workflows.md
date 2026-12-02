@@ -11,7 +11,7 @@ Each one is a pipeline to follow step by step. Replace the example commands with
 
 1. `agent-bridge pair --check`: each `needs the owner:` line is for the owner to do first (show it, and stop until
    it's done). `agent-bridge discover`: what's on the LAN. Tell the owner to start pairing on the other machine (`/agent-bridge:pair` in
-   Claude Code there, or `agent-bridge pair` in a terminal there, after `agent-bridge install-cli` put it on PATH), then
+   Claude Code there, or `agent-bridge pair` in a terminal there, in a new terminal window once a Claude Code session there put it on PATH), then
    start this side: `agent-bridge pair --bg [<name>]`.
 2. `agent-bridge pair --status` until it shows `phase=code`. Tell the owner the other machine's name, address and
    host-key fingerprint from that output, and where this machine's code is: a window on this machine's desktop, for the owner to type on the other machine

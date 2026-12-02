@@ -485,6 +485,16 @@ worker_alive() { [ -f "$state_dir/pid" ] && kill -0 "$(cat "$state_dir/pid")" 2>
 # pair --check: what this machine still needs before it can pair, one line each: "ok", "warn" (pairing deals with it,
 # or it only matters sometimes) or "needs the owner:" with what to do. Read-only: nothing is announced, written or
 # asked. Exit 1 when something needs the owner. pair --bg runs it first.
+# Whether the owner can run agent-bridge in a terminal (for pairing there, and on the other machine): install-cli's state
+cli_check() { # <ok fn> <warn fn>
+  local st; st="$(bash "$plugin/lib/integrate/integrate.sh" install-cli --status 2>/dev/null)" || return 0
+  case $st in
+    *"command: none"*|*"is a link"*) "$2" "agent-bridge isn't a command in your terminal yet: agent-bridge install-cli puts it there (each new Claude Code session does it by itself)" ;;
+    *"on PATH: no"*) "$2" "agent-bridge is in ~/.local/bin, which isn't on your terminal's PATH: agent-bridge install-cli adds it to your shell's profile" ;;
+    *"on PATH: in new terminals"*) "$1" "agent-bridge in your terminal: open a new terminal window to have it" ;;
+    *) "$1" "agent-bridge in your terminal: ~/.local/bin/agent-bridge" ;;
+  esac
+}
 do_check() { # <accept: 1, or "" for --no-accept>
   local accept=$1 needs=0 b ips fk
   c_ok() { echo "ok    $*"; }; c_warn() { echo "warn  $*"; }; c_need() { echo "needs the owner: $*"; needs=$((needs + 1)); }
@@ -495,6 +505,7 @@ do_check() { # <accept: 1, or "" for --no-accept>
   if [ -n "$ips" ] && valid_list valid_ipv4 "$ips"; then c_ok "this machine: $self ($my_os, $my_user@$my_host, $ips)"; else c_need "a LAN IPv4 address: this machine has none"; fi
   [[ $my_user =~ ^[A-Za-z0-9._-]{1,64}$ ]] || c_need "a user name of letters, digits, . _ - only ('$my_user' can't be used for pairing)"
   if fk="$(fleet_hex)"; then c_ok "fleet $(fleet_id "$fk"): pairing with another member needs no code"; fi
+  cli_check c_ok c_warn
   if [ -n "$accept" ]; then
     if [ -r "$host_key_file" ]; then c_ok "SSH host key: $(ssh-keygen -lf "$host_key_file" 2>/dev/null | awk '{ print $2 }')"
     elif is_tty; then c_warn "no SSH host key yet: pair makes it first (sudo ssh-keygen -A; it opens nothing)"

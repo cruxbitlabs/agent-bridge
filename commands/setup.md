@@ -9,9 +9,11 @@ Use it when both machines have the plugin (or PowerShell 7 / bash and the plugin
 works. Run `agent-bridge discover` first: if the other machine shows up when it runs `pair`, pair.
 
 Pairing runs `agent-bridge pair` in a terminal on the other machine, or `/agent-bridge:pair` in Claude Code there. For
-a terminal, `agent-bridge install-cli --status` there says whether `agent-bridge` is on the shell's PATH; if not, offer
-`agent-bridge install-cli` (it writes `~/.local/bin/agent-bridge`, or `%LOCALAPPDATA%\agent-bridge\bin` on Windows; the
-user's OK first). Do the same here if the user wants to run it in their own terminal.
+a terminal, each Claude Code session there has put `agent-bridge` on the shell's PATH (the user opens a new terminal
+window); `agent-bridge install-cli --status` says whether it is. If it says `automatic: off`, the user turned it off:
+offer `agent-bridge install-cli` and run it only with their OK. Otherwise, when it's missing, run `agent-bridge
+install-cli` (it writes `~/.local/bin/agent-bridge` and, when needed, one line in the shell's profile, or
+`%LOCALAPPDATA%\agent-bridge\bin` on Windows) and say what it wrote. The same here.
 
 Otherwise (mDNS blocked, the peer has no plugin, or the user prefers it), walk the user through the manual steps
 below. Use the agent-bridge skill and the plugin's `docs/pairing.md` ("Setting up a link by hand"; `agent-bridge config` shows the plugin's folder). Go one step at a time, show each command

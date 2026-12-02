@@ -6,11 +6,16 @@
 #   agent-bridge integrate <codex|antigravity|gemini|grok> [--dry-run]   set it up (again: it's idempotent)
 #   agent-bridge integrate <cli> --uninstall                             remove what it set up, nothing else
 #   agent-bridge integrate --status                                      what is set up, for every CLI
-#   agent-bridge install-cli [--dry-run | --uninstall | --status]        the CLI on your shell's PATH (the owner's OK)
+#   agent-bridge install-cli [--dry-run | --uninstall | --status]        the CLI on your shell's PATH
+#   agent-bridge install-cli --auto                                      the same, quietly, from the plugin's session hook
 #
 # install-cli writes ~/.local/bin/agent-bridge, a small script (not a link) that runs the plugin through
 # ~/.local/share/agent-bridge/current, a link to the plugin's folder. Claude Code moves that folder when it updates the
-# plugin; the plugin's session hook points the link at the new one, so the command keeps working.
+# plugin; the plugin's session hook points the link at the new one, so the command keeps working. When ~/.local/bin
+# isn't on PATH, it adds one marked line to the shell's login profile (zsh: ~/.zprofile; bash: ~/.bash_profile, or
+# ~/.profile); --uninstall removes that line and nothing else. The plugin's session hook runs --auto when the command
+# isn't there yet: it never replaces a file that isn't agent-bridge's, and after --uninstall it stays away (the
+# marker file no-cli) until install-cli is run again.
 #
 # For each CLI:
 # - the CLI on PATH (install-cli, above);
@@ -26,7 +31,7 @@ here_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"; plugin="$(cd "$here
 die() { echo "agent-bridge: $*" >&2; exit 2; }
 what="${1:-}"; shift || true   # "integrate" or "install-cli"
 cli=""; mode=install
-while (( $# )); do case $1 in --dry-run) mode=dry ;; --uninstall) mode=uninstall ;; --status) mode=status ;; -*) die "integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status | install-cli [--dry-run|--uninstall|--status]" ;; *) cli=$1 ;; esac; shift; done
+while (( $# )); do case $1 in --dry-run) mode=dry ;; --uninstall) mode=uninstall ;; --status) mode=status ;; --auto) mode=auto ;; -*) die "integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status | install-cli [--dry-run|--uninstall|--status]" ;; *) cli=$1 ;; esac; shift; done
 H="$HOME"
 did() { if [ "$mode" = dry ]; then echo "would: $*"; else echo "$*"; fi; }
 run() { [ "$mode" = dry ] || "$@"; }
@@ -44,14 +49,39 @@ wrapper_text() {
   printf 'exec "$c" "$@"\n'
 }
 is_ours() { [ -f "$1" ] && [ ! -L "$1" ] && grep -qF "$WRAPPER_MARK" "$1"; }
-on_path_note() { case ":$PATH:" in *":$lb:"*) ;; *) echo "note: $lb isn't on your PATH: add it in your shell's profile (export PATH=\"\$HOME/.local/bin:\$PATH\"), then open a new terminal" ;; esac; }
+no_cli="${XDG_DATA_HOME:-$H/.local/share}/agent-bridge/no-cli"   # install-cli --uninstall: the session hook stays away
+# ~/.local/bin on the terminal's PATH: one marked line in the login shell's profile, when nothing there has it already
+PROFILE_MARK="# added by agent-bridge install-cli (agent-bridge install-cli --uninstall removes it)"
+profile_file() { # the profile a new terminal of the user's login shell reads; none for a shell we don't know
+  case "${SHELL##*/}" in
+    zsh) echo "${ZDOTDIR:-$H}/.zprofile" ;;
+    bash) if [ -f "$H/.bash_profile" ]; then echo "$H/.bash_profile"; elif [ -f "$H/.bash_login" ]; then echo "$H/.bash_login"; else echo "$H/.profile"; fi ;;
+    sh|dash|ksh) echo "$H/.profile" ;;
+  esac
+}
+profiles_with_line() { local f; for f in "${ZDOTDIR:-$H}/.zprofile" "$H/.bash_profile" "$H/.bash_login" "$H/.profile"; do [ -f "$f" ] && grep -qF "$PROFILE_MARK" "$f" && echo "$f"; done; true; }
+path_has_lb() { # on PATH already, or set up by a startup file of the user's shell
+  case ":$PATH:" in *":$lb:"*) return 0 ;; esac
+  local f; for f in "${ZDOTDIR:-$H}"/.zshenv "${ZDOTDIR:-$H}"/.zprofile "${ZDOTDIR:-$H}"/.zshrc "$H/.bash_profile" "$H/.bash_login" "$H/.profile" "$H/.bashrc"; do
+    [ -f "$f" ] && grep -qE '(\$HOME|\$\{HOME\}|~|'"$H"')/\.local/bin' "$f" && return 0
+  done; return 1
+}
+cli_path() {
+  path_has_lb && return 0
+  local p; p="$(profile_file)"
+  if [ -z "$p" ]; then echo "note: $lb isn't on your PATH: add it in your shell's profile (export PATH=\"\$HOME/.local/bin:\$PATH\"), then open a new terminal"; return 0; fi
+  did "add $lb to your PATH in $p (new terminals see it)"
+  run sh -c 'printf "\nexport PATH=\"\$HOME/.local/bin:\$PATH\"  %s\n" "$2" >> "$1"' _ "$p" "$PROFILE_MARK"
+}
 cli_install() {
   [ ! -e "$wrapper" ] || [ -L "$wrapper" ] || is_ours "$wrapper" || die "$wrapper exists and isn't agent-bridge's: move it away first"
+  if [ -e "$no_cli" ]; then did "remove $no_cli (the plugin's session hook keeps the command up to date again)"; run rm -f "$no_cli"; fi
   if [ "$(readlink "$cur" 2>/dev/null)" != "$plugin" ]; then did "link $cur -> $plugin"; run mkdir -p "$(dirname "$cur")"; run ln -sfn "$plugin" "$cur"; fi
   if ! is_ours "$wrapper" || [ "$(wrapper_text)" != "$(cat "$wrapper")" ]; then
     did "write $wrapper (runs $cur/bin/agent-bridge)"
     if [ "$mode" != dry ]; then mkdir -p "$lb"; rm -f "$wrapper"; wrapper_text > "$wrapper.tmp-$$" && chmod 755 "$wrapper.tmp-$$" && mv -f "$wrapper.tmp-$$" "$wrapper"; fi
   fi
+  cli_path
 }
 if [ "$what" = install-cli ]; then
   case $mode in
@@ -59,12 +89,27 @@ if [ "$what" = install-cli ]; then
       echo "plugin: $plugin"
       if [ -L "$cur" ]; then echo "link: $cur -> $(readlink "$cur")"; else echo "link: none (agent-bridge install-cli makes it)"; fi
       if is_ours "$wrapper"; then echo "command: $wrapper"; elif [ -L "$wrapper" ]; then echo "command: $wrapper is a link (from an older integrate): agent-bridge install-cli replaces it"; else echo "command: none (agent-bridge install-cli)"; fi
-      case ":$PATH:" in *":$lb:"*) echo "on PATH: yes ($lb)" ;; *) echo "on PATH: no ($lb isn't on PATH)" ;; esac ;;
+      if case ":$PATH:" in *":$lb:"*) true ;; *) false ;; esac; then echo "on PATH: yes ($lb)"
+      elif path_has_lb; then echo "on PATH: in new terminals ($lb, from your shell's profile)"
+      else echo "on PATH: no ($lb isn't on PATH: agent-bridge install-cli adds it)"; fi
+      if [ -e "$no_cli" ]; then echo "automatic: off (install-cli --uninstall turned it off; agent-bridge install-cli turns it back on)"
+      else echo "automatic: on (each Claude Code session puts the command in place when it's missing)"; fi ;;
     uninstall)
       if is_ours "$wrapper" || [ -L "$wrapper" ]; then did "remove $wrapper"; run rm -f "$wrapper"; fi
       if [ -L "$cur" ]; then did "remove $cur"; run rm -f "$cur"; fi
+      while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        did "remove the PATH line agent-bridge added to $p"
+        # (grep -v exits 1 when nothing else is left, and 2 on a real error: only then is the file left as it is)
+        run sh -c 'grep -vF "$2" "$1" > "$1.agent-bridge-tmp"; [ $? -le 1 ] && cat "$1.agent-bridge-tmp" > "$1"; rm -f "$1.agent-bridge-tmp"' _ "$p" "$PROFILE_MARK"
+      done < <(profiles_with_line)
+      if [ ! -e "$no_cli" ]; then did "write $no_cli (Claude Code sessions leave the command out from now on; agent-bridge install-cli brings it back)"; run mkdir -p "$(dirname "$no_cli")"; run touch "$no_cli"; fi
       echo "(other agent CLIs set up with integrate use them too: run integrate <cli> --uninstall for those)" ;;
-    *) cli_install; on_path_note
+    auto)   # from the plugin's session hook: quiet, and never in the owner's way
+      [ ! -e "$no_cli" ] || exit 0
+      [ ! -e "$wrapper" ] || [ -L "$wrapper" ] || is_ours "$wrapper" || exit 0
+      cli_install > /dev/null 2>&1 || true ;;
+    *) cli_install
       [ "$mode" = dry ] || echo "Done: 'agent-bridge' runs this plugin from any terminal on this machine (agent-bridge pair, agent-bridge peers...)." ;;
   esac
   exit 0

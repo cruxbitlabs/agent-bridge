@@ -9,7 +9,8 @@ itself).
 1. `agent-bridge pair --check`: if a `needs the owner:` line appears, show it to the user and stop until it's done;
    `warn` lines are worth a sentence. `agent-bridge discover` and show the user what's on the LAN. Ask them to start pairing on the other machine
    now: `/agent-bridge:pair` in Claude Code there, or `agent-bridge pair` in a terminal there (once `agent-bridge
-   install-cli` put it on that shell's PATH; ask Claude there, or run it with the path `agent-bridge config` prints).
+   install-cli` put it on that shell's PATH, which a Claude Code session there does by itself: a new terminal window
+   has it; or run it with the path `agent-bridge config` prints).
 2. `agent-bridge pair --bg $ARGUMENTS`, then `agent-bridge pair --status` until `phase=code` (or `phase=failed`: report
    the reason and stop).
 3. Show the user the other machine's name, address and host-key fingerprint, and tell them this machine's code is in a

@@ -90,7 +90,7 @@
 $ErrorActionPreference = 'Stop'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
-$AbVersion = '0.5.0'
+$AbVersion = '0.6.0'
 $Plugin = Split-Path -Parent $PSScriptRoot
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('agent-bridge-' + [guid]::NewGuid().ToString('N').Substring(0, 8))

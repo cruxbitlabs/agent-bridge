@@ -147,6 +147,7 @@ after it (`bridge-<self>-<job>`) and messages come `from` it, so:
 | `AGENT_BRIDGE_DISCOVERY` | How to find machines on the LAN: `dns-sd`, `avahi`, `pwsh`, or `off` (no discovery: pairing refuses, and the address-following step is skipped). Default: the first one available. |
 | `AGENT_BRIDGE_FLEET_KEY` | The fleet key file, instead of `~/.config/agent-bridge/fleet.key`. |
 | `AGENT_BRIDGE_FLEET_NET` | Where fleet joiners are let in from, overriding `fleet.network`. |
+| `AGENT_BRIDGE_CLI=off` | In Claude Code's environment: its sessions neither put the `agent-bridge` command in your terminal nor keep it on the plugin's current folder ([Install](install.md#2-agent-bridge-in-your-terminal)). |
 | `AGENT_BRIDGE_PAIR_SSHD=skip` | Pairing leaves this machine's SSH server alone (you manage it yourself). |
 | `AGENT_BRIDGE_PAIR_PING=skip` | No ping over the new link after pairing. |
 | `AGENT_BRIDGE_PAIR_NOTIFY=off` | No code window or notification (the code must then be read in a terminal). |

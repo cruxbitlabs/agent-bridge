@@ -4,13 +4,16 @@
 # this machine. The owner runs it: it changes that CLI's own files, and prints every one.
 #
 #   agent-bridge integrate <codex|antigravity|gemini|grok> [--dry-run] | <cli> --uninstall | --status
-#   agent-bridge install-cli [--dry-run | --uninstall | --status]        the CLI on your PATH (the owner's OK)
+#   agent-bridge install-cli [--dry-run | --uninstall | --status]        the CLI on your PATH
+#   agent-bridge install-cli --auto                                      the same, quietly, from the plugin's session hook
 #
 # The same as integrate.sh, with these differences on Windows: the skill is copied (links need administrator rights or
 # developer mode there; run integrate again after updating the plugin); install-cli writes
 # %LOCALAPPDATA%\agent-bridge\bin\agent-bridge.cmd (and an "agent-bridge" for Git Bash), that folder added to the
 # user's PATH, which run the plugin from the folder named in %LOCALAPPDATA%\agent-bridge\current.txt; the plugin's
-# session hook keeps that file on the plugin's current folder when Claude Code updates it.
+# session hook keeps that file on the plugin's current folder when Claude Code updates it. As in integrate.sh, the
+# session hook runs --auto while the command is missing, never over a file that isn't agent-bridge's, and never after
+# --uninstall (the marker file no-cli, next to current.txt), until install-cli is run again.
 $ErrorActionPreference = 'Stop'
 $Plugin = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
@@ -18,7 +21,7 @@ if (-not $OnWindows) { $Plugin = (& sh -c 'cd "$1" && pwd -P' _ $Plugin) }   # i
 function Stop-Usage([string]$m) { [Console]::Error.WriteLine("agent-bridge: $m"); exit 2 }
 $what = if ($args.Count) { [string]$args[0] } else { '' }   # "integrate" or "install-cli"
 $cli = ''; $mode = 'install'
-foreach ($a in @($args | Select-Object -Skip 1)) { switch ($a) { '--dry-run' { $mode = 'dry' } '--uninstall' { $mode = 'uninstall' } '--status' { $mode = 'status' } default { if ($a.StartsWith('-')) { Stop-Usage 'integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status | install-cli [--dry-run|--uninstall|--status]' }; $cli = $a } } }
+foreach ($a in @($args | Select-Object -Skip 1)) { switch ($a) { '--dry-run' { $mode = 'dry' } '--uninstall' { $mode = 'uninstall' } '--status' { $mode = 'status' } '--auto' { $mode = 'auto' } default { if ($a.StartsWith('-')) { Stop-Usage 'integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status | install-cli [--dry-run|--uninstall|--status]' }; $cli = $a } } }
 $H = $HOME
 $dry = $mode -eq 'dry'
 function Say-Did([string]$m) { if ($mode -eq 'dry') { "would: $m" } else { $m } }
@@ -32,6 +35,26 @@ if ($OnWindows) {
 } else {
     $Cur = "$(if ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } else { "$H/.local/share" })/agent-bridge/current"
     $CliBin = "$H/.local/bin"; $Wrapper = "$CliBin/agent-bridge"
+}
+$NoCli = if ($OnWindows) { Join-Path $AbData 'no-cli' } else { "$(Split-Path $Cur)/no-cli" }   # install-cli --uninstall: the session hook stays away
+# Not Windows: ~/.local/bin on the terminal's PATH through one marked line in the login shell's profile (as integrate.sh)
+$ProfileMark = '# added by agent-bridge install-cli (agent-bridge install-cli --uninstall removes it)'
+$ZDot = if ($env:ZDOTDIR) { $env:ZDOTDIR } else { $H }
+function Get-ProfileFile {
+    switch (Split-Path -Leaf ([string]$env:SHELL)) {
+        'zsh' { "$ZDot/.zprofile" }
+        'bash' { if (Test-Path -LiteralPath "$H/.bash_profile") { "$H/.bash_profile" } elseif (Test-Path -LiteralPath "$H/.bash_login") { "$H/.bash_login" } else { "$H/.profile" } }
+        { $_ -in 'sh', 'dash', 'ksh' } { "$H/.profile" }
+        default { '' }
+    }
+}
+function Get-ProfilesWithLine { foreach ($f in "$ZDot/.zprofile", "$H/.bash_profile", "$H/.bash_login", "$H/.profile") { if ((Test-Path -LiteralPath $f) -and [IO.File]::ReadAllText($f).Contains($ProfileMark)) { $f } } }
+function Test-PathHasBin {
+    if (@($env:PATH -split ':') -contains $CliBin) { return $true }
+    foreach ($f in "$ZDot/.zshenv", "$ZDot/.zprofile", "$ZDot/.zshrc", "$H/.bash_profile", "$H/.bash_login", "$H/.profile", "$H/.bashrc") {
+        if ((Test-Path -LiteralPath $f) -and [IO.File]::ReadAllText($f) -match ('(\$HOME|\$\{HOME\}|~|' + [regex]::Escape($H) + ')/\.local/bin')) { return $true }
+    }
+    $false
 }
 function Test-Ours([string]$f) { (Test-Path -LiteralPath $f) -and -not (Get-Item -LiteralPath $f -Force).LinkType -and [IO.File]::ReadAllText($f).Contains($WrapperMark) }
 function Get-CmdWrapper { "@echo off`r`nrem agent-bridge on your PATH ($WrapperMark; agent-bridge install-cli --uninstall removes it). It runs the`r`nrem plugin wherever Claude Code keeps it now: the plugin's session hook keeps current.txt pointing there.`r`nsetlocal`r`nset `"AB_ROOT=`"`r`nset /p AB_ROOT=<`"%LOCALAPPDATA%\agent-bridge\current.txt`"`r`nif not exist `"%AB_ROOT%\bin\agent-bridge.ps1`" (echo agent-bridge: no plugin at `"%AB_ROOT%`": start a Claude Code session once, or run install-cli from the plugin 1>&2& exit /b 2)`r`npwsh -NoProfile -ExecutionPolicy Bypass -File `"%AB_ROOT%\bin\agent-bridge.ps1`" %*`r`nexit /b %ERRORLEVEL%`r`n" }
@@ -54,7 +77,12 @@ function Add-UserPath([string]$Dir) {
     [Environment]::SetEnvironmentVariable('AGENT_BRIDGE_PATH_CHANGED', '1', 'User'); [Environment]::SetEnvironmentVariable('AGENT_BRIDGE_PATH_CHANGED', $null, 'User')   # (tells open programs)
     $true
 }
+function Test-UserPathHas([string]$Dir) {   # in the user PATH in the registry: new terminals have it
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+    try { @(([string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)) -split ';') -contains $Dir } finally { if ($k) { $k.Close() } }
+}
 function Install-Cli {
+    if (Test-Path -LiteralPath $NoCli) { Say-Did "remove $NoCli (the plugin's session hook keeps the command up to date again)"; if (-not $dry) { Remove-Item -LiteralPath $NoCli -Force } }
     foreach ($w in @($Wrapper) + $(if ($OnWindows) { @($ShWrapper) } else { @() })) {
         if ((Test-Path -LiteralPath $w) -and -not (Get-Item -LiteralPath $w -Force).LinkType -and -not (Test-Ours $w) -and -not ($OnWindows -and $w -eq $Wrapper -and [IO.File]::ReadAllText($w).Contains('agent-bridge.ps1'))) { Stop-Usage "$w exists and isn't agent-bridge's: move it away first" }
     }
@@ -72,7 +100,11 @@ function Install-Cli {
             Say-Did "write $Wrapper (runs $Cur/bin/agent-bridge)"
             if (-not $dry) { [void](New-Item -ItemType Directory -Force $CliBin); Remove-Item -LiteralPath $Wrapper -Force -ErrorAction SilentlyContinue; [IO.File]::WriteAllText($Wrapper, $text); & chmod 755 $Wrapper }
         }
-        if (@($env:PATH -split ':') -notcontains $CliBin) { "note: $CliBin isn't on your PATH: add it in your shell's profile (export PATH=`"`$HOME/.local/bin:`$PATH`"), then open a new terminal" }
+        if (-not (Test-PathHasBin)) {
+            $p = Get-ProfileFile
+            if (-not $p) { "note: $CliBin isn't on your PATH: add it in your shell's profile (export PATH=`"`$HOME/.local/bin:`$PATH`"), then open a new terminal" }
+            else { Say-Did "add $CliBin to your PATH in $p (new terminals see it)"; if (-not $dry) { [IO.File]::AppendAllText($p, "`nexport PATH=`"`$HOME/.local/bin:`$PATH`"  $ProfileMark`n") } }
+        }
     }
 }
 if ($what -eq 'install-cli') {
@@ -82,13 +114,26 @@ if ($what -eq 'install-cli') {
             if ($OnWindows) { "current: $(if (Test-Path -LiteralPath $CurFile) { "$CurFile -> $([IO.File]::ReadAllText($CurFile).Trim())" } else { 'none (agent-bridge install-cli makes it)' })" }
             else { "link: $(if (Test-Path -LiteralPath $Cur) { "$Cur -> $((Get-Item -LiteralPath $Cur -Force).LinkTarget)" } else { 'none (agent-bridge install-cli makes it)' })" }
             "command: $(if (Test-Ours $Wrapper) { $Wrapper } else { 'none (agent-bridge install-cli)' })"
-            "on PATH: $(if (Get-Command agent-bridge -ErrorAction SilentlyContinue) { "yes ($((Get-Command agent-bridge).Source))" } else { 'no' })"
+            "on PATH: $(if (Get-Command agent-bridge -ErrorAction SilentlyContinue) { "yes ($((Get-Command agent-bridge).Source))" } elseif ($(if ($OnWindows) { Test-UserPathHas $CliBin } else { Test-PathHasBin })) { "in new terminals ($CliBin, from your shell's profile)" } else { 'no' })"
+            "automatic: $(if (Test-Path -LiteralPath $NoCli) { 'off (install-cli --uninstall turned it off; agent-bridge install-cli turns it back on)' } else { "on (each Claude Code session puts the command in place when it's missing)" })"
         }
         'uninstall' {
             foreach ($w in @($Wrapper) + $(if ($OnWindows) { @($ShWrapper) } else { @() })) { if (Test-Ours $w) { Say-Did "remove $w"; if (-not $dry) { Remove-Item -LiteralPath $w -Force } } }
             if ($OnWindows) { if (Test-Path -LiteralPath $CurFile) { Say-Did "remove $CurFile"; if (-not $dry) { Remove-Item -LiteralPath $CurFile -Force } } }
             elseif (Test-Path -LiteralPath $Cur) { Say-Did "remove $Cur"; if (-not $dry) { Remove-Item -LiteralPath $Cur -Force } }
+            if (-not $OnWindows) {
+                foreach ($p in @(Get-ProfilesWithLine)) {
+                    Say-Did "remove the PATH line agent-bridge added to $p"
+                    if (-not $dry) { [IO.File]::WriteAllLines($p, [string[]]@([IO.File]::ReadAllLines($p) | Where-Object { -not $_.Contains($ProfileMark) })) }
+                }
+            }
+            if (-not (Test-Path -LiteralPath $NoCli)) { Say-Did "write $NoCli (Claude Code sessions leave the command out from now on; agent-bridge install-cli brings it back)"; if (-not $dry) { [void](New-Item -ItemType Directory -Force (Split-Path $NoCli)); [IO.File]::WriteAllText($NoCli, '') } }
             '(other agent CLIs set up with integrate use them too: run integrate <cli> --uninstall for those)'
+        }
+        'auto' {   # from the plugin's session hook: quiet, and never in the owner's way
+            if (Test-Path -LiteralPath $NoCli) { exit 0 }
+            if ((Test-Path -LiteralPath $Wrapper) -and -not (Get-Item -LiteralPath $Wrapper -Force).LinkType -and -not (Test-Ours $Wrapper) -and -not ($OnWindows -and [IO.File]::ReadAllText($Wrapper).Contains('agent-bridge.ps1'))) { exit 0 }
+            try { [void](Install-Cli *>&1) } catch { }
         }
         default { Install-Cli; if (-not $dry) { "Done: 'agent-bridge' runs this plugin from any terminal on this machine (agent-bridge pair, agent-bridge peers...)." } }
     }

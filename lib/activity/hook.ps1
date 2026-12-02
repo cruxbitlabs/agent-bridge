@@ -15,18 +15,26 @@ try {
     $agent = 'claude'
     for ($i = 1; $i -lt $args.Count; $i++) { if ($args[$i] -eq '--agent' -and $i + 1 -lt $args.Count) { $agent = [string]$args[++$i] } }
     if ($agent -cnotmatch '^[a-z0-9-]{1,20}$') { $agent = 'other' }
-    # Claude Code moves the plugin when it updates it: keep install-cli's pointer on the folder this hook runs from (only
-    # once install-cli made it, and only from Claude Code's own hook, which always runs the plugin's current copy)
-    if ($ev -eq 'session-start' -and $agent -eq 'claude') {
+    # The agent-bridge command in the owner's terminals, from Claude Code's own hook only (it always runs the plugin's
+    # current copy): put it in place when it isn't there yet (install-cli --auto: never over a file that isn't
+    # agent-bridge's, and never after install-cli --uninstall), and since Claude Code moves the plugin when it updates
+    # it, keep install-cli's pointer on the folder this hook runs from. AGENT_BRIDGE_CLI=off leaves both alone.
+    if ($ev -eq 'session-start' -and $agent -eq 'claude' -and $env:AGENT_BRIDGE_CLI -ne 'off') {
         $abRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+        $abAuto = $false
         if ($IsWindows) {
             $abCur = Join-Path $env:LOCALAPPDATA 'agent-bridge\current.txt'
-            if ((Test-Path -LiteralPath $abCur) -and [IO.File]::ReadAllText($abCur).Trim() -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge.ps1")) { [IO.File]::WriteAllText($abCur, $abRoot) }
+            if (Test-Path -LiteralPath $abCur) { if ([IO.File]::ReadAllText($abCur).Trim() -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge.ps1")) { [IO.File]::WriteAllText($abCur, $abRoot) } }
+            else { $abAuto = $true }
         } else {
             $abRoot = (& sh -c 'cd "$1" && pwd -P' _ $abRoot)
             $abCur = "$(if ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } else { "$HOME/.local/share" })/agent-bridge/current"
             $l = Get-Item -LiteralPath $abCur -Force -ErrorAction SilentlyContinue
-            if ($l -and $l.LinkType -and $l.LinkTarget -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge")) { [void](New-Item -ItemType SymbolicLink -Force -Path $abCur -Target $abRoot) }
+            if ($l -and $l.LinkType) { if ($l.LinkTarget -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge")) { [void](New-Item -ItemType SymbolicLink -Force -Path $abCur -Target $abRoot) } }
+            elseif (-not $l) { $abAuto = $true }
+        }
+        if ($abAuto -and -not (Test-Path -LiteralPath (Join-Path (Split-Path $abCur) 'no-cli'))) {
+            try { [void](& "$abRoot/lib/integrate/integrate.ps1" install-cli --auto *>&1) } catch { }
         }
     }
     # UTF-8 whatever the console's code page (Windows reads stdin as the OEM one, which garbles prompts' text)

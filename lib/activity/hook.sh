@@ -20,11 +20,17 @@ ev="${1:-}"; shift || true
 agent=claude
 while (( $# )); do case $1 in --agent) agent="${2:-claude}"; shift 2 ;; *) shift ;; esac; done
 [[ $agent =~ ^[a-z0-9-]{1,20}$ ]] || agent=other
-# Claude Code moves the plugin when it updates it: keep install-cli's link on the folder this hook runs from (only once
-# install-cli made it, and only from Claude Code's own hook, which always runs the plugin's current copy)
-if [ "$ev" = session-start ] && [ "$agent" = claude ]; then
+# The agent-bridge command in the owner's terminals, from Claude Code's own hook only (it always runs the plugin's
+# current copy): put it in place when it isn't there yet (install-cli --auto: never over a file that isn't
+# agent-bridge's, and never after install-cli --uninstall), and since Claude Code moves the plugin when it updates it,
+# keep install-cli's link on the folder this hook runs from. AGENT_BRIDGE_CLI=off leaves both alone.
+if [ "$ev" = session-start ] && [ "$agent" = claude ] && [ "${AGENT_BRIDGE_CLI:-}" != off ]; then
   ab_cur="${XDG_DATA_HOME:-$HOME/.local/share}/agent-bridge/current"; ab_root="$(cd "$here_dir/../.." && pwd -P)"
-  if [ -L "$ab_cur" ] && [ "$(readlink "$ab_cur")" != "$ab_root" ] && [ -x "$ab_root/bin/agent-bridge" ]; then ln -sfn "$ab_root" "$ab_cur" 2>/dev/null || true; fi
+  if [ -L "$ab_cur" ]; then
+    if [ "$(readlink "$ab_cur")" != "$ab_root" ] && [ -x "$ab_root/bin/agent-bridge" ]; then ln -sfn "$ab_root" "$ab_cur" 2>/dev/null || true; fi
+  elif [ ! -e "${ab_cur%/*}/no-cli" ] && [ -f "$ab_root/lib/integrate/integrate.sh" ]; then
+    bash "$ab_root/lib/integrate/integrate.sh" install-cli --auto < /dev/null > /dev/null 2>&1 || true
+  fi
 fi
 jq="$(command -v jq || echo /usr/bin/jq)"; [ -x "$jq" ] || exit 0
 payload="$(head -c 1048576)"

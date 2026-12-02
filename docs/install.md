@@ -32,32 +32,38 @@ credentials, so `git clone` of it has to work for you first.
 From then on, inside Claude Code sessions, `agent-bridge` is on the PATH, the `/agent-bridge:*` slash commands are
 there, and the `agent-bridge` skill tells Claude how to use it.
 
-## 2. Put `agent-bridge` on your own shell's PATH (optional, recommended)
+## 2. `agent-bridge` in your terminal
 
 Claude Code keeps the plugin in a versioned folder (`~/.claude/plugins/cache/cruxbitlabs/agent-bridge/<version>/`)
-that moves every time the plugin updates, so it isn't on your terminal's PATH. To run `agent-bridge pair` (or
-anything else) in a terminal:
+that moves every time the plugin updates, so it isn't on your terminal's PATH by itself. The plugin takes care of
+that: **the first Claude Code session after installing it puts `agent-bridge` in your terminal**, so `agent-bridge
+pair` (or anything else) works there. Open a new terminal window afterwards. The same by hand, or to look:
 
 ```
-agent-bridge install-cli            # ask Claude to run it, or use the full path that `agent-bridge config` prints
-agent-bridge install-cli --status   # what's there
+agent-bridge install-cli            # do it now (ask Claude to run it, or use the full path `agent-bridge config` prints)
+agent-bridge install-cli --status   # what's there, and whether the sessions keep it up to date
 agent-bridge install-cli --dry-run  # what it would do
 agent-bridge install-cli --uninstall
 ```
 
 | | macOS, Linux | Windows |
 |---|---|---|
-| The command | `~/.local/bin/agent-bridge` | `%LOCALAPPDATA%\agent-bridge\bin\agent-bridge.cmd`, plus `agent-bridge` for Git Bash; the folder is added to your user PATH |
+| The command | `~/.local/bin/agent-bridge` | `%LOCALAPPDATA%\agent-bridge\bin\agent-bridge.cmd`, plus `agent-bridge` for Git Bash |
+| On your PATH through | one line in your login shell's profile, only when `~/.local/bin` isn't on your PATH already: `~/.zprofile` (zsh), `~/.bash_profile` or `~/.profile` (bash) | the folder, added to your user PATH |
 | It runs the plugin from | `~/.local/share/agent-bridge/current`, a link to the plugin's folder | the folder named in `%LOCALAPPDATA%\agent-bridge\current.txt` |
 
 The command is a small script, not a link to the plugin's files. Each time a Claude Code session starts, the plugin's
-session hook points `current` at the folder that session runs from, so the command keeps working after an update
-(until a session has started once with the new version, it runs the previous one). If `~/.local/bin` isn't on your
-PATH, install-cli says so: add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile. On Windows the user
-PATH is edited in the registry as it is, so entries like `%USERPROFILE%\bin` stay as they were; open a new terminal
-afterwards.
+session hook puts the command in place if it's missing and points `current` at the folder that session runs from, so
+the command keeps working after an update (until a session has started once with the new version, it runs the
+previous one). The profile line ends in `# added by agent-bridge install-cli`; for another shell (fish...),
+install-cli prints the line to add instead. On Windows the user PATH is edited in the registry as it is, so entries
+like `%USERPROFILE%\bin` stay as they were.
 
-If you'd rather not, you can always run the full path that `agent-bridge config` prints under `plugin:`
+The session hook never replaces a file at that path that isn't agent-bridge's. If you'd rather not have the command,
+`agent-bridge install-cli --uninstall` removes it, the link and the profile line, and from then on sessions leave it
+out (`install-cli --status` says `automatic: off`) until you run `agent-bridge install-cli` again.
+`AGENT_BRIDGE_CLI=off` in Claude Code's environment does the same without removing anything. You can always run the
+full path that `agent-bridge config` prints under `plugin:` instead.
 (`<plugin>/bin/agent-bridge`, or `pwsh -File <plugin>\bin\agent-bridge.ps1` on Windows).
 
 ## 3. Check the machine
@@ -109,7 +115,7 @@ From `/plugin` in Claude Code (or let it update marketplace plugins by itself). 
 version: the two
 sides of a pairing, of a job and of the mailbox talk to each other. Nothing compares the versions for you (the peer
 side of a command always comes from the client that sends it), so a difference shows only in the mailbox, as a
-message one side refuses. After an update, start one Claude Code session so `install-cli`'s command follows the new folder.
+message one side refuses. After an update, start one Claude Code session so the `agent-bridge` command in your terminal follows the new folder.
 
 ## Uninstalling
 
@@ -119,7 +125,7 @@ On each machine, in this order:
    line and the peer's entry; run it on both machines of a pair).
 2. `agent-bridge advertise --uninstall` if you installed the advertiser, and `agent-bridge fleet leave` if you joined
    a fleet.
-3. `agent-bridge install-cli --uninstall`, and `agent-bridge integrate <cli> --uninstall` for each
+3. `agent-bridge install-cli --uninstall` (the command in your terminal and its profile line), and `agent-bridge integrate <cli> --uninstall` for each
    [other agent CLI](other-clis.md) you set up.
 4. `/plugin uninstall agent-bridge@cruxbitlabs`.
 5. If you want sshd back as it was: delete `/etc/ssh/sshd_config.d/010-agent-bridge.conf` and reload sshd

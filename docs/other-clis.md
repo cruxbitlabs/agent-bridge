@@ -13,7 +13,7 @@ agent-bridge integrate codex --uninstall
 
 It does four things, each idempotent:
 
-1. **`agent-bridge` on PATH**, through [install-cli](install.md#2-put-agent-bridge-on-your-own-shells-path-optional-recommended),
+1. **`agent-bridge` on PATH**, through [install-cli](install.md#2-agent-bridge-in-your-terminal),
    so it keeps working across plugin updates.
 2. **The skill**, linked into the CLI's skills folder (through the same link, so it follows updates; copied on
    Windows, where you run `integrate` again after an update):

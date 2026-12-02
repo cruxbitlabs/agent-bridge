@@ -637,6 +637,12 @@ function Get-CheckLines([bool]$Accept) {
     if (Test-List { param($x) Test-IPv4 $x } $ips) { & $ok "this machine: $Self ($MyOs, $MyUser@$MyHost, $ips)" } else { & $need 'a LAN IPv4 address: this machine has none' }
     if ($MyUser -notmatch '^[A-Za-z0-9._-]{1,64}$') { & $need "a user name of letters, digits, . _ - only ('$MyUser' can't be used for pairing)" }
     $fk = Get-FleetHex; if ($fk) { & $ok "fleet $(Get-FleetId $fk): pairing with another member needs no code" }
+    # Whether the owner can run agent-bridge in a terminal (for pairing there, and on the other machine): install-cli's state
+    $cst = try { (& pwsh -NoProfile -File (Join-Path $Root 'lib/integrate/integrate.ps1') install-cli --status 2>$null) -join "`n" } catch { '' }
+    if ($cst -match 'command: none') { & $warn "agent-bridge isn't a command in your terminal yet: agent-bridge install-cli puts it there (each new Claude Code session does it by itself)" }
+    elseif ($cst -match 'on PATH: no') { & $warn "agent-bridge isn't on your terminal's PATH: agent-bridge install-cli adds it" }
+    elseif ($cst -match 'on PATH: in new terminals') { & $ok 'agent-bridge in your terminal: open a new terminal window to have it' }
+    elseif ($cst) { & $ok 'agent-bridge in your terminal' }
     $setup = "in an elevated PowerShell 7: & '$(Join-Path $Root 'setup/enable-ssh-windows.ps1')' (it lets nobody in yet: pairing adds each peer)"
     if ($IsWindows) {
         try {
