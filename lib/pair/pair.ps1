@@ -353,10 +353,16 @@ function Grant-Peer([string]$p, [string]$ck, [string]$from) {
     if (Test-Admin) { & $Pwsh @a | Out-Host; if ($LASTEXITCODE -eq 0) { return "sshd: lets $p in from $from (key, firewall rule)" } }
     elseif ($env:AGENT_BRIDGE_UNATTENDED -eq '1') { }   # an unattended join (advertise): a UAC prompt nobody answers would block it
     else {
+        # The elevated window closes when it ends: its transcript says why it failed
+        $log = Join-Path $StateDir 'sshd.log'; Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
+        $why = ''
         try {
-            $proc = Start-Process -FilePath $Pwsh -ArgumentList (ConvertTo-ArgList $a) -Verb RunAs -Wait -PassThru
+            $proc = Start-Process -FilePath $Pwsh -ArgumentList (ConvertTo-ArgList ($a + @('-Log', $log))) -Verb RunAs -Wait -PassThru
             if ($proc.ExitCode -eq 0) { return "sshd: lets $p in from $from (key, firewall rule; approved in the UAC prompt)" }
-        } catch { }
+            $why = @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue | Where-Object { $_ -like 'FAILED: *' } | Select-Object -Last 1) -join ''
+            if (-not $why) { $why = "the elevated setup exited with $($proc.ExitCode)" }
+        } catch { $why = "the UAC prompt was declined or couldn't open ($($_.Exception.Message))" }
+        return "sshd: NOT updated ($($why -replace '^FAILED: ', '')). The owner runs, in an elevated PowerShell 7 here: & '$script' -Add -SourceIPs $from -PubKey '$line' -User $MyUser"
     }
     "sshd: NOT updated. The owner runs, in an elevated PowerShell 7 here: & '$script' -Add -SourceIPs $from -PubKey '$line' -User $MyUser"
 }
@@ -1002,7 +1008,16 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         if ($rc -eq 0) { break }; Start-Sleep 5
     }
     $last = ($out -split "`n")[-1]
-    if ($rc -eq 0) { Set-State 'done' (@("peer=$peer", 'link=up', "ping=$last") + $sshdKeep); Out-Line "Paired, and the link works: $last"; Out-Line "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)." }
+    # The ping goes this way only: when this machine's sshd wasn't updated, the other one can't come back in
+    $oneWay = $sshdLine -like 'sshd: NOT updated*'
+    if ($rc -eq 0 -and $oneWay) {
+        Set-State 'done' (@("peer=$peer", "link=one way: this machine reaches $peer, $peer can't reach this machine until its sshd lets it in", "ping=$last") + $sshdKeep)
+        Out-Line "Half paired: this machine reaches $peer ($last), but $peer can't reach this machine yet."
+        $i = $sshdLine.IndexOf('The owner runs'); $fix = if ($i -ge 0) { $sshdLine.Substring($i) } else { $sshdLine }
+        Out-Line "To finish: $fix"
+        $script:ExitCode = 1
+    }
+    elseif ($rc -eq 0) { Set-State 'done' (@("peer=$peer", 'link=up', "ping=$last") + $sshdKeep); Out-Line "Paired, and the link works: $last"; Out-Line "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)." }
     else { Set-State 'done' (@("peer=$peer", "link=down: $last") + $sshdKeep); Out-Line "Paired, but $peer doesn't answer over SSH yet: $last"; Out-Line "Check on $peer that its SSH server lets this machine in (its pair output says), then: agent-bridge $peer doctor" }
 }
 
@@ -1029,9 +1044,53 @@ function Invoke-Unpair([string[]]$A) {
 $AdvDir = Join-Path $CacheDir 'advertise'
 $AdvStartup = if ($env:APPDATA) { Join-Path $env:APPDATA 'Microsoft/Windows/Start Menu/Programs/Startup/agent-bridge-advertise.cmd' } else { '' }
 function Get-AdvProcs { if ($IsWindows) { @(Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe'" | Where-Object { $_.CommandLine -like '*pair.ps1*advertise*--run*' }) } else { @() } }
+# Whether a command line runs agent-bridge itself (the wrapper, a client, pair.sh or pair.ps1, directly or as the script
+# a shell or pwsh is given), not a shell running a command line that only mentions it (bash -c "...", pwsh -Command)
+function Test-AbSelfCmd([string]$cl) {
+    $name = '(^|[\\/])(agent-bridge(\.ps1|\.cmd)?|pair\.(sh|ps1))$'
+    $toks = @([regex]::Matches($cl, '"[^"]*"|\S+') | ForEach-Object { $_.Value.Trim('"') })
+    if (-not $toks.Count) { return $false }
+    if ($toks[0] -match $name) { return $true }
+    $leaf = Split-Path -Leaf $toks[0]
+    if ($leaf -notmatch '^((ba|z|da|k)?sh|pwsh|powershell)(\.exe)?$') { return $false }
+    $sh = $leaf -match '^(ba|z|da|k)?sh(\.exe)?$'
+    for ($i = 1; $i -lt $toks.Count; $i++) {
+        $t = $toks[$i]
+        if (-not $t.StartsWith('-')) { return $t -match $name }
+        if ($t -in '-c', '-Command', '-EncodedCommand' -or ($sh -and $t -cmatch '^-[a-zA-Z]*c[a-zA-Z]*$')) { return $false }
+        if ($t -in '-ExecutionPolicy', '-WindowStyle') { $i++ }
+    }
+    $false
+}
+# The process that started this advertiser: the nearest ancestor that isn't agent-bridge itself (the agent's shell, not
+# the wrapper in between, which may outlive it); 0 when there's none to follow
+function Get-AdvStarter {
+    $p = $PID
+    for ($i = 0; $i -lt 12; $i++) {
+        if ($IsWindows) {
+            $me = Get-CimInstance Win32_Process -Filter "ProcessId = $p" -ErrorAction SilentlyContinue
+            $p = if ($me) { [int]$me.ParentProcessId } else { 0 }
+            $cl = if ($p) { [string](Get-CimInstance Win32_Process -Filter "ProcessId = $p" -ErrorAction SilentlyContinue).CommandLine } else { '' }
+        } else {
+            $p = [int]("$(& ps -o ppid= -p $p 2>$null)".Trim() -replace '\D', '0')
+            $cl = if ($p -gt 1) { "$(& ps -o command= -p $p 2>$null)" } else { '' }
+        }
+        if ($p -le 1) { return 0 }
+        if (-not (Test-AbSelfCmd $cl)) { return $p }
+    }
+    0
+}
 function Invoke-Advertise([string[]]$A) {
     switch ($A[0]) {
         '--run' {
+            # Who it lives for. Run at logon (the Startup entry) it stays up; started from an agent session or a test it
+            # goes when that does (--keep: it stays), and any copy goes once its script is deleted (a temp folder, a
+            # scratchpad): no advertiser outlives what started it, announcing for days
+            $follow = 0
+            if ($A[1] -ne '--keep') {
+                if ($env:AGENT_BRIDGE_ADVERTISE_PARENT) { $follow = [int]$env:AGENT_BRIDGE_ADVERTISE_PARENT }
+                elseif ("$env:CLAUDECODE$env:CODEX_SANDBOX$env:GEMINI_CLI") { $follow = Get-AdvStarter }
+            }
             $hk = '-'; if ($k = Get-HostKey) { $hk = $k }
             $h = $null; $last = ''; $tick = 0; $tried = @{}
             # Fleet joins: with a fleet key and "fleet": {"accept": true}, answer a member's `pair --fleet` aimed at this machine
@@ -1039,6 +1098,9 @@ function Invoke-Advertise([string[]]$A) {
             if ($fk -and $Cfg.fleet -and $Cfg.fleet.accept -eq $true -and $hk -ne '-') { $fl = Get-FleetId $fk; $w = Start-Watch $PT (Join-Path ([IO.Path]::GetTempPath()) "ab-adv-$PID"); Write-FleetLog "advertise: accepting fleet joins ($fl)" }
             try {
                 while ($true) {   # re-announce when the addresses change, or the announcer stopped
+                    if (($follow -and -not (Get-Process -Id $follow -ErrorAction SilentlyContinue)) -or -not (Test-Path -LiteralPath $PSCommandPath)) {
+                        Write-FleetLog 'advertise: stopped (what started it is gone, or its script is)'; break
+                    }
                     if ($tick % 30 -eq 0) {
                         # "fleet accept off" reaches a running advertiser here (turning it on takes a restart of advertise)
                         $c = Read-Cfg
@@ -1083,7 +1145,8 @@ function Invoke-Advertise([string[]]$A) {
             $cmd = "@echo off`r`nstart `"`" /min `"$Pwsh`" -NoProfile -WindowStyle Hidden -File `"$(Join-Path $AdvDir 'lib/pair/pair.ps1')`" advertise --run`r`n"
             [IO.File]::WriteAllText($AdvStartup, $cmd)
             Get-AdvProcs | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
-            Start-Process -FilePath $Pwsh -ArgumentList (ConvertTo-ArgList @('-NoProfile', '-WindowStyle', 'Hidden', '-File', (Join-Path $AdvDir 'lib/pair/pair.ps1'), 'advertise', '--run')) -WindowStyle Hidden | Out-Null
+            # --keep: started from this command (maybe in an agent session), it's the logon one until the next logon
+            Start-Process -FilePath $Pwsh -ArgumentList (ConvertTo-ArgList @('-NoProfile', '-WindowStyle', 'Hidden', '-File', (Join-Path $AdvDir 'lib/pair/pair.ps1'), 'advertise', '--run', '--keep')) -WindowStyle Hidden | Out-Null
             Out-Line "Advertising $Self on the LAN from now on (and at every logon: $AdvStartup). Stop: agent-bridge advertise --uninstall"
             Out-Line "What it announces: name=$Self os=$MyOs host=$MyHost, this machine's addresses and SSH host key (public). No project, path or user name."
         }
@@ -1112,4 +1175,4 @@ switch ($cmd) {
     '_crypto' { switch ($rest[0]) { 'commit' { Out-Line (Get-Commit $rest[1]) } 'code' { Out-Line (Get-Code $rest[1] $rest[2]) } 'mac' { Out-Line (Get-Mac $rest[1] $rest[2] $rest[3] $rest[4]) } default { Stop-Usage '_crypto commit <side> | code <a> <b> | mac <key> <signer> <a> <b>' } } }
     default { Stop-Usage 'pair.ps1: discover | pair | unpair | advertise' }
 }
-exit 0
+exit $(if ($script:ExitCode) { $script:ExitCode } else { 0 })

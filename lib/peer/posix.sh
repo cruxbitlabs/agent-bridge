@@ -783,19 +783,47 @@ op_ping() {
     "$( [ -n "${AB_REPO:-}" ] && { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; } && echo 1 || echo 0)"
 }
 
+# Folders this machine's own setup says hold projects, whatever their name or volume, searched before the usual ones:
+# the folders of the repos the client already found here (AB_HINTS, "|"-separated), and of the projects Claude Code
+# has opened here (~/.claude.json, read with jq when it's there). Too-wide roots (/, the home folder, system folders)
+# are left to the list.
+ab_learned_bases() {
+  local p parent
+  {
+    [ -n "${AB_HINTS:-}" ] && tr '|' '\n' <<< "$AB_HINTS"
+    [ -f "$HOME/.claude.json" ] && command -v jq > /dev/null 2>&1 && jq -r '(.projects // {}) | keys[]' "$HOME/.claude.json" 2>/dev/null
+  } | while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    p="$(ab_expand "$p")"; parent="${p%/*}"
+    case $parent in "" | / | "$HOME" | /System* | /Library* | /usr* | /bin* | /sbin* | /etc* | /private* | /tmp* | /var* | /opt/homebrew*) continue ;; esac
+    [ -d "$parent" ] && printf '%s\n' "$parent"
+  done
+}
+
 # Where this project's clone is on this machine: repos that hold its first commit, the configured one first, then
-# the usual source folders (three levels down; worktrees, dependency and system folders skipped). AB_CHECK=<path>
-# checks just that one.
+# the folders learned from this machine's setup, then the usual source folders (three levels down; worktrees,
+# dependency and system folders skipped). AB_CHECK=<path> checks just that one.
 op_locate_repo() {
   local root="${AB_ROOT_COMMIT:-}" d g seen=" " n=0 base
   [[ $root =~ ^[0-9a-f]{40,64}$ ]] || ab_fail "locate_repo needs the project's first commit"
   ab_has_root() { { [ -d "$1/.git" ] || [ -f "$1/.git" ]; } && git -C "$1" cat-file -e "$root^{commit}" 2>/dev/null; }
-  ab_found() { local r; r="$(cd "$1" 2>/dev/null && pwd -P)" || return 0; case $seen in *" $r "*) return 0 ;; esac; seen+="$r "; echo "REPO $1"; }
+  # One folder is one clone however it's spelled: by device and inode (macOS ignores case, so ~/GitHub/x and
+  # ~/github/x are the same folder, and pwd -P keeps the case it was given), by path where stat can't say
+  ab_found() {
+    local r; r="$(stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null)" || r=""
+    [ -n "$r" ] || r="$(cd "$1" 2>/dev/null && pwd -P)" || return 0
+    case $seen in *" $r "*) return 0 ;; esac; seen+="$r "; echo "REPO $1"
+  }
   if [ -n "${AB_CHECK:-}" ]; then d="$(ab_expand "$AB_CHECK")"; ab_has_root "$d" && ab_found "$d"; return 0; fi
   { [ -n "${AB_REPO:-}" ] && ab_has_root "$repo" && ab_found "$repo"
-  for base in "$HOME/src" "$HOME/code" "$HOME/GitHub" "$HOME/github" "$HOME/Projects" "$HOME/projects" "$HOME/dev" "$HOME/Developer" \
+  local -a learned=(); local scanned=$'
+' nl=$'
+'
+  while IFS= read -r base; do learned+=("$base"); done < <(ab_learned_bases)
+  for base in ${learned[@]+"${learned[@]}"} "$HOME/src" "$HOME/code" "$HOME/GitHub" "$HOME/github" "$HOME/Projects" "$HOME/projects" "$HOME/dev" "$HOME/Developer" \
       "$HOME/work" "$HOME/repos" "$HOME/git" "$HOME/source" "$HOME/workspace" "$HOME"; do
     [ -d "$base" ] || continue
+    case $scanned in *"$nl$base$nl"*) continue ;; esac; scanned+="$base$nl"
     while IFS= read -r g; do
       d="${g%/.git}"
       case $d in */.claude/worktrees/*) continue ;; esac

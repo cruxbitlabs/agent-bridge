@@ -754,8 +754,31 @@ function Op-Ping {
     $global:LASTEXITCODE = 0
 }
 
+# Folders this machine's own setup says hold projects, whatever their drive or name, searched before the usual ones:
+# the folders of the repos the client already found here ($AB_HINTS, "|"-separated), and of the projects Claude Code
+# has opened here (~/.claude.json). Too-wide roots (a drive, the home folder, system folders) are left to the list.
+function Get-LearnedBases([string]$h) {
+    $paths = @(if ($AB_HINTS) { $AB_HINTS -split '\|' })
+    $cj = Join-Path $h '.claude.json'
+    if (Test-Path -LiteralPath $cj) {
+        try { $paths += @(([IO.File]::ReadAllText($cj) | ConvertFrom-Json -AsHashtable).projects.Keys) } catch { }
+    }
+    $home_ = ($h -replace '\\', '/').TrimEnd('/').ToLowerInvariant(); $out = @(); $seen = @{}
+    foreach ($p in $paths) {
+        if (-not $p) { continue }
+        $parent = try { Split-Path -Parent ([IO.Path]::GetFullPath($p)) } catch { '' }
+        if (-not $parent) { continue }
+        $k = ($parent -replace '\\', '/').TrimEnd('/').ToLowerInvariant()
+        if ($seen[$k] -or $k -eq $home_ -or $k -match '^[a-z]:$' -or $k -match '/(windows|program files( \(x86\))?|programdata|appdata)(/|$)') { continue }
+        $seen[$k] = 1
+        if (Test-Path -LiteralPath $parent -PathType Container) { $out += ($parent -replace '\\', '/') }
+    }
+    $out
+}
+
 # Where this project's clone is on this machine: repos holding its first commit, the configured one first, then the
-# usual source folders (three levels down; worktrees, dependency and system folders skipped). $AB_CHECK: just that.
+# folders learned from this machine's setup, then the usual source folders (three levels down; worktrees, dependency
+# and system folders skipped). $AB_CHECK: just that.
 function Op-LocateRepo {
     if ($AB_ROOT_COMMIT -notmatch '^[0-9a-f]{40,64}$') { Fail 'locate_repo needs the project''s first commit' }
     $script:found = [Collections.Generic.List[string]]::new(); $seen = @{}
@@ -764,8 +787,11 @@ function Op-LocateRepo {
     if ($AB_CHECK) { if (& $has $AB_CHECK) { & $add $AB_CHECK }; foreach ($f in $script:found) { "REPO $f" }; $global:LASTEXITCODE = 0; return }
     if ($AB_REPO -and (& $has $Repo)) { & $add $Repo }
     $h = $env:USERPROFILE
-    $bases = @("$h/source/repos", "$h/src", "$h/code", "$h/GitHub", "$h/Projects", "$h/dev", "$h/repos", "$h/git", "$h/workspace", $h,
-        'C:/src', 'C:/dev', 'C:/code', 'C:/work', 'C:/repos', 'C:/git', 'D:/src', 'D:/dev', 'D:/code', 'D:/work', 'D:/repos', 'D:/git', 'D:/')
+    # The same folder names at the top of every fixed drive (repos often live on a second or third disk: E:\GitHub)
+    $drives = @(try { [IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { $_.Name.Substring(0, 2) } } catch { @('C:', 'D:') })
+    $bases = @(Get-LearnedBases $h) + @("$h/source/repos", "$h/src", "$h/code", "$h/GitHub", "$h/Projects", "$h/dev", "$h/repos", "$h/git", "$h/workspace", $h) +
+        @(foreach ($dv in $drives) { foreach ($nm in 'src', 'dev', 'code', 'work', 'repos', 'git', 'GitHub', 'Projects', 'source/repos') { "$dv/$nm" } }) + @('D:/')
+    $bk = @{}; $bases = @($bases | Where-Object { $k = ($_ -replace '\\', '/').TrimEnd('/').ToLowerInvariant(); if ($bk[$k]) { $false } else { $bk[$k] = 1; $true } })
     $skip = @('node_modules', 'target', '.cache', 'AppData', 'worktrees', '.git', 'Windows', 'Program Files', 'Program Files (x86)', 'ProgramData', '$Recycle.Bin')
     $n = 0
     foreach ($b in $bases) {

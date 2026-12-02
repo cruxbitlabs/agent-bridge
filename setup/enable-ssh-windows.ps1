@@ -45,9 +45,12 @@ param(
     [string]$User = $env:USERNAME,
     [int]$Port = 22,
     [switch]$Add,
-    [ValidatePattern('^(agent-bridge [a-z0-9-]+ to [a-z0-9-]+)?$')][string]$Remove = ''
+    [ValidatePattern('^(agent-bridge [a-z0-9-]+ to [a-z0-9-]+)?$')][string]$Remove = '',
+    [string]$Log = ''   # agent-bridge pair passes one: an elevated window closes, so its output would be lost
 )
 $ErrorActionPreference = 'Stop'
+if ($Log) { try { Start-Transcript -LiteralPath $Log -Force | Out-Null } catch { } }
+trap { if ($Log) { "FAILED: $($_.Exception.Message)" | Out-Host; try { Stop-Transcript | Out-Null } catch { } }; break }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this in an elevated PowerShell (Run as administrator).' }
 
@@ -58,6 +61,23 @@ $userSid = try { ([Security.Principal.NTAccount]::new($User)).Translate([Securit
 $isAdmin = ($userSid -and @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | Where-Object { "$($_.SID)" -eq $userSid }).Count -gt 0) -or
     ($userSid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)   # (this elevated shell is that user's)
 $adminKeys = "$env:ProgramData\ssh\administrators_authorized_keys"
+
+# Starts sshd only if it isn't running, and checks that it runs. Start-Service on a running sshd can fail ("disabled or
+# no enabled devices", seen with PowerShell 7.6 on Windows 11 26300), which stopped the script before the peer's key
+# was written; sc.exe is the fallback when Start-Service fails on a stopped one.
+function Start-Sshd {
+    if ((Get-Service sshd).Status -eq 'Running') { return }
+    try { Start-Service sshd } catch { & sc.exe start sshd | Out-Null }
+    try { (Get-Service sshd).WaitForStatus('Running', [TimeSpan]::FromSeconds(15)) } catch { }
+    if ((Get-Service sshd).Status -ne 'Running') { throw "sshd didn't start (Get-Service sshd says $((Get-Service sshd).Status)): see the System event log" }
+}
+function Restart-Sshd {
+    if ((Get-Service sshd).Status -eq 'Running') {
+        Stop-Service sshd
+        try { (Get-Service sshd).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch { }
+    }
+    Start-Sshd
+}
 $userHome = if ($userSid) { (Get-CimInstance Win32_UserProfile -Filter "SID='$userSid'" -ErrorAction SilentlyContinue).LocalPath }
 if (-not $userHome) { $userHome = $HOME }
 $keys = if ($isAdmin) { $adminKeys } else { "$userHome\.ssh\authorized_keys" }
@@ -112,6 +132,14 @@ $keyTag = if ($PubKey) { (($PubKey -split ' ', 3) + '')[2] } else { '' }   # "ag
 # 1. OpenSSH Server. On a machine that had none, the installer's firewall rule (any address) goes off before sshd
 #    first starts with its default settings (passwords on), and a failure below stops it again.
 $svc = Get-Service sshd -ErrorAction SilentlyContinue
+# A service Windows has marked for deletion still runs, can't be started, and is gone once it stops: restarting it would
+# take the SSH server away. Seen when a Windows OpenSSH.Server install waits for a reboot next to the OpenSSH MSI.
+$svcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\sshd'
+if ($svc -and (Get-ItemProperty $svcKey -ErrorAction SilentlyContinue).DeleteFlag -eq 1) {
+    $pending = @(Get-WindowsCapability -Online -Name 'OpenSSH.Server*' -ErrorAction SilentlyContinue | Where-Object State -ne 'Installed' | Where-Object State -ne 'NotPresent')
+    throw ("Windows has marked the sshd service for deletion$(if ($pending) { " (OpenSSH.Server is $($pending[0].State): it finishes at the next reboot)" }), so nothing was changed: " +
+        "restarting it would remove it. Restart Windows (or reinstall OpenSSH), check that 'Get-Service sshd' runs, then run this again.")
+}
 $fresh = -not $svc; $wasRunning = $svc -and $svc.Status -eq 'Running'; $startType = if ($svc) { $svc.StartType } else { 'Manual' }
 if ($fresh) {   # (an installed server, from Windows' optional features or the MSI, is used as it is: no slow, online lookup)
     $cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*'
@@ -121,7 +149,7 @@ if ($fresh) {   # (an installed server, from Windows' optional features or the M
 try {
 # Started at boot on a server this run installs (or one that was disabled); an existing one keeps the owner's choice
 if ($fresh -or $startType -eq 'Disabled') { Set-Service sshd -StartupType Automatic }
-Start-Service sshd   # creates the default sshd_config on first start
+Start-Sshd   # creates the default sshd_config on first start
 # The host key's public half is public (every client sees it): let this machine's users read it, so pairing can
 # announce it without an elevated shell. The private keys stay as the installer set them.
 $hkPub = "$env:ProgramData\ssh\ssh_host_ed25519_key.pub"
@@ -227,10 +255,11 @@ $pwsh = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
 if ($pwsh) { New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value $pwsh -PropertyType String -Force | Out-Null }
 else { Write-Warning 'PowerShell 7 (pwsh) is not installed: install it (winget install Microsoft.PowerShell) and run this again.' }
 
-Restart-Service sshd
+Restart-Sshd
 } catch {
     # Leave a server this run brought up the way it found it: stopped, and not started at boot
     if (-not $wasRunning) { Stop-Service sshd -ErrorAction SilentlyContinue }
+    else { try { Start-Sshd } catch { Write-Warning "sshd was running before this run and is not now: $_" } }   # others use it too
     if ($fresh -or -not $wasRunning) { Set-Service sshd -StartupType $startType -ErrorAction SilentlyContinue }
     throw
 }

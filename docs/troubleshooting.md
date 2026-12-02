@@ -45,7 +45,13 @@ right now, and why the others don't.
   state file changed while the dialog was open, so what you were shown isn't what would have been applied. Nothing
   was written; pair again.
 - **`sshd: NOT updated. The owner runs, on this machine: ...`.** The password prompt was cancelled, or none could be
-  shown. Run the command it names (sudo, or an elevated PowerShell 7 on Windows) on that machine.
+  shown, or the setup script failed. On Windows the reason is in brackets after "NOT updated" (the elevated window
+  closes when it ends, so pairing keeps its transcript in the pairing state folder, `sshd.log`). Run the command it
+  names (sudo, or an elevated PowerShell 7 on Windows) on that machine.
+- **`Half paired: this machine reaches <peer>, but <peer> can't reach this machine yet.`** The link check only runs
+  from this machine to the other one; when this machine's sshd wasn't updated, the other one still can't log in here.
+  `pair` exits with 1 and prints the command that finishes it. Run that, then `agent-bridge <peer> doctor` on the
+  other machine.
 - **`sshd: lets <user> in already (...); to add the hardening ...`.** Nothing keeps the peer out (the server doesn't
   limit who logs in); only the extra hardening for these logins is missing. Run the command when you can.
 - **`sshd: allows ..., but Remote Login is off`** (macOS). Turning Remote Login on needs Full Disk Access for the
@@ -136,6 +142,14 @@ right now, and why the others don't.
   need `-text` in `.gitattributes` (`doctor` warns).
 - **It hangs.** Windows `ssh.exe` can't connect out from inside an SSH session to that same machine; the Windows
   client refuses there with one line. Jobs start outside the session, so a job may use the client.
+- **"Windows has marked the sshd service for deletion"**, or `Start-Service sshd` fails with "disabled or no enabled
+  devices" while sshd is running. Two OpenSSH servers can claim the one `sshd` service: Windows' own (Optional
+  features, `C:\Windows\System32\OpenSSH`) and the MSI or winget one (`C:\Program Files\OpenSSH`). When Windows'
+  install waits for a reboot (`Get-WindowsCapability -Online -Name OpenSSH.Server*` says `InstallPending`), the
+  running service is marked for deletion: it can't be started, and it's gone once it stops. The setup script then
+  changes nothing rather than restart it. Keep one of the two: restart Windows and check `Get-Service sshd`, or remove
+  the one you don't use (`Remove-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0`, or uninstall the MSI),
+  then run the setup script again.
 - **`unpair` says "sshd: NOT updated".** An administrator's keys are in `administrators_authorized_keys`, which
   only an elevated PowerShell may change, and the UAC prompt wasn't approved: run the command it prints, in an
   elevated PowerShell 7 (`setup/enable-ssh-windows.ps1 -Remove 'agent-bridge <peer> to <this machine>'`). Until

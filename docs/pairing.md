@@ -212,10 +212,20 @@ agent-bridge buildbox doctor
 It checks the link both ways (ssh config, key, pin, name resolution, your address against what the peer accepts,
 the port, the login, the peer's tools, its sleep settings, the way back) with one `ok`/`warn`/`FAIL` line each and
 the fix. The first command that needs the project on the peer finds its clone there by itself (a clone holding the
-project's first commit, in the usual source folders: `~/src`, `~/code`, `~/GitHub`, `~/Projects`, `~/dev`, `~/work`,
-`~/repos`, ...; on Windows also `C:\src`, `D:\dev`, ...) and keeps it in `peers.json` as
-`peers.<peer>.repos.<project>`. With several candidates: `agent-bridge buildbox locate-repo` lists them, and
-`locate-repo --save <path>` picks one.
+project's first commit) and keeps it in `peers.json` as `peers.<peer>.repos.<project>`. It looks, in this order:
+
+1. **Where this machine already found clones on that peer.** The folders holding the other projects in
+   `peers.<peer>.repos` come first, so once one project is found (or saved) in an unusual place, such as
+   `E:\Labs\acme`, the others there are found by themselves.
+2. **Where the peer's own projects are.** These are the folders holding the projects Claude Code has opened on that
+   machine (its `~/.claude.json`), whatever their drive or name. The home folder, a whole drive and system folders
+   are too wide for this step, so they're left to step 3.
+3. **The usual source folders:** `~/src`, `~/code`, `~/GitHub`, `~/Projects`, `~/dev`, `~/work`, `~/repos`, ...; on
+   Windows also `src`, `dev`, `code`, `work`, `repos`, `git`, `GitHub`, `Projects` and `source\repos` at the top of
+   every local drive.
+
+One folder counts once however it's spelled (on macOS `~/GitHub` and `~/github` are the same folder). With several
+candidates: `agent-bridge buildbox locate-repo` lists them, and `locate-repo --save <path>` picks one.
 
 The peer's clone should ignore job worktrees: add `.claude/worktrees/` to its `.gitignore` or `.git/info/exclude`
 (`doctor` warns otherwise), so they don't show up in its owner's `git status`.
@@ -278,6 +288,12 @@ agent-bridge discover               # what's on the LAN right now: machines pair
 
 What `advertise` announces: the machine's agent-bridge name, OS, host name, addresses and SSH host key (all public).
 Never a project, a path or a user name.
+
+Installed, it runs for as long as the service does. `advertise --run` started by hand from an agent session (Claude
+Code, Codex, Gemini) stops when that session's shell does, and any copy stops once its own script is deleted (a temp
+folder, a scratchpad), so no advertiser is left announcing after a test or a session. To keep one you started from an
+agent session running, use `advertise --run --keep`. A test can name the process to follow in
+`AGENT_BRIDGE_ADVERTISE_PARENT`.
 
 ## Pairing by address, over a VPN
 

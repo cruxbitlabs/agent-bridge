@@ -1032,7 +1032,13 @@ pair_run() {
     out="$(AGENT_BRIDGE_DISCOVERY=off "$plugin/bin/agent-bridge" "$peer" ping 2>&1)" && { rc=0; break; }
     sleep 5
   done
-  if (( rc == 0 )); then
+  # The ping goes this way only: when this machine's sshd wasn't updated, the other one can't come back in
+  if (( rc == 0 )) && [[ "$sshd_line" == "sshd: NOT updated"* ]]; then
+    st "done" "peer=$peer" "sshd=$sshd_line" "link=one way: this machine reaches $peer, $peer can't reach this machine until its sshd lets it in" "ping=$(tail -1 <<< "$out")"
+    echo "Half paired: this machine reaches $peer ($(tail -1 <<< "$out")), but $peer can't reach this machine yet."
+    echo "To finish: ${sshd_line#sshd: NOT updated. }"
+    return 1
+  elif (( rc == 0 )); then
     st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=up" "ping=$(tail -1 <<< "$out")"
     echo "Paired, and the link works: $(tail -1 <<< "$out")"
     echo "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)."
@@ -1065,6 +1071,27 @@ adv_dir="${XDG_DATA_HOME:-$HOME/.local/share}/agent-bridge/advertise"
 adv_label=com.cruxbitlabs.agent-bridge.advertise
 adv_plist="$HOME/Library/LaunchAgents/$adv_label.plist"
 adv_unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/agent-bridge-advertise.service"
+# The process that started this advertiser: the nearest ancestor that isn't agent-bridge itself (the agent's shell,
+# not the wrapper in between, which may outlive it), "" when that's init or launchd
+# ab_self_cmd: 0 when a command line runs agent-bridge itself (the wrapper, a client, pair.sh or pair.ps1, directly or
+# as the script a shell or pwsh is given), not a shell running a command line that only mentions it (bash -c "...")
+ab_self_cmd() {
+  awk 'function ab(t) { return t ~ /(^|[\/\\])(agent-bridge(\.ps1|\.cmd)?|pair\.(sh|ps1))$/ }
+    { if (ab($1)) exit 0
+      n = split($1, x, /[\/\\]/); if (x[n] !~ /^((ba|z|da|k)?sh|pwsh)(\.exe)?$/) exit 1
+      for (i = 2; i <= NF; i++) { t = tolower($i)
+        if (t !~ /^-/) exit !ab($i)
+        if (t == "-c" || t == "-command" || t == "-encodedcommand" || (x[n] !~ /pwsh/ && $i ~ /^-[a-zA-Z]*c[a-zA-Z]*$/)) exit 1
+        if (t == "-executionpolicy" || t == "-windowstyle") i++ }
+      exit 1 }'
+}
+adv_starter() {
+  local p=$PPID
+  while [ -n "$p" ] && [ "$p" -gt 1 ] && ps -o command= -p "$p" 2>/dev/null | ab_self_cmd; do
+    p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+  done
+  [ -n "$p" ] && [ "$p" -gt 1 ] && echo "$p"
+}
 do_advertise() {
   case "${1:-}" in
     --run)
@@ -1075,7 +1102,16 @@ do_advertise() {
       if fk="$(fleet_hex)" && [ "$(cfg_fleet accept)" = true ] && [ "$hk" != - ]; then fl="$(fleet_id "$fk")"; acc=1
         raw="$(mktemp "${TMPDIR:-/tmp}/ab-adv.XXXXXX")"; wp="$(ds_watch "$PT" "$raw")"; flog "advertise: accepting fleet joins ($fl)"; fi
       trap '[ -z "$pid" ] || ds_unpublish "$pid"; [ -z "$wp" ] || ds_unpublish "$wp"; [ -z "$raw" ] || rm -f "$raw"; exit 0' INT TERM
-      while :; do   # re-announce when this machine's addresses change
+      # Who it lives for. Run as a service (launchd, systemd, the owner's own startup) it stays up; started from an
+      # agent session or a test it goes when that does (--keep: it stays), and any copy goes once its script is
+      # deleted (a temp folder, a scratchpad): no advertiser outlives what started it, announcing for days
+      local follow=""
+      if [ "${2:-}" != --keep ]; then
+        if [ -n "${AGENT_BRIDGE_ADVERTISE_PARENT:-}" ]; then follow="$AGENT_BRIDGE_ADVERTISE_PARENT"
+        elif [ -n "${CLAUDECODE:-}${CODEX_SANDBOX:-}${GEMINI_CLI:-}" ]; then follow="$(adv_starter)"; fi
+      fi
+      while [ -z "$follow" ] || kill -0 "$follow" 2>/dev/null; do   # re-announce when this machine's addresses change
+        [ -f "$src" ] || break
         if (( tick % 30 == 0 )); then
           # "fleet accept off" reaches a running advertiser here (turning it on takes a restart of advertise)
           CFG="$(cat "$user_cfg" 2>/dev/null || echo '{}')"
@@ -1107,7 +1143,10 @@ do_advertise() {
         # A publisher that died (mDNSResponder restarted, say) is started again at the next address check
         if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then last=""; pid=""; tick=$(( (tick / 30 + 1) * 30 - 1 )); fi
         sleep 2; tick=$(( tick + 1 ))
-      done ;;
+      done
+      flog "advertise: stopped (what started it is gone, or its script is)"
+      [ -z "$pid" ] || ds_unpublish "$pid"; [ -z "$wp" ] || ds_unpublish "$wp"; [ -z "$raw" ] || rm -f "$raw"
+      exit 0 ;;
     --install)
       ds_backend >/dev/null || exit 2
       # A copy of the plugin's scripts, so a plugin update (which moves its folder) doesn't break the running agent

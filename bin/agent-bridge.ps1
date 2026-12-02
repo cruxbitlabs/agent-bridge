@@ -90,7 +90,7 @@
 $ErrorActionPreference = 'Stop'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
-$AbVersion = '0.6.0'
+$AbVersion = '0.6.1'
 $Plugin = Split-Path -Parent $PSScriptRoot
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('agent-bridge-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -305,6 +305,11 @@ function Select-Peer {
 $script:LoadNoRepo = $false
 if ($Machine) { Use-MachineBox }
 function Get-RootCommit { "$(git -C $Here rev-list --max-parents=0 HEAD 2>$null | Select-Object -Last 1)" }
+# The clones already found on this peer (other projects): where they are tells the peer where to look first
+function Get-RepoHints {
+    $x = $Peers[$Peer]; if (-not $x) { return '' }
+    @(@(if ($x.repos) { $x.repos.Values }) + @($x.repo) | Where-Object { $_ -is [string] -and $_ }) -join '|'
+}
 # The peer has no "repo" for this project: look for its clone there (the same first commit) and keep what's found.
 # -NoStop: return the reason instead of stopping ($null when found), for doctor, which reports it and goes on.
 function Find-PeerRepo([switch]$NoStop) {
@@ -312,7 +317,7 @@ function Find-PeerRepo([switch]$NoStop) {
     if (-not $Here) { $why = "peer '$Peer' has no repo for this project, and this isn't a repository to look for" }
     else {
         Say "peer '$Peer' has no repo for project '$Project': looking for its clone there (the same first commit)..."
-        $r = Invoke-PeerOp locate_repo ([ordered]@{ AB_ROOT_COMMIT = (Get-RootCommit); AB_PROJECT = $Project }) -Timeout 120 -Capture
+        $r = Invoke-PeerOp locate_repo ([ordered]@{ AB_ROOT_COMMIT = (Get-RootCommit); AB_PROJECT = $Project; AB_HINTS = (Get-RepoHints) }) -Timeout 120 -Capture
         if ($r.Code) { $why = "couldn't look on $Peer for this project's clone (the line above says why)" }
         else {
             $found = @(($r.Out -split "`n") | Where-Object { $_.StartsWith('REPO ') } | ForEach-Object { $_.Substring(5).Trim() })
@@ -1561,7 +1566,7 @@ try {
             $script:LoadNoRepo = $true; Select-Peer
             if (-not $Here) { Stop-Usage "run it inside the project's repo" }
             if ($Pos.Count) { Stop-Usage 'locate-repo [--save <path>]' }
-            $vars = [ordered]@{ AB_ROOT_COMMIT = (Get-RootCommit); AB_PROJECT = $Project }
+            $vars = [ordered]@{ AB_ROOT_COMMIT = (Get-RootCommit); AB_PROJECT = $Project; AB_HINTS = (Get-RepoHints) }
             if ($Opt.save) { $vars.AB_CHECK = $Opt.save }
             $r = Invoke-PeerOp locate_repo $vars -Timeout 120 -Capture
             if ($r.Code) { $rc = $r.Code; break }

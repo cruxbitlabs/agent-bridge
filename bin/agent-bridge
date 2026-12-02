@@ -141,7 +141,7 @@
 set -eo pipefail
 shopt -s nullglob
 
-AB_VERSION=0.6.0
+AB_VERSION=0.6.1
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
 plugin="$(cd "$(dirname "$src")/.." && pwd -P)"   # the plugin's real folder (not install-cli's link to it, which can move)
@@ -319,11 +319,13 @@ root_commit() { git -C "$here" rev-list --max-parents=0 HEAD 2>/dev/null | tail 
 # try_locate_repo: 0 with p_repo set, or 1 with the reason in LOCATE_WHY (doctor reports it and goes on); locate_repo
 # stops with it.
 LOCATE_WHY=""
+# The clones already found on this peer (other projects): where they are tells the peer where to look first
+repo_hints() { peer_cfg '([($x.repos // {})[]] + [$x.repo // empty]) | map(select(type == "string" and . != "")) | join("|")'; }
 try_locate_repo() {
   local save="${1:-}" n
   [ -n "$here" ] || { LOCATE_WHY="peer '$peer' has no repo for this project, and this isn't a repository to look for"; return 1; }
   say "peer '$peer' has no repo for project '$project': looking for its clone there (the same first commit)..."
-  peer_op 120 locate_repo AB_ROOT_COMMIT "$(root_commit)" AB_PROJECT "$project" AB_CHECK "$save" > "$tmpd/locate" \
+  peer_op 120 locate_repo AB_ROOT_COMMIT "$(root_commit)" AB_PROJECT "$project" AB_CHECK "$save" AB_HINTS "$(repo_hints)" > "$tmpd/locate" \
     || { LOCATE_WHY="couldn't look on $peer for this project's clone (the line above says why)"; return 1; }
   strip_cr "$tmpd/locate"
   n="$(grep -c '^REPO ' "$tmpd/locate" || true)"
@@ -1496,7 +1498,7 @@ case "$cmd" in
       grep -q '^REPO ' "$tmpd/locate" || die "$opt_save on $peer isn't a clone of $project (it doesn't have its first commit)"
       save_repo "$opt_save"; exit 0
     fi
-    peer_op 120 locate_repo AB_ROOT_COMMIT "$(root_commit)" AB_PROJECT "$project" > "$tmpd/locate" || exit $?
+    peer_op 120 locate_repo AB_ROOT_COMMIT "$(root_commit)" AB_PROJECT "$project" AB_HINTS "$(repo_hints)" > "$tmpd/locate" || exit $?
     strip_cr "$tmpd/locate"
     if grep -q '^REPO ' "$tmpd/locate"; then sed -n 's/^REPO //p' "$tmpd/locate"; echo "(in use: ${p_repo:-none}. Keep one: agent-bridge $peer locate-repo --save <path>)"
     else echo "No clone of $project found on $peer."; exit 1; fi

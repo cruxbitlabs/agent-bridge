@@ -85,7 +85,7 @@ check "frontmatter values with ': ' are quoted" sh -c "! awk 'FNR == 1 { fm = 1;
 # A command a slash command runs must match its pre-approved rule: the peer goes in --peer, after the command
 check "slash commands name the peer with --peer, after the command" sh -c "! grep -n '\$ARGUMENTS [a-z]' '$root'/commands/*.md"
 check "enable-ssh-windows.ps1 refuses Windows PowerShell 5.1 (#Requires 7.4)" grep -qx '#Requires -Version 7.4' "$root/setup/enable-ssh-windows.ps1"
-check "enable-ssh-windows.ps1 turns the installer's any-address rule off before sshd first starts" awk '/Disable-NetFirewallRule/ && !d { d = NR } /^Start-Service sshd/ && !t { t = NR } END { exit !(d && t && d < t) }' "$root/setup/enable-ssh-windows.ps1"
+check "enable-ssh-windows.ps1 turns the installer's any-address rule off before sshd first starts" awk '/Disable-NetFirewallRule/ && !d { d = NR } /^Start-Sshd/ && !t { t = NR } END { exit !(d && t && d < t) }' "$root/setup/enable-ssh-windows.ps1"
 check "help: pair --confirm takes no code (bash)" sh -c "! '$AB' help | grep -q 'confirm <code>'"
 [ -z "$have_pwsh" ] || check "help: pair --confirm takes no code (PowerShell)" sh -c "! pwsh -NoProfile -File '$root/bin/agent-bridge.ps1' help | grep -q 'confirm <code>'"
 if command -v claude >/dev/null 2>&1; then check "claude plugin validate" claude plugin validate "$root"; fi
@@ -858,7 +858,8 @@ fleet_flow() { # <label> <client a> <client b> <same|diff|join>
     join)
       as "$A" "$2" fleet accept on --network 192.0.2.0/24 > /dev/null
       # exec: $! is the advertiser itself, so the kill below reaches it (a leftover would answer joins forever)
-      ( . "$A/env"; export PATH="$T/admin-bin:$PATH" AB_REC="$T/rec-unattended-$L" AGENT_BRIDGE_PAIR_SSHD=run AGENT_BRIDGE_SSHD_ETC="$T/sshetc-none"
+      # AGENT_BRIDGE_ADVERTISE_PARENT: it follows this test shell, so an interrupted run can't leave it announcing
+      ( . "$A/env"; export PATH="$T/admin-bin:$PATH" AB_REC="$T/rec-unattended-$L" AGENT_BRIDGE_PAIR_SSHD=run AGENT_BRIDGE_SSHD_ETC="$T/sshetc-none" AGENT_BRIDGE_ADVERTISE_PARENT=$$
         unset AGENT_BRIDGE_UNATTENDED   # the advertiser marks its own joins unattended
         if [ "$2" = sh ]; then exec bash "$root/lib/pair/pair.sh" advertise --run; else exec pwsh -NoProfile -File "$root/lib/pair/pair.ps1" advertise --run; fi ) > /dev/null 2>&1 &
       local ap=$!
