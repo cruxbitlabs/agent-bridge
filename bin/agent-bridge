@@ -1132,7 +1132,7 @@ make_msg() { # id kind to body reply_to   (also: MSG_TASK, MSG_DATA, MSG_THREAD,
       created_at: $at, created_epoch: $epoch, subject: $subject, body: $body,
       refs: ({job: $job, branch: $branch} | with_entries(select(.value != "")))}
      + (if $due != "" then {due_at: $due} else {} end) + (if $task != "" then {task: $task} else {} end)
-     + (if $expires != "" then {expires_epoch: (now | floor) + ($expires | tonumber) * 60} else {} end)
+     + (if $expires != "" then {expires_epoch: ((now | floor) + ($expires | tonumber) * 60)} else {} end)
      + (if $data != null then {data: $data} else {} end) + (if ($att[0] // [] | length) > 0 then {attachments: $att[0]} else {} end)
      + (if $sender != null then {sender: $sender} else {} end)'     | redact_msg
 }
