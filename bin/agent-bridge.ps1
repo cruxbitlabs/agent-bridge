@@ -1929,7 +1929,22 @@ function Add-HistoryFromMsg($m) {
 }
 function Get-TaskFold([object[]]$Events) {
     $list = [Collections.Generic.List[object]]::new(); $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($e in $Events) { if ($null -ne $e -and $ids.Add([string]$e.id)) { $list.Add($e) } }   # an id that is there twice counts once
+    # (an id that is there twice counts once, the same copy on every machine whatever order they came in: the least by
+    # stamp, sender, event and text, as the bash client's fold)
+    $pick = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $less = { param($a, $b)
+        $x = [long]$(if ($null -ne $a.created_epoch) { $a.created_epoch } else { 0 }); $y = [long]$(if ($null -ne $b.created_epoch) { $b.created_epoch } else { 0 })
+        if ($x -ne $y) { return $x -lt $y }
+        foreach ($f in { param($m) [string]$m.from }, { param($m) [string]$m.data.event }, { param($m) [string]$m.body }) {
+            $c = [string]::CompareOrdinal((& $f $a), (& $f $b)); if ($c -ne 0) { return $c -lt 0 }
+        }
+        $false
+    }
+    foreach ($e in $Events) {
+        if ($null -eq $e) { continue }; $k = [string]$e.id
+        if (-not $pick.ContainsKey($k) -or (& $less $e $pick[$k])) { $pick[$k] = $e }
+    }
+    foreach ($e in $Events) { if ($null -ne $e -and [object]::ReferenceEquals($pick[[string]$e.id], $e) -and $ids.Add([string]$e.id)) { $list.Add($e) } }
     $key = { param($e) @($(if ($e.data.event -ceq 'created') { 0 } else { 1 }), [long]$e.created_epoch, [long]$(if ($null -ne $e.seq) { $e.seq } else { 0 }), [string]$e.id) }
     $list.Sort([Comparison[object]] { param($a, $b)
             $ka = & $key $a; $kb = & $key $b

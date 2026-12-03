@@ -1612,7 +1612,10 @@ idle_now() { # the subscriptions just taken in, for sessions that are idle here 
 # may accept, decline, start, report progress, block, finish or fail it; only the creator's may cancel or reassign it;
 # either may add a note. Anything else stays in the timeline, marked rejected, and changes nothing.
 TASK_FOLD='def m: split("/")[0];
-  unique_by(.id) | sort_by([(if .data.event == "created" then 0 else 1 end), .created_epoch, (.seq // 0), .id])
+  # (an id that is there twice counts once, the same copy on every machine whatever order they came in: the least by
+  # stamp, sender, event and text; then the events in an order of their own, so every machine folds the same state)
+  group_by(.id) | map(sort_by([(.created_epoch // 0), (.from // ""), (.data.event // ""), (.body // "")]) | .[0])
+  | sort_by([(if .data.event == "created" then 0 else 1 end), .created_epoch, (.seq // 0), .id])
   | reduce .[] as $e ({rejected: [], timeline: []};
       ($e.data.event // "note") as $ev | (($e.from // "") | m) as $who
       | (if $ev == "created" then
