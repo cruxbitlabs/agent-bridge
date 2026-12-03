@@ -1015,6 +1015,14 @@ rm -rf "$b6"
 hq="$(awk 'match($0, /\$\(cat <<'"'"'?[A-Za-z_]+'"'"'?/) { t = substr($0, RSTART, RLENGTH); sub(/.*<</, "", t); gsub(/'"'"'/, "", t); tag = t; f = FILENAME; next }
   tag != "" { if ($0 == tag) { tag = ""; next } if (index($0, "'"'"'")) print f ":" FNR }' "$root/bin/agent-bridge" "$root/lib/integrate/mcp.sh" "$root/lib/activity/hook.sh" 2>/dev/null)"
 if [ -z "$hq" ]; then ok "no apostrophe in a heredoc inside \$( ) (bash 3.2 on macOS would not parse it)"; else bad "an apostrophe in a heredoc inside \$( ): $hq"; fi
+# bash 3.2 also misreads a case inside $( ) whose patterns have no opening paren: "syntax error near unexpected token",
+# at run time only (bash -n passes). Every pattern of such a case is written (pattern). (One line each: a case inside
+# $( ) that runs on to another line is reported too, to be written on one.)
+cq="$(awk '{ s = $0; while ((i = index(s, "$(case ")) > 0) { s = substr(s, i + 7); e = index(s, "esac"); if (!e) { print FILENAME ":" FNR; break }
+    b = substr(s, 1, e - 1); j = index(b, " in "); if (!j) { print FILENAME ":" FNR; break }; b = substr(b, j + 4); n = split(b, seg, ";;")
+    for (k = 1; k <= n; k++) { t = seg[k]; gsub(/^[ \t]+/, "", t); if (t != "" && substr(t, 1, 1) != "(") { print FILENAME ":" FNR; break } }
+    s = substr(s, e + 4) } }' "$root/bin/agent-bridge" "$root"/lib/*/*.sh "$root"/hooks/*.sh 2>/dev/null)"
+if [ -z "$cq" ]; then ok "every case inside \$( ) writes its patterns (pattern) (bash 3.2 on macOS would not run it)"; else bad "a case inside \$( ) with a pattern not in (): $cq"; fi
 # Capabilities (E1): only a client that asks gets them; serve answers a safe link for its sandbox (no docker) and a
 # messages-only one never; serve.ps1 (whose safe tier runs no jobs yet) never passes the ask on
 e1_caps() { ( os=Linux; AB_CAPS="$1"; eval "$(sed -n '/^ab_caps() {/,/^}/p' "$root/lib/peer/posix.sh")"; ab_caps ) 2>/dev/null; }
