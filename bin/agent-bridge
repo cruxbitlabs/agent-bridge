@@ -687,13 +687,26 @@ note_bad() { # <peer>
   printf '%s\t%s\t%s\t%s\n' "$now" "-" "$1" "$n rejected messages from $1 in 10 minutes: nothing is taken from it for 10 minutes (it resumes by itself)" >> "$mail/rejected.log"
 }
 # The rate a peer's messages are taken at: 60 a minute ("inbox": {"max_per_minute": N} in this user's config changes
-# it). Beyond that they stay in its outbox and come with the next exchange: nothing waits for the owner.
+# it). Counted in a ledger per peer (.rate-<peer>: "<epoch> <id>" for each message taken from it), by the machine that
+# delivered it, never by what its id says. Beyond the rate, a pull leaves the rest in the peer's outbox for the next
+# exchange (over_rate); what the peer pushed here itself beyond it is held for the owner (keep_out, past_rate).
+rate_max() { local max; load_inbox_rules; max="$("$jq" -r '.max_per_minute | numbers | floor' <<< "$inbox_rules" 2>/dev/null)"; is_num "$max" && (( 10#$max > 0 )) || max=60; echo "$max"; }
+rate_count() { awk -v t=$(( $(date +%s) - 60 )) '$1 + 0 >= t { n++ } END { print n + 0 }' "$mail/.rate-$1" 2>/dev/null || echo 0; }
 over_rate() { # <peer>
-  local max n
-  load_inbox_rules
-  max="$("$jq" -r '.max_per_minute | numbers | floor' <<< "$inbox_rules" 2>/dev/null)"; is_num "$max" && (( 10#$max > 0 )) || max=60
-  n="$(find "$mail/inbox" "$mail/archive" "$mail/held" -name "*-$1-*.json" -mmin -1 2>/dev/null | wc -l | tr -d ' ')"
-  (( n >= 10#$max ))
+  local n; n="$(rate_count "$1")"; is_num "$n" || n=0
+  (( 10#$n >= 10#$(rate_max) ))
+}
+# past_rate <peer> <id>: 0 when this message is beyond the rate. A message taken once stays taken (its id is in the
+# ledger), so the answer doesn't change each time the inbox is looked at.
+past_rate() {
+  local f="$mail/.rate-$1" now n
+  [[ $2 =~ ^[A-Za-z0-9-]+$ ]] || return 0
+  ! grep -q " $2\$" "$f" 2>/dev/null || return 1
+  over_rate "$1" && return 0
+  now=$(date +%s)
+  # (an hour of it is kept: enough to know the messages still in the inbox, small whatever the peer sends)
+  { awk -v t=$(( now - 3600 )) '$1 + 0 >= t' "$f" 2>/dev/null; echo "$now $2"; } > "$f.tmp-$$" && mv -f "$f.tmp-$$" "$f"
+  return 1
 }
 # place_msg <temp file> <id>: into the inbox unless that id is already there or filed away. The first one wins (a hard
 # link never replaces a file), so two processes that pulled the same message leave one copy and reject nothing.
@@ -713,12 +726,11 @@ inbox_rules=""
 load_inbox_rules() { [ -n "$inbox_rules" ] || inbox_rules="$("$jq" -c '(.inbox | objects) // {}' <<< "$CFG" 2>/dev/null || echo '{}')"; }
 keep_out() {
   load_inbox_rules
-  [ "$inbox_rules" != '{}' ] || return 0
   [ ! -e "$mail/released/$2" ] || return 0
-  local from v3 pol why=""
+  local from v3 pol="accept" why=""
   read -r from v3 <<< "$("$jq" -r '"\(.from | split("/")[0]) \(if .protocol == "agent-bridge/3" then 1 else 0 end)"' "$1" 2>/dev/null)"
   [ -n "$from" ] || return 0
-  pol="$("$jq" -r --arg p "$from" '(.from | objects | .[$p] | strings) // "accept"' <<< "$inbox_rules" 2>/dev/null)"
+  [ "$inbox_rules" = '{}' ] || pol="$("$jq" -r --arg p "$from" '(.from | objects | .[$p] | strings) // "accept"' <<< "$inbox_rules" 2>/dev/null)"
   case $pol in
     refuse)
       reject_msg "$1" "$2" "$from" "this machine takes no messages from $from (\"inbox\" in its config)"
@@ -733,6 +745,8 @@ keep_out() {
       return 1 ;;
     hold) why="messages from $from are held for the owner" ;;
   esac
+  # (a peer that pushed more than max_per_minute here itself: what one pull leaves in its outbox, a push can't flood)
+  if [ -z "$why" ] && is_peer "$from" && past_rate "$from" "$2"; then why="more than $(rate_max) messages a minute from $from: held for the owner"; fi
   [ -n "$why" ] || return 0
   mkdir -p "$mail/held"; mv -f "$1" "$mail/held/$2.json" 2>/dev/null || return 0
   printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$2" "$from" "$why" >> "$mail/held.log"
@@ -2970,6 +2984,7 @@ case "$cmd" in
         mv -f "$tmpd/down" "$pf.down"; mv -f "$tmpd/down.nobox" "$pf.nobox"; echo "$nx" > "$pf.next"
         rm -rf "$tmpd" ) &
       echo "$!" > "$pf.pid"
+      disown "$!" 2>/dev/null || true   # (tracked by its pid file: bash 3.2 would print "Terminated" when poll_stop ends it)
     }
     # The link state, the waiting sessions and the peers without a mailbox, from the polls that have ended so far
     poll_report() {
@@ -3004,7 +3019,9 @@ case "$cmd" in
         if [ -f "$polls/$p.next" ] && nx="$(cat "$polls/$p.next")" && is_num "$nx" && (( now < 10#$nx )); then continue; fi
         poll_start "$p"
       done
-      [ -z "$ended" ] || poll_report
+      # (sessions there that wait for their owner: also from an exchange another process made, so a long poll that
+      # holds here doesn't keep that line back for up to 45 s)
+      if [ -n "$ended" ]; then poll_report; else wait_changes; fi
       found=0
       for f in "$mail"/inbox/*.json; do
         id="${f##*/}"; id="${id%.json}"

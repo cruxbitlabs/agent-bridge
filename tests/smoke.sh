@@ -1264,7 +1264,8 @@ sess_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   check "$L: and its sender files it under refused/, not sent/" test -f "$hbb/refused/$mr.json" -a ! -e "$hbb/sent/$mr.json"
   for i in 1 2 3 4; do Bs "" "$s1" alpha msg any "burst $i" > /dev/null; done
   Ac "$D/a-rate.json" inbox > /dev/null
-  if [ "$(grep -c 'messages a minute from beta' "$ha/held.log" 2>/dev/null)" -ge 2 ]; then ok "$L: beyond max_per_minute a peer's messages are held"; else bad "$L: the rate limit held $(grep -c 'a minute' "$ha/held.log" 2>/dev/null) message(s)"; fi
+  # (what the peer pushed here itself beyond max_per_minute is held for the owner; a pull leaves the rest in its outbox)
+  if [ "$(grep -c 'messages a minute from beta' "$ha/held.log" 2>/dev/null)" -ge 2 ]; then ok "$L: beyond max_per_minute a peer's pushed messages are held"; else bad "$L: the rate limit held $(grep -c 'a minute' "$ha/held.log" 2>/dev/null) message(s)"; fi
 }
 sess_flow sessions-bash sh sh
 if [ -n "$have_pwsh" ]; then sess_flow sessions-mixed sh ps; sess_flow sessions-pwsh ps ps; fi

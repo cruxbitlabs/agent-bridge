@@ -634,11 +634,31 @@ function Register-Bad([string]$p) {
     [IO.File]::AppendAllText("$Mail/rejected.log", "$now`t-`t$p`t$n rejected messages from $p in 10 minutes: nothing is taken from it for 10 minutes (it resumes by itself)`n")
 }
 # The rate a peer's messages are taken at: 60 a minute ("inbox": {"max_per_minute": N} in this user's config changes
-# it). Beyond that they stay in its outbox and come with the next exchange: nothing waits for the owner.
-function Test-OverRate([string]$p) {
+# it). Counted in a ledger per peer (.rate-<peer>: "<epoch> <id>" for each message taken from it), by the machine that
+# delivered it, never by what its id says. Beyond the rate, a pull leaves the rest in the peer's outbox for the next
+# exchange (Test-OverRate); what the peer pushed here itself beyond it is held for the owner (Get-KeepOut, Test-PastRate).
+function Get-RateMax {
     $max = 60; if ($Cfg.inbox -is [Collections.IDictionary] -and $Cfg.inbox.max_per_minute -is [ValueType] -and [double]$Cfg.inbox.max_per_minute -ge 1) { $max = [long][Math]::Floor([double]$Cfg.inbox.max_per_minute) }
-    $since = (Get-Date).AddMinutes(-1)
-    @(Get-ChildItem -LiteralPath "$Mail/inbox", "$Mail/archive", "$Mail/held" -Filter "*-$p-*.json" -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $since }).Count -ge $max
+    $max
+}
+function Get-RateLines([string]$p) { $f = "$Mail/.rate-$p"; if (Test-Path -LiteralPath $f) { @([IO.File]::ReadAllLines($f)) } else { @() } }
+function Test-OverRate([string]$p) {
+    $t = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 60; $n = 0
+    foreach ($l in (Get-RateLines $p)) { $e = 0L; if ([long]::TryParse(($l -split ' ', 2)[0], [ref]$e) -and $e -ge $t) { $n++ } }
+    $n -ge (Get-RateMax)
+}
+# Test-PastRate <peer> <id>: $true when this message is beyond the rate. A message taken once stays taken (its id is
+# in the ledger), so the answer doesn't change each time the inbox is looked at.
+function Test-PastRate([string]$p, [string]$Id) {
+    if ($Id -cnotmatch '\A[A-Za-z0-9-]+\z') { return $true }
+    $lines = Get-RateLines $p
+    foreach ($l in $lines) { if ($l.EndsWith(" $Id", [StringComparison]::Ordinal)) { return $false } }
+    if (Test-OverRate $p) { return $true }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    # (an hour of it is kept: enough to know the messages still in the inbox, small whatever the peer sends)
+    $keep = @(foreach ($l in $lines) { $e = 0L; if ([long]::TryParse(($l -split ' ', 2)[0], [ref]$e) -and $e -ge $now - 3600) { $l } }) + "$now $Id"
+    Write-Atomic "$Mail/.rate-$p" (($keep -join "`n") + "`n")
+    $false
 }
 # Into the inbox unless that id is already there or filed away. The first one wins (a move that never replaces a
 # file), so two processes that pulled the same message leave one copy and reject nothing.
@@ -654,7 +674,7 @@ function Add-ToInbox([string]$Temp, [string]$Id) {
 # max_per_minute: beyond that many from one peer within a minute, the rest are held. A message the owner released stays.
 # Get-KeepOut <file> <id>: 0 when the message stays, 1 when it was refused, 2 when it was held (the file is moved)
 function Get-KeepOut([string]$File, [string]$Id) {
-    $rules = $Cfg.inbox; if ($rules -isnot [Collections.IDictionary] -or -not $rules.Count) { return 0 }
+    $rules = $Cfg.inbox; if ($rules -isnot [Collections.IDictionary]) { $rules = @{} }
     if (Test-Path -LiteralPath "$Mail/released/$Id") { return 0 }
     $m = try { Read-Msg $File } catch { return 0 }
     $from = ([string]$m.from -split '/')[0]; if (-not $from) { return 0 }
@@ -674,6 +694,8 @@ function Get-KeepOut([string]$File, [string]$Id) {
         return 1
     }
     if ($pol -ceq 'hold') { $why = "messages from $from are held for the owner" }
+    # (a peer that pushed more than max_per_minute here itself: what one pull leaves in its outbox, a push can't flood)
+    if (-not $why -and $Peers.Contains($from) -and (Test-PastRate $from $Id)) { $why = "more than $(Get-RateMax) messages a minute from ${from}: held for the owner" }
     if (-not $why) { return 0 }
     [void](New-Item -ItemType Directory -Force "$Mail/held")
     try { [IO.File]::Move($File, "$Mail/held/$Id.json", $true) } catch { return 0 }
@@ -3000,6 +3022,7 @@ try {
                     if (-not $Opt.quiet -and $nb -and $nb -ne $nobox) { "no mailbox for '$Project' on: $nb (no clone of it there yet)" }
                     $nobox = $nb
                 }
+                else { Get-WaitChanges }   # (also from an exchange another process made: a long poll that holds doesn't keep it back)
                 $found = $false
                 foreach ($f in Get-InboxFiles | Sort-Object Name) {
                     if ($seen.ContainsKey($f.BaseName) -or (Test-Read $f.BaseName)) { continue }

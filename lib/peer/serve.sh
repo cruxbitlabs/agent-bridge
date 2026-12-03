@@ -69,7 +69,7 @@ audit_end() { # <exit code> <decision>
   day="$(date +%Y%m%d)"; f="$d/$day.jsonl"
   # (a new day: the last one's final hash is signed with this machine's audit key, and days older than 30 go)
   if [ ! -f "$f" ]; then
-    last="$(ls "$d"/*.jsonl 2>/dev/null | tail -1)"
+    last="$(ls "$d"/*.jsonl 2>/dev/null | tail -1)" || last=""   # (none yet: under pipefail ls's failure would end serve)
     if [ -n "$last" ]; then
       key="${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/audit_ed25519"
       [ -f "$key" ] || ssh-keygen -q -t ed25519 -N '' -C agent-bridge-audit -f "$key" < /dev/null > /dev/null 2>&1 || true
@@ -83,7 +83,8 @@ audit_end() { # <exit code> <decision>
     '{ts: $ts, from: $from, tier: $tier, op: $op, args_sha256: $args, decision: $decision, rc: $rc, ms: $ms, prev: $prev}' 2>/dev/null)" || return 0
   printf '%s\n' "$line" >> "$f" 2>/dev/null || true
 }
-trap 'rc=$?; audit_end "$rc" "$( [ "$rc" = 0 ] && echo ok || echo "exit $rc")"; rm -rf "${tmpd:-/nonexistent}"' EXIT
+# (the audit line is best effort: nothing in it may change the exit code the client reads, 78 above all)
+trap 'rc=$?; audit_end "$rc" "$( [ "$rc" = 0 ] && echo ok || echo "exit $rc")" || true; rm -rf "${tmpd:-/nonexistent}"; exit "$rc"' EXIT
 
 [[ $peer =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || fail "sshd runs this, as the command of a key paired with --messages-only (serve --peer <name>)"
 [ -n "$jq" ] && [ -x "$jq" ] || fail "jq is needed on this machine"
