@@ -289,6 +289,31 @@ function Split-Steps([string]$Code) {
     }
 }
 
+# An agent on demand (E3, job --agent claude|codex): one step, "agent", that runs this machine's own agent CLI headless
+# in the job's worktree, with the prompt on its stdin (never on a command line), in its normal permission mode (never
+# a bypass: what needs a person's approval is refused, as no one is there to give it), for at most AB_AGENT_TIMEOUT
+# seconds (2 hours). Only over a full link: serve never passes AB_AGENT.
+function Get-AgentScript([string]$Jd, [string]$Agent) {
+    $t = [string](Get-Variable AB_AGENT_TIMEOUT -ValueOnly -ErrorAction SilentlyContinue); if (-not $t) { $t = '7200' }
+    $argl = switch -CaseSensitive ($Agent) { 'claude' { "'-p', '--output-format', 'text'" } 'codex' { "'exec', '-'" } default { Fail '--agent is claude or codex' } }
+    if ($t -cnotmatch '\A[0-9]{2,5}\z' -or [int]$t -lt 60 -or [int]$t -gt 86400) { Fail 'AB_AGENT_TIMEOUT is 60 to 86400 seconds' }
+    $p = Get-Unb64 ([string](Get-Variable AB_AGENT_PROMPT -ValueOnly -ErrorAction SilentlyContinue))
+    if (-not $p) { Fail 'an agent job needs a prompt' }
+    if ([Text.Encoding]::UTF8.GetByteCount($p) -gt 65536) { Fail 'the prompt is larger than 64 KB' }
+    [IO.File]::WriteAllText("$Jd\prompt.txt", $p)
+    $pf = "$Jd\prompt.txt" -replace "'", "''"
+    @"
+# step: agent
+`$cli = Get-Command $Agent -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not `$cli) { [Console]::Error.WriteLine('$Agent is not installed on $AB_PEER'); exit 127 }
+`$psi = [Diagnostics.ProcessStartInfo]::new(`$cli.Source); foreach (`$a in @($argl)) { `$psi.ArgumentList.Add(`$a) }
+`$psi.UseShellExecute = `$false; `$psi.RedirectStandardInput = `$true; `$psi.WorkingDirectory = (Get-Location).Path
+`$pr = [Diagnostics.Process]::Start(`$psi)
+`$in = [IO.File]::OpenRead('$pf'); try { `$in.CopyTo(`$pr.StandardInput.BaseStream) } finally { `$in.Close(); `$pr.StandardInput.Close() }
+if (-not `$pr.WaitForExit($t * 1000)) { `$pr.Kill(`$true); [Console]::Error.WriteLine('$Agent ran past its $t s'); exit 124 }
+exit `$pr.ExitCode
+"@
+}
 function Op-JobStart {
     Assert-Repo
     $wt = Get-Wt $Name
@@ -302,7 +327,8 @@ function Op-JobStart {
     [void](New-Item -ItemType Directory -Force (Get-BuildDir $Name))
     [IO.File]::WriteAllText("$(Get-BuildDir $Name)/.agent-bridge-origin", $Pfx)   # the sweep removes only build folders marked with its origin
     $jdWin = (Resolve-Path -LiteralPath $jd).Path
-    $user = Get-Unb64 $AB_USER_B64
+    $agent = [string](Get-Variable AB_AGENT -ValueOnly -ErrorAction SilentlyContinue)
+    $user = if ($agent) { Get-AgentScript $jdWin $agent } else { Get-Unb64 $AB_USER_B64 }   # (job --agent: this machine's own agent CLI, headless)
     $steps = @(Split-Steps $user)
     foreach ($s in $steps) { [IO.File]::WriteAllText("$jd/steps/$($s.Id).ps1", $s.Text) }
     $envMap = [ordered]@{}

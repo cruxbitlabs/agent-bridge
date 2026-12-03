@@ -297,6 +297,24 @@ ab_split_steps() {
     }' "$jd/user.sh" > "$jd/steps.txt"
 }
 ab_q() { printf '%s=%q\n' "$1" "$2"; }
+# An agent on demand (E3, job --agent claude|codex): one step, "agent", that runs this machine's own agent CLI headless
+# in the job's worktree, with the prompt on its stdin (never on a command line), in its normal permission mode (never
+# a bypass: what needs a person's approval is refused, as no one is there to give it), for at most AB_AGENT_TIMEOUT
+# seconds (2 hours). Only over a full link: serve never passes AB_AGENT, and the safe sandbox has no network for it.
+ab_agent_script() { # <job dir>: prints the job's script
+  local jd=$1 t="${AB_AGENT_TIMEOUT:-7200}" cmd
+  [ "${AB_SANDBOX:-}" != 1 ] || ab_fail "an agent runs only over a full link"
+  case ${AB_AGENT:-} in claude) cmd='claude -p --output-format text' ;; codex) cmd='codex exec -' ;; *) ab_fail "--agent is claude or codex" ;; esac
+  [[ $t =~ ^[0-9]{2,5}$ ]] && (( t >= 60 && t <= 86400 )) || ab_fail "AB_AGENT_TIMEOUT is 60 to 86400 seconds"
+  ab_unb64 "${AB_AGENT_PROMPT:-}" > "$jd/prompt.txt"
+  [ -s "$jd/prompt.txt" ] || ab_fail "an agent job needs a prompt"
+  (( $(wc -c < "$jd/prompt.txt") <= 65536 )) || ab_fail "the prompt is larger than 64 KB"
+  printf '# step: agent\n'
+  printf 'command -v %s > /dev/null 2>&1 || { echo "%s is not installed on %s" >&2; exit 127; }\n' "$AB_AGENT" "$AB_AGENT" "$AB_PEER"
+  # (a watchdog of its own: macOS has no timeout(1))
+  printf '%s < %q &\np=$!\n( sleep %s; kill -TERM "$p" 2>/dev/null; sleep 10; kill -KILL "$p" 2>/dev/null ) &\nw=$!\n' "$cmd" "$jd/prompt.txt" "$t"
+  printf 'wait "$p"; rc=$?\npkill -P "$w" 2>/dev/null; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null\nexit "$rc"\n'
+}
 
 # The repo's own build or test command (job --op build|test), from its config: package.json's scripts, a Cargo.toml,
 # a Makefile's target, go.mod, Package.swift, pyproject.toml (test only). The first one found, in that order.
@@ -323,7 +341,8 @@ op_job_start() {
   ab_init
   rm -rf "$jd"; mkdir -p "$jd/steps"
   echo "$pfx" > "$jd/origin"
-  if [ -n "${AB_OPNAME:-}" ]; then   # (job --op build|test: the repo's own command, found here)
+  if [ -n "${AB_AGENT:-}" ]; then ab_agent_script "$jd" > "$jd/user.sh" || exit $?   # (job --agent: this machine's own agent CLI, headless)
+  elif [ -n "${AB_OPNAME:-}" ]; then   # (job --op build|test: the repo's own command, found here)
     case $AB_OPNAME in build|test) ;; *) ab_fail "--op is build or test" ;; esac
     ab_op_cmd "$AB_OPNAME" "$wt" > "$jd/user.sh" || ab_fail "found no $AB_OPNAME command in the repo (package.json, Cargo.toml, Makefile, go.mod, Package.swift, pyproject.toml)"
     echo >> "$jd/user.sh"
