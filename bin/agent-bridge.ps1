@@ -130,7 +130,7 @@ function Test-Ver([string]$v) { $v -match '^\d{1,4}(\.\d{1,4}){1,3}$' }
 # (AB_VER), kept per mailbox in .ver-<peer>: a version, "-" (no plugin there) or "old" (an exchange that didn't say:
 # a peer from before 0.12). A feature needs that version or later. Not known yet (no exchange so far): it still goes
 # (each row is the release that ships the feature: if log and role ship after subscribe, their rows move with them)
-function Get-FeatureMin([string]$F) { switch -CaseSensitive ($F) { 'subscribe' { '0.12.0' } 'log' { '0.12.0' } 'role' { '0.12.0' } 'pool' { '0.12.0' } 'artifact' { '0.13.0' } 'run' { '0.13.0' } 'hold' { '0.13.0' } default { '0.0.0' } } }
+function Get-FeatureMin([string]$F) { switch -CaseSensitive ($F) { 'subscribe' { '0.12.0' } 'log' { '0.12.0' } 'role' { '0.12.0' } 'pool' { '0.12.0' } 'artifact' { '0.13.0' } 'run' { '0.13.0' } 'hold' { '0.13.0' } 'relay' { '0.14.0' } default { '0.0.0' } } }
 function Test-VerWord([string]$V) { (Test-Ver $V) -or $V -ceq '-' -or $V -ceq 'old' }
 function Get-PeerVer([string]$Name) {
     $files = @("$MBox/.ver-$Name"); if ($Mail) { $files = @("$Mail/.ver-$Name") + $files }
@@ -1432,6 +1432,102 @@ function Import-Relay {   # what came for this machine's logs from another machi
         }
     }
 }
+# --- Relaying through a paired machine (D3): the bash client's reach_stamp, relay_pending, relay_keep, relay_take_in and
+# relay_out (read them). A machine that can't reach a peer hands what waits for it (AGENT_BRIDGE_RELAY_AFTER seconds,
+# 2 minutes) to another peer that said it reached that one lately (its LINKS, in .links-<peer> beside the machine's
+# mailbox), with that peer's name as the envelope's route, signed again with this machine's own signing key. The machine
+# it was for takes it only when its route ends with the machine that delivered it and its author's machine signature
+# checks out against the key it learned from the author itself.
+function Get-StateRoot { if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' } }
+function Set-ReachStamp([string]$n) {   # this machine reached <n> just now (what the peer side's LINKS reads)
+    try { $d = Join-Path (Get-StateRoot) 'reach'; [void](New-Item -ItemType Directory -Force $d); [IO.File]::WriteAllText((Join-Path $d $n), '') } catch { }
+}
+function Test-FreshFile([string]$f, [int]$Sec) { (Test-Path -LiteralPath $f -PathType Leaf) -and ((Get-Date) - (Get-Item -LiteralPath $f -Force).LastWriteTime).TotalSeconds -lt $Sec }
+function Get-RelayPending([string]$n) {   # AB_RELAYED: "<id>`t<bytes>`t<signature>" for what was left here to relay to <n>
+    $l = @(foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/forward/$n" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        $sg = Join-Path $f.DirectoryName "$($f.BaseName).sig"
+        if ((Test-Path -LiteralPath $sg) -and (Get-Item -LiteralPath $sg).Length) { "$($f.BaseName)`t$(B64File $f.FullName)`t$(B64File $sg)" }
+    })
+    if ($l.Count) { B64 (($l -join "`n") + "`n") } else { '' }
+}
+function Save-RelayKeep([string]$Id, [string]$B64, [string]$SigB64) {   # a message relayed to this machine, pulled from $Peer
+    if ((Test-Path -LiteralPath "$Mail/inbox/$Id.json") -or (Test-Path -LiteralPath "$Mail/archive/$Id.json")) { return $true }
+    $d = "$Mail/relay-in"
+    try {
+        $bytes = [Convert]::FromBase64String($B64); if ($bytes.Length -gt 1MB) { return $false }
+        [void](New-Item -ItemType Directory -Force $d)
+        [IO.File]::WriteAllBytes("$d/$Id.sig", [Convert]::FromBase64String($SigB64)); [IO.File]::WriteAllText("$d/$Id.via", "$Peer`n")
+        [IO.File]::WriteAllBytes("$d/.tmp-$Id", $bytes); [IO.File]::Move("$d/.tmp-$Id", "$d/$Id.json", $true); $true
+    } catch { $false }
+}
+function Import-RelayIn {   # what came through another machine for this one: checked, then into the inbox as any message
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/relay-in" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        $id = $f.BaseName; $b = Join-Path $f.DirectoryName $id; $sig = "$b.sig"
+        $via = try { ([IO.File]::ReadAllLines("$b.via") | Select-Object -First 1).Trim() } catch { '' }
+        if ($id -cnotmatch '\A[A-Za-z0-9-]{8,128}\z') { Remove-Item -LiteralPath $f.FullName, $sig, "$b.via" -Force -ErrorAction SilentlyContinue; continue }
+        if ((Test-Path -LiteralPath "$Mail/inbox/$id.json") -or (Test-Path -LiteralPath "$Mail/archive/$id.json")) { Remove-Item -LiteralPath $f.FullName, $sig, "$b.via" -Force -ErrorAction SilentlyContinue; continue }
+        $raw = try { [IO.File]::ReadAllText($f.FullName) } catch { '' }
+        $why = try { if ($f.Length -gt 1MB) { 'larger than 1 MB' } else { Get-AbMsgReason $raw $id '' $Self } } catch { 'not JSON' }
+        $m = try { Read-Msg $f.FullName } catch { $null }
+        $from = if ($m) { ([string]$m.from -split '/')[0] } else { '' }; $route = @(if ($m -and $m.route) { @($m.route) | ForEach-Object { [string]$_ } })
+        if ($why -eq 'ok') {
+            if (-not $route.Count -or $route[-1] -cne $via) { $why = "its route doesn't end with $via, the machine that delivered it" }
+            elseif (-not $from -or -not $Peers.Contains($from)) { $why = "$from isn't a machine paired with this one" }
+            elseif (-not (Test-Esig $f.FullName $from $sig)) { $why = "its author's machine signature doesn't check out here (no key of $from on record, or a wrong one)" }
+        }
+        if ($why -eq 'ok') {
+            [void](New-Item -ItemType Directory -Force "$Mail/esigs", "$Mail/verified")
+            [IO.File]::Move($sig, "$Mail/esigs/$id.sig", $true); Remove-Item -LiteralPath "$b.via" -Force -ErrorAction SilentlyContinue
+            [IO.File]::WriteAllText("$Mail/verified/$id", '')   # (its author's machine signature checked out: what Test-Sig and read's header go by)
+            Add-ToInbox $f.FullName $id
+        } else {
+            [void](New-Item -ItemType Directory -Force "$Mail/relay-rejected")
+            [IO.File]::Move($f.FullName, "$Mail/relay-rejected/$id.json", $true); Remove-Item -LiteralPath $sig, "$b.via" -Force -ErrorAction SilentlyContinue
+            [IO.File]::AppendAllText("$Mail/relay-rejected.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$id`t$(if ($from) { $from } else { '?' }) via $(if ($via) { $via } else { '?' })`t$why`n")
+        }
+    }
+}
+function Invoke-RelayOut([string]$To) {   # what waits for <To>, which can't be reached, through a peer that reached it lately
+    $after = 120; if ($env:AGENT_BRIDGE_RELAY_AFTER -match '^\d{1,7}$') { $after = [int]$env:AGENT_BRIDGE_RELAY_AFTER }
+    $cut = (Get-Date).AddSeconds(-$after)
+    $old = @(Get-ChildItem -LiteralPath "$Mail/outbox/$To" -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq '.json' -and $_.LastWriteTime -le $cut } | Sort-Object Name | Select-Object -First 200)
+    if (-not $old.Count) { return }
+    $savedPeer = $script:Peer; $savedP = $script:P
+    try {
+        foreach ($r in @($Peers.Keys)) {
+            if ($r -ceq $To) { continue }
+            $lf = "$MBox/.links-$r"; if (-not (Test-FreshFile $lf 600)) { continue }
+            if (-not (@(([IO.File]::ReadAllText($lf)).Trim() -split '\s+') -ccontains $To)) { continue }
+            if (-not (Test-FreshFile (Join-Path (Join-Path (Get-StateRoot) 'reach') $r) 600)) { continue }
+            $v = Get-PeerVer $r; if (-not $v -or -not (Test-Ver $v) -or ([version]$v).CompareTo([version](Get-FeatureMin 'relay')) -lt 0) { continue }
+            if (-not (Get-SignPub)) { return }
+            $fwd = [Text.StringBuilder]::new()
+            foreach ($f in $old) {
+                $node = $null; try { $node = [System.Text.Json.Nodes.JsonNode]::Parse([IO.File]::ReadAllText($f.FullName)) } catch { }
+                if ($node -isnot [System.Text.Json.Nodes.JsonObject]) { continue }
+                $node['route'] = [System.Text.Json.Nodes.JsonArray]::new([System.Text.Json.Nodes.JsonNode[]]@([System.Text.Json.Nodes.JsonValue]::Create($r)))
+                $o = [System.Text.Json.JsonSerializerOptions]::new(); $o.Encoder = [System.Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping
+                $rf = Join-Path $Tmp "route-$($f.BaseName).json"; [IO.File]::WriteAllText($rf, $node.ToJsonString($o) + "`n")
+                $sg = Invoke-Keygen @('-Y', 'sign', '-q', '-f', $SignKey, '-n', 'agent-bridge-event') $rf
+                if ($sg.Code -or -not $sg.Out) { continue }
+                [void]$fwd.Append("$To`t$($f.BaseName)`t$(B64File $rf)`t$([Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($sg.Out)))`n")
+            }
+            if (-not $fwd.Length) { return }
+            $script:Peer = $r; $script:P = Get-PeerMap $r
+            if (-not $P.Repo -and -not $Machine) { continue }
+            $x = Invoke-PeerOp exchange ([ordered]@{ AB_INCOMING = ''; AB_WAIT = '0'; AB_MSG_DEFS = $MsgDefs; AB_SIGNKEY = (Get-SignPub); AB_FORWARD = (B64 $fwd.ToString()) }) 60 -Capture -Quiet
+            if ($x.Code) { continue }
+            foreach ($line in ($x.Out -split "`n")) {
+                if ($line.TrimEnd() -cnotmatch '\AFWDACK ([A-Za-z0-9-]{8,128})\z') { continue }
+                $id = $Matches[1]; $src = "$Mail/outbox/$To/$id.json"; if (-not (Test-Path -LiteralPath $src)) { continue }
+                [void](New-Item -ItemType Directory -Force "$Mail/sent"); [IO.File]::Move($src, "$Mail/sent/$id.json", $true)
+                [IO.File]::AppendAllText("$Mail/relayed.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$id`trelayed to $To through $r`n")
+                Say "$To can't be reached: message $id went through $r, which reached it lately"
+            }
+            return
+        }
+    } finally { $script:Peer = $savedPeer; $script:P = $savedP }
+}
 function Invoke-ExchangeOnce([switch]$Quiet) {
     # Returns the ssh result; Code is 0 when the exchange was made (a confirm that then fails changes nothing: the peer
     # offers those messages again, and they are dropped here by id), 3 when the peer has no clone of this project
@@ -1467,6 +1563,7 @@ function Get-ExchangeVars {
     $vars = [ordered]@{ AB_INCOMING = (B64 ((@($lines) -join "`n") + "`n")); AB_WAIT = "$w"; AB_MSG_DEFS = $MsgDefs }
     if (-not $P.Link -and -not $Machine) { $vars.AB_EDITS = '1' }   # (the files the peer's sessions edited lately: asked only over a full link, for a project)
     $vars.AB_SIGNKEY = Get-SignPub; $vars.AB_ESIGS = $(if ($esigs.Count) { B64 (($esigs -join "`n") + "`n") } else { '' })
+    $vars.AB_RELAYED = Get-RelayPending $Peer   # (what was left here to relay to it: D3)
     # (replicated logs, D2: the digests of the logs shared with it, every AGENT_BRIDGE_SYNC_EVERY seconds, 5 minutes)
     $every = 300; if ($env:AGENT_BRIDGE_SYNC_EVERY -match '^\d{1,7}$') { $every = [int]$env:AGENT_BRIDGE_SYNC_EVERY }
     $st = "$Mail/.synced-$Peer"; $last = 0L
@@ -1493,6 +1590,10 @@ function Complete-ExchangeOnce($r) {
         # (replicated logs, D2: a log the peer holds differently, and an event this machine asked for)
         elseif ($line -cmatch '\AHAVE ((task|log):\S.*)\z') { $script:SyncHave = @($script:SyncHave) + $Matches[1] }
         elseif ($line -cmatch '\AEVENT ([A-Za-z0-9-]{8,128}) ([A-Za-z0-9+/=]+) ([A-Za-z0-9+/=]+)\z') { Save-SyncEvent $Matches[1] $Matches[2] $Matches[3] }
+        # (relaying, D3: the machines it reached lately; a message relayed to this one; one it took to relay or deliver)
+        elseif ($line -cmatch '\ALINKS ([a-z0-9][a-z0-9 -]{0,2000})\z') { try { [void](New-Item -ItemType Directory -Force $MBox); Write-Atomic "$MBox/.links-$Peer" "$($Matches[1])`n" } catch { } }
+        elseif ($line -cmatch '\AFWD ([A-Za-z0-9-]{8,128}) ([A-Za-z0-9+/=]+) ([A-Za-z0-9+/=]+)\z') { $fid = $Matches[1]; if (Save-RelayKeep $fid $Matches[2] $Matches[3]) { $got += $fid } }
+        elseif ($line -cmatch '\AFWDACK ([A-Za-z0-9-]{8,128})\z') { Remove-Item -LiteralPath "$Mail/forward/$Peer/$($Matches[1]).json", "$Mail/forward/$Peer/$($Matches[1]).sig" -Force -ErrorAction SilentlyContinue }
         # (a task event's or log entry's event signature: its author's, kept to relay it further)
         elseif ($line -cmatch '\AESIG ([A-Za-z0-9-]{1,128}) ([A-Za-z0-9+/=]{1,8000})\z') { $esigIn[$Matches[1]] = $Matches[2] }
         # (a file a session there edited lately: the peer's own report, checked again here)
@@ -1556,6 +1657,8 @@ function Save-ExchangeState([string]$n, $x) {
     else { Remove-Item -LiteralPath "$Mail/.nobox-$n" -Force -ErrorAction SilentlyContinue }
     if ($x.Code -and $x.Code -ne 3) { $line = "${n}: $(if ($x.Reason) { $x.Reason } else { "exit $($x.Code)" })" }
     try { Write-Atomic "$Mail/.exchanged-$n" ("$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n" + $(if ($line) { "$line`n" })) } catch { }   # (one line when it worked: the bash client reads a second one as the reason)
+    if (-not $line) { Set-ReachStamp $n }   # (this machine reached it: D3's LINKS)
+    else { try { Invoke-RelayOut $n } catch { } }   # (it can't be reached: what waits for it may go through a machine that can, D3)
     $line
 }
 # Whether another process here exchanged with <n> in the last <Throttle> seconds, or holds a long poll with it now:
@@ -1728,7 +1831,7 @@ function Complete-Poll([string]$n, [int]$Interval) {
             $parts = @{}
             foreach ($l in ($r.Out -split "`n")) { $l = $l.TrimEnd("`r"); if ($l -match '^([0-9]{1,2}) (.*)$' -and $map.ContainsKey($Matches[1])) { $k = $Matches[1]; if (-not $parts.ContainsKey($k)) { $parts[$k] = [Text.StringBuilder]::new() }; [void]$parts[$k].Append("$($Matches[2])`n"); if ($Matches[2].StartsWith('MSG ')) { $brought = $true } } }
             foreach ($k in $parts.Keys) { try { Write-Atomic (Join-Path $map[$k] ".held-$n-$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())-$PID-$k") $parts[$k].ToString() } catch { } }
-            $down = ''
+            $down = ''; Set-ReachStamp $n   # (this machine reached it: D3's LINKS)
         }
         else { $down = "${n}: $(if ($r.Reason) { $r.Reason -replace '^ssh [^ ]+ failed: ', '' } else { "the peer side failed (exit $($r.Code))" })" }
         try { [void](New-Item -ItemType Directory -Force $script:D1Root); Write-Atomic (Join-Path $script:D1Root "$n.down") $(if ($down) { "$down`n" } else { '' }) } catch { }
@@ -1883,6 +1986,7 @@ function Send-Msg([string]$Kind, [string]$To, [string]$Text, [string]$ReplyTo, [
 function Import-Received {
     Initialize-LocalBridge
     if (Test-Path -LiteralPath "$Mail/relay") { Import-Relay }   # (events other machines pushed here for this one's logs: D2)
+    if (Test-Path -LiteralPath "$Mail/relay-in") { Import-RelayIn }   # (messages relayed to this machine through another: D3)
     # Only one at a time (watch and any other command may run together): the bash client's lock, a folder that holds
     # the pid, taken over when that process is gone (or, with no pid in it yet, after a minute)
     $ld = "$Mail/.ingest.lock"; $got = $false; $script:Ingested = $false
