@@ -172,7 +172,7 @@
 set -eo pipefail
 shopt -s nullglob
 
-AB_VERSION=0.14.0
+AB_VERSION=0.14.1
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
 plugin="$(cd "$(dirname "$src")/.." && pwd -P)"   # the plugin's real folder (not install-cli's link to it, which can move)
@@ -1532,14 +1532,14 @@ ex_take() {
       # (its signing key, for events that come through other machines later: kept for this peer's name only, D2)
       "SIGNKEY $peer ssh-ed25519 "*) learn_signkey "$peer" "${line##* }" ;;
       # (relaying, D3: the machines it reached lately; a message relayed to this one; one it took to relay or deliver)
-      "LINKS "*) [[ ${line#LINKS } =~ ^[a-z0-9][a-z0-9\ -]{0,2000}$ ]] && mkdir -p "$MBOX" && printf '%s\n' "${line#LINKS }" > "$MBOX/.links-$peer.tmp-$$" && mv -f "$MBOX/.links-$peer.tmp-$$" "$MBOX/.links-$peer" ;;
+      "LINKS "*) [[ ${line#LINKS } =~ ^[a-z0-9][a-z0-9\ -]*$ ]] && (( ${#line} <= 2006 )) && mkdir -p "$MBOX" && printf '%s\n' "${line#LINKS }" > "$MBOX/.links-$peer.tmp-$$" && mv -f "$MBOX/.links-$peer.tmp-$$" "$MBOX/.links-$peer" ;;
       "FWD "*) [[ ${line#FWD } =~ ^([A-Za-z0-9-]{8,128})\ ([A-Za-z0-9+/=]+)\ ([A-Za-z0-9+/=]+)$ ]] && relay_keep "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" && got+=" ${BASH_REMATCH[1]}" ;;
       "FWDACK "*) id="${line#FWDACK }"; [[ $id =~ ^[A-Za-z0-9-]{8,128}$ ]] && rm -f "$mail/forward/$peer/$id.json" "$mail/forward/$peer/$id.sig" && FWD_ACKED+=" $id" ;;
       # (replicated logs, D2: a log the peer holds differently, and an event this machine asked for)
       "HAVE task:"*|"HAVE log:"*) SYNC_HAVE+="${line#HAVE }"$'\n' ;;
       "EVENT "*) [[ ${line#EVENT } =~ ^([A-Za-z0-9-]{8,128})\ ([A-Za-z0-9+/=]+)\ ([A-Za-z0-9+/=]+)$ ]] && sync_event "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" ;;
       # (a task event's or log entry's event signature: its author's, kept to relay it further)
-      "ESIG "*) [[ ${line#ESIG } =~ ^([A-Za-z0-9-]{1,128})\ ([A-Za-z0-9+/=]{1,8000})$ ]] && esig_in+="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"$'\n' ;;
+      "ESIG "*) [[ ${line#ESIG } =~ ^([A-Za-z0-9-]{1,128})\ ([A-Za-z0-9+/=]+)$ ]] && (( ${#BASH_REMATCH[2]} <= 8000 )) && esig_in+="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"$'\n' ;;
       # (a file a session there edited lately: the peer's own report, checked again here)
       "EDITS "*) [[ ${line#EDITS } =~ ^[A-Za-z0-9._/-]{1,200}\ [0-9]{1,12}\ ([A-Za-z0-9._/-]{1,200})$ ]] && [[ ${BASH_REMATCH[1]} != /* && /${BASH_REMATCH[1]}/ != */../* ]] \
         && edits_got+="${line#EDITS }"$'\n' ;;

@@ -147,7 +147,7 @@ allow_var() { # <op> <name> <value>
     job_start:AB_OPNAME) [[ $3 =~ ^(build|test)?$ ]] ;;
     logs:AB_LINES|wait:AB_LIMIT) [[ $3 =~ ^[0-9]{1,6}$ ]] ;;
     logs:AB_STEP) [[ $3 =~ ^[A-Za-z0-9._-]{0,64}$ ]] ;;
-    locate:AB_PATH|get:AB_PATH) [[ $3 =~ ^[A-Za-z0-9._@/+-]{1,300}$ ]] && [[ $3 != *..* ]] && [[ $3 != /* ]] ;;
+    locate:AB_PATH|get:AB_PATH) [[ $3 =~ ^[A-Za-z0-9._@/+-]+$ ]] && (( ${#3} <= 300 )) && [[ $3 != *..* ]] && [[ $3 != /* ]] ;;
     put:AB_KIND|get:AB_KIND) [[ $3 =~ ^(bundle|back|file)$ ]] ;;
     artifact_take:AB_COMMIT|artifact_cut:AB_COMMIT) [[ $3 =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ;;
     artifact_take:AB_ID|artifact_cut:AB_ID|rm_bundles:AB_ID) [[ $3 =~ ^[0-9a-f]{16}$ ]] ;;

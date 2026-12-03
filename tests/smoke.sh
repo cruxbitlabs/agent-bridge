@@ -66,6 +66,9 @@ done
 if command -v shellcheck >/dev/null 2>&1; then
   check "shellcheck (warnings)" shellcheck -s bash -S warning -e SC2154,SC2088 "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/peer/serve.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/lib/integrate/*.sh "$root"/setup/*.sh
 else echo "skip  shellcheck (not installed)"; fi
+# macOS's regex (bash's =~, grep -E, sed -E) refuses a repeat count over 255 (RE_DUP_MAX), where glibc's takes it: a
+# pattern like {0,2000} matches nothing there, silently. Longer limits go in a length check.
+check "no regex repeat count over 255 (macOS rejects it)" sh -c "! grep -noE '\{[0-9]*,[0-9]{4,}\}|\{[0-9]*,[3-9][0-9][0-9]\}|\{[0-9]*,2[6-9][0-9]\}|\{[0-9]*,25[6-9]\}' '$root/bin/agent-bridge' '$root'/lib/*/*.sh '$root'/lib/*/*.awk '$root'/install/install.sh '$root'/setup/*.sh"
 if [ -n "$have_pwsh" ]; then
   for f in "$root"/bin/*.ps1 "$root"/lib/peer/*.ps1 "$root"/lib/job/*.ps1 "$root"/lib/pair/*.ps1 "$root"/lib/discovery/*.ps1 "$root"/lib/activity/*.ps1 "$root"/lib/integrate/*.ps1 "$root"/lib/msg/*.ps1 "$root"/setup/*.ps1; do
     check "PowerShell parser ${f#"$root"/}" pwsh -NoProfile -Command "\$e = \$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$f', [ref]\$null, [ref]\$e); if (\$e) { \$e | ForEach-Object { \$_.Message }; exit 1 }"
