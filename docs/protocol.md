@@ -210,7 +210,7 @@ between machines allows.
     (`allowed_signers`), never the word of the machine that relayed it. An event whose author's key isn't on record
     here, or whose signature fails, is set aside (`relay-rejected/`), not folded. A relayed event never goes into
     the inbox and is never shown to a session as new mail: it only brings a task's state or the log up to date.
-- **Relaying through a paired machine (D3, designed).** A reaches B and B reaches C, but A can't reach C (a sleeping
+- **Relaying through a paired machine (D3, built in 0.14).** A reaches B and B reaches C, but A can't reach C (a sleeping
   Mac, a VPN, one-way trust).
   - **Who relays:** each exchange's answer lists the peers its machine reached in the last 10 minutes (`LINKS`). When
     A's exchange with C has failed for a while and B said it reaches C, A hands C's messages to B instead, each

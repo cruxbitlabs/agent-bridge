@@ -72,6 +72,11 @@ function Get-AbMsgReason([string]$Text, [string]$Id = '', [string]$From = '', [s
             $x = G $e 'agent'; if ($null -ne $x -and -not (Word $x 20)) { return 'sender is not {agent, mode}' }
             $x = G $e 'mode'; if ($null -ne $x -and -not (Word $x 32)) { return 'sender is not {agent, mode}' }
         }
+        $e = G $r 'route'   # (D3: the machines a relayed message came through, in order)
+        if ($null -ne $e) {
+            if ($e.ValueKind -ne 'Array' -or $e.GetArrayLength() -lt 1 -or $e.GetArrayLength() -gt 2) { return 'route is not a list of one or two machines' }
+            foreach ($h in $e.EnumerateArray()) { if ((S $h) -cnotmatch '\A[a-z0-9][a-z0-9-]{0,30}\z') { return 'route is not a list of one or two machines' } }
+        }
         if ($kind -ceq 'task') {
             $ev = S (G $data 'event')
             if (-not (IsId (G $r 'task')) -or $null -eq $data -or $null -eq $ev -or $ev -cnotmatch '\A[a-z_]{1,32}\z') { return 'a task event needs task and data.event' }

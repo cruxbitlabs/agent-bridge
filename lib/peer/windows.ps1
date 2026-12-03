@@ -819,7 +819,7 @@ function Wait-Outbox([string]$Out) {
     $end = [DateTime]::UtcNow.AddSeconds([Math]::Min([int]$w, 45)); $beat = [DateTime]::UtcNow.AddSeconds(5)
     $parent = try { (Get-Process -Id $PID).Parent } catch { $null }
     while ($true) {
-        if (@(Get-ChildItem -LiteralPath $Out -Filter '*.json' -File -ErrorAction SilentlyContinue).Count) { return }
+        if (@(Get-ChildItem -LiteralPath $Out, "$Mail/forward/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count) { return }   # (and what is left here to relay to it: D3)
         if ([DateTime]::UtcNow -ge $end) { return }
         # It ends itself as soon as the asker is gone, without relying on sshd: its parent ended, or an empty line
         # (which every client skips) can't be written any more
@@ -833,6 +833,7 @@ function Op-Exchange {
     # from it what this machine can take (a notify-idle subscription needs 0.12)
     "AB_VER=$(Get-AbInstalledVersion)"
     Write-AbSignKey   # (this machine's signing key, and the asker's, kept: D2)
+    Write-AbLinks     # (the machines this one reached lately: D3)
     # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
     if (-not $AB_MACHINE -and -not (Test-Repo)) { 'NOREPO'; return }
     Initialize-Bridge
@@ -864,6 +865,7 @@ function Op-Exchange {
             try { [void](New-Item -ItemType Directory -Force "$Mail/esigs"); [IO.File]::WriteAllBytes("$Mail/esigs/$($p[0]).sig", [Convert]::FromBase64String($p[1])) } catch { }
         }
     }
+    Receive-AbRelay; $brought += $script:RelayN   # (messages to keep for another machine, or relayed to this one: D3)
     if (-not $brought) { Wait-Outbox "$Mail/outbox/$Pfx" }
     # Each message with this machine's signature (made with the key it uses for the asking machine), when it has one
     $key = Join-Path (Join-Path $HOME '.ssh') "agent_bridge_${Pfx}_ed25519"
@@ -883,6 +885,11 @@ function Op-Exchange {
         $e = "$Mail/esigs/$($f.BaseName).sig"
         if (-not (Test-Path -LiteralPath $e)) { New-AbEsig $f.FullName $e }
         if (Test-Path -LiteralPath $e) { "ESIG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($e)) }
+    }
+    # (what another machine left here for the asker to relay: each with its author's machine signature, D3)
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/forward/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        $sg = [IO.Path]::ChangeExtension($f.FullName, '.sig'); if (-not (Test-Path -LiteralPath $sg)) { continue }
+        "FWD $($f.BaseName) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($sg)))"
     }
     Invoke-AbSync   # (replicated logs: what each side lacks, D2)
 }
@@ -997,7 +1004,7 @@ function Invoke-AbSync {
 function Invoke-HoldBox([string]$I, [string]$R, [string]$E) {
     $script:AB_MACHINE = $(if ($R -ceq '-') { '1' } else { '' }); $script:AB_REPO = $(if ($R -ceq '-') { '' } else { $R })
     $script:AB_EDITS = $(if ($E -ceq '1') { '1' } else { '' }); $script:AB_INCOMING = ''; $script:AB_WAIT = '0'
-    $script:AB_ESIGS = ''; $script:AB_SYNC = ''; $script:AB_WANT = ''; $script:AB_EVENTS = ''   # (a pull, nothing more)
+    $script:AB_ESIGS = ''; $script:AB_SYNC = ''; $script:AB_WANT = ''; $script:AB_EVENTS = ''; $script:AB_FORWARD = ''; $script:AB_RELAYED = ''   # (a pull, nothing more)
     Set-Box
     if (-not $AB_MACHINE -and (Test-Tracked)) { "$I FAILED $TrackedMsg"; return }
     foreach ($l in @(Op-Exchange)) { "$I $l" }
@@ -1018,7 +1025,7 @@ function Op-Hold {
     $parent = try { (Get-Process -Id $PID).Parent } catch { $null }
     while ([DateTime]::UtcNow -lt $end) {
         foreach ($b in $boxes) {
-            if (@(Get-ChildItem -LiteralPath "$($b.Mail)/outbox/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count) { Invoke-HoldBox $b.I $b.R $b.E; $global:LASTEXITCODE = 0; return }
+            if (@(Get-ChildItem -LiteralPath "$($b.Mail)/outbox/$Pfx", "$($b.Mail)/forward/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count) { Invoke-HoldBox $b.I $b.R $b.E; $global:LASTEXITCODE = 0; return }
         }
         # It ends itself as soon as the asker is gone, without relying on sshd: its parent ended, or an empty line
         # (which every client skips) can't be written any more
@@ -1040,7 +1047,39 @@ function Op-Confirm {
     }
     foreach ($id in ($AB_IDS -split '\s+')) {
         if ($id -match '^[A-Za-z0-9-]+$' -and (Test-Path -LiteralPath "$Mail/outbox/$Pfx/$id.json")) { [IO.File]::Move("$Mail/outbox/$Pfx/$id.json", "$Mail/sent/$id.json", $true) }
+        if ($id -match '^[A-Za-z0-9-]+$') { Remove-Item -LiteralPath "$Mail/forward/$Pfx/$id.json", "$Mail/forward/$Pfx/$id.sig" -Force -ErrorAction SilentlyContinue }   # (a relayed one, taken: D3)
     }
+}
+# --- Relaying through a paired machine (D3): the twin of posix.sh's ab_links and ab_relay_in ---
+function Write-AbLinks {
+    $d = Join-Path $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $HOME '.local/state/agent-bridge' }) 'reach'
+    $l = @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -ge [DateTime]::UtcNow.AddMinutes(-10) -and $_.Name -cmatch '\A[a-z0-9][a-z0-9-]{0,30}\z' -and $_.Name -cne $Pfx } | ForEach-Object Name | Sort-Object)
+    if ($l.Count) { "LINKS $($l -join ' ')" }
+}
+function Receive-AbRelay {   # returns how many it took; prints FWDACK for each
+    $n = 0
+    foreach ($l in ((Get-Unb64 ([string](Get-Variable AB_FORWARD -ValueOnly -ErrorAction SilentlyContinue))) -split "`n")) {
+        $p = $l.Trim() -split "`t"; if ($p.Count -lt 4 -or $p[0] -cnotmatch '\A[a-z0-9][a-z0-9-]{0,30}\z' -or $p[1] -cnotmatch '\A[A-Za-z0-9-]{8,128}\z') { continue }
+        if (++$n -gt 200) { break }
+        $d = "$Mail/forward/$($p[0])"; [void](New-Item -ItemType Directory -Force $d)
+        try {
+            if (-not (Test-Path -LiteralPath "$d/$($p[1]).json")) { $b = [Convert]::FromBase64String($p[2]); if ($b.Length -le 1048576) { [IO.File]::WriteAllBytes("$d/$($p[1]).sig", [Convert]::FromBase64String($p[3])); [IO.File]::WriteAllBytes("$d/.tmp-$($p[1])", $b); [IO.File]::Move("$d/.tmp-$($p[1])", "$d/$($p[1]).json", $true) } }
+            "FWDACK $($p[1])"
+        } catch { }
+    }
+    foreach ($l in ((Get-Unb64 ([string](Get-Variable AB_RELAYED -ValueOnly -ErrorAction SilentlyContinue))) -split "`n")) {
+        $p = $l.Trim() -split "`t"; if ($p.Count -lt 3 -or $p[0] -cnotmatch '\A[A-Za-z0-9-]{8,128}\z') { continue }
+        if (++$n -gt 200) { break }
+        $id = $p[0]; $d = "$Mail/relay-in"; [void](New-Item -ItemType Directory -Force $d)
+        try {
+            if (-not (Test-Path -LiteralPath "$Mail/inbox/$id.json") -and -not (Test-Path -LiteralPath "$Mail/archive/$id.json") -and -not (Test-Path -LiteralPath "$d/$id.json")) {
+                $b = [Convert]::FromBase64String($p[1])
+                if ($b.Length -le 1048576) { [IO.File]::WriteAllBytes("$d/$id.sig", [Convert]::FromBase64String($p[2])); [IO.File]::WriteAllText("$d/$id.via", "$Pfx`n"); [IO.File]::WriteAllBytes("$d/.tmp-$id", $b); [IO.File]::Move("$d/.tmp-$id", "$d/$id.json", $true) }
+            }
+            "FWDACK $id"
+        } catch { }
+    }
+    $script:RelayN = $n
 }
 
 # The link answers: who and what this machine is, and how busy, cheaply (no repo needed)

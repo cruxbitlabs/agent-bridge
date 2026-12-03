@@ -169,7 +169,7 @@
 set -eo pipefail
 shopt -s nullglob
 
-AB_VERSION=0.13.0
+AB_VERSION=0.14.0
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
 plugin="$(cd "$(dirname "$src")/.." && pwd -P)"   # the plugin's real folder (not install-cli's link to it, which can move)
@@ -215,7 +215,7 @@ ver_note() { # <peer> <its version, or "-">
 # (AB_VER), kept per mailbox in .ver-<peer>: a version, "-" (no plugin there) or "old" (an exchange that didn't say:
 # a peer from before 0.12). A feature needs that version or later. Not known yet (no exchange so far): it still goes
 # (each row is the release that ships the feature: if log and role ship after subscribe, their rows move with them)
-feature_min() { case $1 in subscribe|log|role|pool) echo 0.12.0 ;; artifact|run|hold) echo 0.13.0 ;; *) echo 0.0.0 ;; esac; }
+feature_min() { case $1 in subscribe|log|role|pool) echo 0.12.0 ;; artifact|run|hold) echo 0.13.0 ;; relay) echo 0.14.0 ;; *) echo 0.0.0 ;; esac; }
 peer_ver() { # <peer>: what its last exchange said, or nothing
   local f v
   for f in "${mail:-/nonexistent}/.ver-$1" "$MBOX/.ver-$1"; do
@@ -1401,6 +1401,81 @@ sync_take_relay() { # what came for this machine's logs from another machine: ch
     fi
   done
 }
+# --- Relaying through a paired machine (D3) ---
+# A machine that can't reach a peer hands what waits for it (AGENT_BRIDGE_RELAY_AFTER seconds, 2 minutes) to another peer
+# that said it reached that one lately (its LINKS, kept in .links-<peer> beside the machine's mailbox), with that peer's
+# name as the envelope's route, signed again with this machine's own signing key over the routed bytes. That peer keeps
+# it apart (forward/<to>/) and hands it on; the machine it was for takes it only when its route ends with the machine
+# that delivered it and its author's machine signature checks out against the key it learned from the author itself.
+reach_stamp() { local d="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/reach"; mkdir -p "$d" && : > "$d/$1"; }
+FWD_ACKED=""
+relay_pending() { # <peer>: "<id>\t<bytes>\t<signature>" for what was left here to relay to it
+  local f
+  for f in "$mail/forward/$1"/*.json; do
+    [ -s "${f%.json}.sig" ] || continue
+    printf '%s\t%s\t%s\n' "$(basename "$f" .json)" "$(b64 "$f")" "$(b64 "${f%.json}.sig")"
+  done
+}
+relay_keep() { # <id> <bytes, base64> <signature, base64>: a message relayed to this machine, pulled from the peer
+  local d="$mail/relay-in"
+  [ ! -e "$mail/inbox/$1.json" ] && [ ! -e "$mail/archive/$1.json" ] || return 0
+  mkdir -p "$d" && printf '%s' "$3" | base64 --decode > "$d/$1.sig" 2>/dev/null && printf '%s\n' "$peer" > "$d/$1.via" \
+    && printf '%s' "$2" | base64 --decode 2>/dev/null | head -c 1048576 > "$d/.tmp-$1" && mv -f "$d/.tmp-$1" "$d/$1.json"
+}
+relay_take_in() { # what came through another machine for this one: checked, then into the inbox as any message
+  local f id via why from route
+  for f in "$mail"/relay-in/*.json; do
+    id="${f##*/}"; id="${id%.json}"; via="$(head -1 "${f%.json}.via" 2>/dev/null)"
+    [[ $id =~ ^[A-Za-z0-9-]{8,128}$ ]] || { rm -f "$f" "${f%.json}".*; continue; }
+    if [ -e "$mail/inbox/$id.json" ] || [ -e "$mail/archive/$id.json" ]; then rm -f "$f" "${f%.json}.sig" "${f%.json}.via"; continue; fi
+    why="$(msg_reason "$f" "$id" "" "$self")"
+    IFS='|' read -r from route <<< "$("$jq" -r '"\((.from // "") | split("/")[0])|\((.route // []) | join(" "))"' "$f" 2>/dev/null)"
+    if [ "$why" = ok ]; then
+      if [ -z "$route" ] || [ "${route##* }" != "$via" ]; then why="its route doesn't end with $via, the machine that delivered it"
+      elif ! is_peer "$from"; then why="$from isn't a machine paired with this one"
+      elif ! esig_ok "$f" "$from" "${f%.json}.sig"; then why="its author's machine signature doesn't check out here (no key of $from on record, or a wrong one)"; fi
+    fi
+    if [ "$why" = ok ]; then
+      mkdir -p "$mail/esigs" "$mail/verified"; mv -f "${f%.json}.sig" "$mail/esigs/$id.sig"; rm -f "${f%.json}.via"
+      : > "$mail/verified/$id"   # (its author's machine signature checked out: what sig_check and read's header go by)
+      place_msg "$f" "$id"
+    else
+      mkdir -p "$mail/relay-rejected"; mv -f "$f" "$mail/relay-rejected/$id.json"; rm -f "${f%.json}.sig" "${f%.json}.via"
+      printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "${from:-?} via ${via:-?}" "$why" >> "$mail/relay-rejected.log"
+    fi
+  done
+}
+relay_out() { # <peer it can't reach>: what waits for it, through a peer that reached it lately
+  local to=$1 after="${AGENT_BRIDGE_RELAY_AFTER:-120}" r f id fwd="" n=0 now old="" v
+  is_num "$after" || after=120; now=$(date +%s)
+  for f in "$mail/outbox/$to"/*.json; do [ -n "$(find "$f" -mmin +$(( after / 60 )) 2>/dev/null)" ] || (( after < 60 )) && { old=1; break; }; done
+  [ -n "$old" ] || return 0
+  for r in $(peer_names); do
+    [ "$r" != "$to" ] && [ -f "$MBOX/.links-$r" ] && [ -n "$(find "$MBOX/.links-$r" -mmin -10 2>/dev/null)" ] || continue
+    grep -qw -- "$to" "$MBOX/.links-$r" || continue
+    [ -n "$(find "${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/reach/$r" -mmin -10 2>/dev/null)" ] || continue
+    v="$(peer_ver "$r")"; ver_ok "$v" && ! ver_lt "$v" "$(feature_min relay)" || continue
+    sign_pub > /dev/null
+    for f in "$mail/outbox/$to"/*.json; do
+      (( after < 60 )) || [ -n "$(find "$f" -mmin +$(( after / 60 )) 2>/dev/null)" ] || continue
+      id="${f##*/}"; id="${id%.json}"; (( n < 200 )) || break
+      "$jq" -c --arg r "$r" '. + {route: [$r]}' "$f" > "$tmpd/route-$id.json" 2>/dev/null || continue
+      ssh-keygen -Y sign -q -f "$SIGN_KEY" -n agent-bridge-event < "$tmpd/route-$id.json" > "$tmpd/route-$id.sig" 2>/dev/null && [ -s "$tmpd/route-$id.sig" ] || continue
+      fwd+="$to"$'\t'"$id"$'\t'"$(b64 "$tmpd/route-$id.json")"$'\t'"$(b64 "$tmpd/route-$id.sig")"$'\n'; n=$((n + 1))
+    done
+    [ -n "$fwd" ] || return 0
+    ( peer="$r"; LOAD_NO_REPO=1 load_peer; [ -n "$p_repo" ] || [ -n "$machine" ] || exit 3
+      peer_op 60 exchange AB_INCOMING "" AB_WAIT 0 AB_MSG_DEFS "$MSG_DEFS" AB_SIGNKEY "$(sign_pub)" AB_FORWARD "$(printf '%s' "$fwd" | b64)" ) > "$tmpd/relay.out" 2>/dev/null || { fwd=""; continue; }
+    for id in $(sed -n 's/^FWDACK \([A-Za-z0-9-]*\)$/\1/p' "$tmpd/relay.out"); do
+      [ -f "$mail/outbox/$to/$id.json" ] || continue
+      mkdir -p "$mail/sent"; mv -f "$mail/outbox/$to/$id.json" "$mail/sent/$id.json"
+      printf '%s\t%s\t%s\n' "$(date +%s)" "$id" "relayed to $to through $r" >> "$mail/relayed.log"
+      say "$to can't be reached: message $id went through $r, which reached it lately"
+    done
+    return 0
+  done
+  return 0
+}
 exchange_once() {
   init_bridge
   local incoming="" esigs="" f id line got="" bad="" t waits="" n=0 bytes=0 sz max="${AGENT_BRIDGE_TEST_BATCH:-50}" w=0 sign_key="" keyed="" sig="" pv=old edits_got=""
@@ -1427,7 +1502,8 @@ exchange_once() {
     [ -n "$syn" ] || syn="-"
   fi
   peer_op $(( 60 + w )) exchange AB_INCOMING "$(printf '%s' "$incoming" | b64)" AB_WAIT "$w" AB_MSG_DEFS "$MSG_DEFS" ${edits[@]+"${edits[@]}"} \
-    AB_SIGNKEY "$(sign_pub)" AB_ESIGS "$(printf '%s' "$esigs" | b64)" AB_SYNC "$(printf '%s' "$syn" | b64)" > "$tmpd/ex.out" || return $?
+    AB_SIGNKEY "$(sign_pub)" AB_ESIGS "$(printf '%s' "$esigs" | b64)" AB_SYNC "$(printf '%s' "$syn" | b64)" \
+    AB_RELAYED "$(relay_pending "$peer" | b64)" > "$tmpd/ex.out" || return $?
   ex_take "$tmpd/ex.out" || rc=$?
   if [ -n "$syn" ] && (( rc == 0 )); then
     # (the round's own exchange mustn't lose what this one took: its messages, refusals, the live sessions)
@@ -1451,6 +1527,10 @@ ex_take() {
       AB_VER=*) pv="${line#AB_VER=}" ;;   # (the agent-bridge installed there, so what it can take; no line: before 0.12)
       # (its signing key, for events that come through other machines later: kept for this peer's name only, D2)
       "SIGNKEY $peer ssh-ed25519 "*) learn_signkey "$peer" "${line##* }" ;;
+      # (relaying, D3: the machines it reached lately; a message relayed to this one; one it took to relay or deliver)
+      "LINKS "*) [[ ${line#LINKS } =~ ^[a-z0-9][a-z0-9\ -]{0,2000}$ ]] && mkdir -p "$MBOX" && printf '%s\n' "${line#LINKS }" > "$MBOX/.links-$peer.tmp-$$" && mv -f "$MBOX/.links-$peer.tmp-$$" "$MBOX/.links-$peer" ;;
+      "FWD "*) [[ ${line#FWD } =~ ^([A-Za-z0-9-]{8,128})\ ([A-Za-z0-9+/=]+)\ ([A-Za-z0-9+/=]+)$ ]] && relay_keep "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" && got+=" ${BASH_REMATCH[1]}" ;;
+      "FWDACK "*) id="${line#FWDACK }"; [[ $id =~ ^[A-Za-z0-9-]{8,128}$ ]] && rm -f "$mail/forward/$peer/$id.json" "$mail/forward/$peer/$id.sig" && FWD_ACKED+=" $id" ;;
       # (replicated logs, D2: a log the peer holds differently, and an event this machine asked for)
       "HAVE task:"*|"HAVE log:"*) SYNC_HAVE+="${line#HAVE }"$'\n' ;;
       "EVENT "*) [[ ${line#EVENT } =~ ^([A-Za-z0-9-]{8,128})\ ([A-Za-z0-9+/=]+)\ ([A-Za-z0-9+/=]+)$ ]] && sync_event "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" ;;
@@ -1520,10 +1600,11 @@ exchange_all() { # with the chosen peer, or every peer; "<peer>: <reason>" lines
     [ -z "$machine" ] || [ -z "$p_link" ] || continue   # (a messages-only or safe link carries a project's mail only)
     x=0; exchange 2> "$tmpd/ex.err" || x=$?
     if (( x == 0 || x == 3 )); then
-      all+="$EX_GOT"; printf '%s\n' "$(date +%s)" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"
+      all+="$EX_GOT"; printf '%s\n' "$(date +%s)" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"; reach_stamp "$p"
       if (( x == 3 )); then echo "$p" >> "$1.nobox"; : > "$mail/.nobox-$p"; else rm -f "$mail/.nobox-$p"; fi   # (the marker: for the watches that skip this peer for a while)
       grep -E '^agent-bridge: (rejected message|[a-z0-9-]+ rejected message)' "$tmpd/ex.err" >&2 || true
-    else rc=1; echo "$p: $(tail -1 "$tmpd/ex.err" | sed 's/^agent-bridge: //')" >> "$1"; printf '%s\n%s\n' "$(date +%s)" "$(tail -1 "$1")" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"; fi
+    else rc=1; echo "$p: $(tail -1 "$tmpd/ex.err" | sed 's/^agent-bridge: //')" >> "$1"; printf '%s\n%s\n' "$(date +%s)" "$(tail -1 "$1")" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"
+      relay_out "$p" || true; fi   # (it can't be reached: what waits for it may go through a machine that can, D3)
   done
   EX_GOT="$all"
   peer="$saved"; [ -z "$peer" ] || load_peer
@@ -1652,6 +1733,7 @@ INGESTED=""   # 1 when the last call ran (it does nothing while another process 
 ingest() {
   init_bridge
   [ ! -d "$mail/relay" ] || sync_take_relay   # (events other machines pushed here for this one's logs: D2)
+  [ ! -d "$mail/relay-in" ] || relay_take_in   # (messages relayed to this machine through another: D3)
   local f id k x st why files=( "$mail"/inbox/*.json )
   INGESTED=""
   (( ${#files[@]} )) || { INGESTED=1; [ ! -d "$mail/deferred" ] || release_deferred; [ ! -d "$mail/waiting" ] || release_waiting; [ ! -d "$mail/pool" ] || pool_tick; compact_daily; return 0; }   # (grep with no file would read stdin)
@@ -3323,7 +3405,7 @@ case "$cmd" in
             [ -s "$tmpd/box.$i" ] || continue
             f="$m/.held-$p-$(date +%s)-$$-$i"; cp "$tmpd/box.$i" "$f.tmp" && mv -f "$f.tmp" "$f"
           done < "$tmpd/map"
-          : > "$d1_root/$p.down.tmp-$$"
+          : > "$d1_root/$p.down.tmp-$$"; reach_stamp "$p"   # (this machine reached it: D3's LINKS)
         else
           printf '%s: %s\n' "$p" "$(grep -v '^$' "$tmpd/hold.err" | tail -1 | sed -e 's/^agent-bridge: //' -e 's/^ssh [^ ]* failed: //')" > "$d1_root/$p.down.tmp-$$"
         fi

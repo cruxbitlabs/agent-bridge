@@ -44,6 +44,7 @@ def msg_reason($id; $from; $to):
   elif (.refs | opt(type == "object") | not) then "refs is not an object"
   elif (.attachments | opt(type == "array" and all(.[]; type == "object" and (.name | type) == "string" and (.b64 | type) == "string" and (.sha256 | type) == "string" and (.size | type) == "number")) | not) then "attachments is not a list of files"
   elif (.sender | opt(type == "object" and (.agent | opt(word(20))) and (.mode | opt(word(32)))) | not) then "sender is not {agent, mode}"
+  elif (.route | opt(type == "array" and length >= 1 and length <= 2 and all(.[]; type == "string" and test("\\A[a-z0-9][a-z0-9-]{0,30}\\z"))) | not) then "route is not a list of one or two machines"
   elif .kind == "task" and ((.task | isid | not) or (.data | type) != "object" or (.data.event | (type == "string" and test("\\A[a-z_]{1,32}\\z")) | not)) then "a task event needs task and data.event"
   elif .kind == "task" and (.data.pct | opt(type == "number" and . >= 0 and . <= 100) | not) then "data.pct is not 0 to 100"
   elif .kind == "task" and (.data.exit | opt(whole(-2147483648; 4294967295)) | not) then "data.exit is not a whole number"

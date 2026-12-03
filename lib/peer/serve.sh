@@ -152,7 +152,7 @@ allow_var() { # <op> <name> <value>
     artifact_take:AB_COMMIT|artifact_cut:AB_COMMIT) [[ $3 =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ;;
     artifact_take:AB_ID|artifact_cut:AB_ID|rm_bundles:AB_ID) [[ $3 =~ ^[0-9a-f]{16}$ ]] ;;
     exchange:AB_SIGNKEY) [[ $3 =~ ^ssh-ed25519\ AAAA[A-Za-z0-9+/]{20,100}=*$ ]] ;;   # (the asker's signing key: D2)
-    exchange:AB_ESIGS|exchange:AB_SYNC|exchange:AB_WANT|exchange:AB_EVENTS) [[ $3 =~ ^[A-Za-z0-9+/=]*$ ]] && (( ${#3} <= 16777216 )) ;;
+    exchange:AB_ESIGS|exchange:AB_SYNC|exchange:AB_WANT|exchange:AB_EVENTS|exchange:AB_FORWARD|exchange:AB_RELAYED) [[ $3 =~ ^[A-Za-z0-9+/=]*$ ]] && (( ${#3} <= 16777216 )) ;;
     *) return 1 ;;
   esac
 }

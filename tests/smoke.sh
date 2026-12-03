@@ -1713,6 +1713,53 @@ FAKE
 }
 if [ -z "$win" ]; then mesh_flow mesh-bash sh; [ -z "$have_pwsh" ] || mesh_flow mesh-pwsh ps; fi
 
+echo "== 9l. relaying through a paired machine (D3)"
+# alpha can't reach gamma, beta reaches both: alpha's message for gamma goes through beta, still alpha's, signed with
+# alpha's machine key; gamma takes it only when its route ends with beta and alpha's signature checks out. One changed
+# on the way is set aside.
+relay_flow() { # <label> <client: sh|ps>
+  local L=$1 D="$T/rl-$1" C m id x
+  if [ "$2" = ps ]; then C=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else C=("$AB"); fi
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/seed" 2>/dev/null
+  ( cd "$D/seed" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main )
+  for m in alpha beta gamma; do
+    git clone -q -b main "$D/o.git" "$D/$m/repo" 2>/dev/null; mkdir -p "$D/$m/home" "$D/$m/state" "$D/$m/data/agent-bridge/current/.claude-plugin"
+    printf '{\n  "version": "%s"\n}\n' "$v_plugin" > "$D/$m/data/agent-bridge/current/.claude-plugin/plugin.json"
+    jq -n --arg me "$m" --arg d "$D" '{self: $me, peers: ([("alpha", "beta", "gamma") | select(. != $me) | {key: ., value: {ssh: ("h-" + .), os: "linux", repo: ($d + "/" + . + "/repo")}}] | from_entries)}' > "$D/$m/cfg.json"
+  done
+  mkdir -p "$D/bin"
+  # (the caller is the machine whose home it runs from; down-<from>-<to> cuts that one direction)
+  cat > "$D/bin/ssh" <<FAKE
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = -G ] && { echo "hostname 192.0.2.78"; echo "user smoke"; exit 0; }; done
+n=\$#; host="\${@:n-1:1}"; cmd="\${@:n:1}"; m="\${host#h-}"; from="\${HOME#$D/}"; from="\${from%%/*}"
+case \$m in alpha|beta|gamma) ;; *) cat > /dev/null; echo "ssh: Could not resolve hostname \$host" >&2; exit 255 ;; esac
+[ ! -e "$D/down-\$from-\$m" ] || { cat > /dev/null; echo "ssh: connect to host \$host port 22: Connection refused" >&2; exit 255; }
+cd "$D/\$m/home" && HOME="$D/\$m/home" XDG_STATE_HOME="$D/\$m/state" XDG_DATA_HOME="$D/\$m/data" AGENT_BRIDGE_CONFIG="$D/\$m/cfg.json" exec bash -c "\$cmd"
+FAKE
+  chmod +x "$D/bin/ssh"
+  M() { local who=$1; shift; ( cd "$D/$who/repo" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$D/bin:$PATH" HOME="$D/$who/home" XDG_STATE_HOME="$D/$who/state" XDG_DATA_HOME="$D/$who/data" XDG_CACHE_HOME="$D/$who/cache" AGENT_BRIDGE_CONFIG="$D/$who/cfg.json" AGENT_BRIDGE_SESSION=lead AGENT_BRIDGE_RELAY_AFTER=0 && "${C[@]}" "$@" < /dev/null ) 2>&1; }
+  # direct links first: the signing keys, and which machine reaches which
+  M alpha gamma exchange > /dev/null; M gamma alpha exchange > /dev/null; M beta gamma exchange > /dev/null; M alpha beta exchange > /dev/null
+  check "$L: beta told alpha it reaches gamma" grep -qw gamma "$D/alpha/state/agent-bridge/mail/.links-beta"
+  : > "$D/down-alpha-gamma"
+  id="$(M alpha gamma msg any "through beta, please" | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"
+  x="$(M alpha gamma exchange)"
+  case $x in *"went through beta"*) ok "$L: alpha hands gamma's message to beta" ;; *) bad "$L: no relay through beta"; printf '%s\n' "$x" | sed 's/^/      /' | tail -4 ;; esac
+  check "$L: beta keeps it apart, for gamma" test -f "$D/beta/repo/.git/agent-bridge-mail/forward/gamma/$id.json"
+  M beta gamma exchange > /dev/null; M gamma inbox > /dev/null
+  check "$L: gamma has it in its inbox" test -f "$D/gamma/repo/.git/agent-bridge-mail/inbox/$id.json"
+  expect_out "$L: as alpha's, its signature checked" "signature: verified (alpha's key)" M gamma read "$id"
+  check "$L: and beta's copy is gone once gamma took it" test ! -e "$D/beta/repo/.git/agent-bridge-mail/forward/gamma/$id.json"
+  # one changed on the way, its signature intact: set aside
+  id="$(M alpha gamma msg any "the meeting is at ten" | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"; M alpha gamma exchange > /dev/null
+  x="$D/beta/repo/.git/agent-bridge-mail/forward/gamma/$id.json"; [ ! -f "$x" ] || { sed 's/at ten/at two/' "$x" > "$x.t" && mv -f "$x.t" "$x"; }
+  M beta gamma exchange > /dev/null; M gamma inbox > /dev/null
+  check "$L: one changed on the way is set aside" test -f "$D/gamma/repo/.git/agent-bridge-mail/relay-rejected/$id.json"
+  check "$L: and isn't in the inbox" test ! -e "$D/gamma/repo/.git/agent-bridge-mail/inbox/$id.json"
+}
+if [ -z "$win" ]; then relay_flow relay-bash sh; [ -z "$have_pwsh" ] || relay_flow relay-pwsh ps; fi
+
 echo "== 9j. one long poll per peer for every mailbox (D1)"
 # Three projects here, each with a watch on the same peer (0.13: it has hold): one of them holds one call for all
 # three, and a message that lands for any of them comes at once. The trace shows the calls; two never overlap.

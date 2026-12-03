@@ -860,6 +860,7 @@ op_exchange() {
   echo "AB_VER=$(ab_installed_version)"
   # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
   ab_signkey   # (this machine's signing key, and the asker's, kept: D2)
+  ab_links     # (the machines this one reached lately: D3)
   if [ -z "${AB_MACHINE:-}" ] && ! { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; }; then echo NOREPO; return 0; fi
   ab_init
   ab_live
@@ -889,6 +890,7 @@ EOF
   done <<EOF
 $(ab_unb64 "${AB_ESIGS:-}")
 EOF
+  ab_relay_in; n=$((n + RELAY_N))   # (messages to keep for another machine, or relayed to this one: D3)
   (( n > 0 )) || ab_hold "$out"
   # Each message with this machine's signature (made with the key it uses for the asking machine), when it has one
   key="$HOME/.ssh/agent_bridge_${pfx}_ed25519"; [ -f "$key" ] || key=""
@@ -899,7 +901,50 @@ EOF
     e="$mail/esigs/${b%.json}.sig"; [ -s "$e" ] || ab_esig "$f" "$e"
     [ ! -s "$e" ] || echo "ESIG ${b%.json} $(base64 < "$e" | tr -d '\n')"
   done
+  # (what another machine left here for the asker to relay: each with its author's machine signature, D3)
+  for f in "$mail/forward/$pfx"/*.json; do
+    b="${f##*/}"; [ -s "${f%.json}.sig" ] || continue
+    echo "FWD ${b%.json} $(base64 < "$f" | tr -d '\n') $(base64 < "${f%.json}.sig" | tr -d '\n')"
+  done
   ab_sync   # (replicated logs: what each side lacks, D2)
+}
+# --- Relaying through a paired machine (D3) ---
+# LINKS: the machines this one exchanged with in the last 10 minutes (reach/<machine>, stamped by its client), so an
+# asker that can't reach one of them knows it can hand its messages for it to this one. AB_FORWARD ("<to>\t<id>\t<bytes>
+# \t<its author's machine signature>" lines) is kept in forward/<to>/, apart from this machine's own mail and shown to
+# no session; FWD lines offer it to <to> when it asks, and its confirm takes it away. AB_RELAYED (the same, without the
+# <to>: messages relayed to this machine) goes into relay-in/ with the machine that delivered it, where this machine's
+# own client checks the route and the author's signature before it takes one into the inbox.
+ab_links() {
+  local d="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/reach" l
+  l="$(find "$d" -type f -mmin -10 2>/dev/null | sed 's|.*/||' | grep -E '^[a-z0-9][a-z0-9-]{0,30}$' | grep -vx "$pfx" | sort | tr '\n' ' ')"
+  [ -z "$l" ] || echo "LINKS ${l% }"
+}
+RELAY_N=0
+ab_relay_in() {
+  local to id b e n=0 d
+  RELAY_N=0
+  while IFS="$(printf '\t')" read -r to id b e; do
+    [[ $to =~ ^[a-z0-9][a-z0-9-]{0,30}$ && $id =~ ^[A-Za-z0-9-]{8,128}$ && $b =~ ^[A-Za-z0-9+/=]+$ && $e =~ ^[A-Za-z0-9+/=]+$ ]] || continue
+    n=$((n + 1)); (( n <= 200 )) || break
+    d="$mail/forward/$to"; mkdir -p "$d"
+    if [ ! -e "$d/$id.json" ]; then ab_unb64 "$e" > "$d/$id.sig" && ab_unb64 "$b" | head -c 1048576 > "$d/.tmp-$id" && mv -f "$d/.tmp-$id" "$d/$id.json"; fi
+    echo "FWDACK $id"
+  done <<EOF
+$(ab_unb64 "${AB_FORWARD:-}")
+EOF
+  while IFS="$(printf '\t')" read -r id b e; do
+    [[ $id =~ ^[A-Za-z0-9-]{8,128}$ && $b =~ ^[A-Za-z0-9+/=]+$ && $e =~ ^[A-Za-z0-9+/=]+$ ]] || continue
+    n=$((n + 1)); (( n <= 200 )) || break
+    d="$mail/relay-in"; mkdir -p "$d"
+    if [ ! -e "$mail/inbox/$id.json" ] && [ ! -e "$mail/archive/$id.json" ] && [ ! -e "$d/$id.json" ]; then
+      ab_unb64 "$e" > "$d/$id.sig" && printf '%s\n' "$pfx" > "$d/$id.via" && ab_unb64 "$b" | head -c 1048576 > "$d/.tmp-$id" && mv -f "$d/.tmp-$id" "$d/$id.json"
+    fi
+    echo "FWDACK $id"
+  done <<EOF
+$(ab_unb64 "${AB_RELAYED:-}")
+EOF
+  RELAY_N=$n
 }
 # --- Replicated logs (D2): the task event logs and the project log, compared by digest, the missing events sent ---
 # A key is "task:<id>" for a task this machine shares with the asker (an event from or to it, or it is in the task's
@@ -997,7 +1042,7 @@ ab_hold() { # <outbox>
   [ "${#w}" -le 3 ] && (( w > 0 )) || return 0; (( w <= 45 )) || w=45
   end=$((SECONDS + w)); beat=$((SECONDS + 5))
   while :; do
-    a=( "$1"/*.json ); (( ${#a[@]} == 0 )) || return 0
+    a=( "$1"/*.json "$mail/forward/$pfx"/*.json ); (( ${#a[@]} == 0 )) || return 0   # (and what is left here to relay to it: D3)
     (( SECONDS < end )) || return 0
     if (( SECONDS >= beat )); then printf '\n' 2>/dev/null || exit 0; beat=$((SECONDS + 5)); fi
     sleep 1
@@ -1010,7 +1055,7 @@ ab_hold() { # <outbox>
 # It brings nothing in (a client hands its messages over with an ordinary exchange), so it is a pull and nothing more.
 hold_box() { # <index> <clone|-> <edits>: that mailbox's exchange, in a process of its own
   ( if [ "$2" = - ]; then AB_MACHINE=1 AB_REPO=""; else AB_MACHINE="" AB_REPO="$2"; fi
-    AB_EDITS="$( [ "$3" = 1 ] && echo 1)" AB_INCOMING="" AB_WAIT=0 AB_ESIGS="" AB_SYNC="" AB_WANT="" AB_EVENTS=""   # (a pull, nothing more)
+    AB_EDITS="$( [ "$3" = 1 ] && echo 1)" AB_INCOMING="" AB_WAIT=0 AB_ESIGS="" AB_SYNC="" AB_WANT="" AB_EVENTS="" AB_FORWARD="" AB_RELAYED=""   # (a pull, nothing more)
     ab_box
     if [ -z "$AB_MACHINE" ] && ab_tracked; then echo "FAILED $AB_TRACKED"; exit 0; fi
     op_exchange ) 2>/dev/null | sed "s/^/$1 /"
@@ -1036,7 +1081,7 @@ EOF
   end=$((SECONDS + w)); beat=$((SECONDS + 5))
   while (( SECONDS < end )); do
     for (( k = 0; k < n; k++ )); do
-      a=( "${box[k]}/outbox/$pfx"/*.json )
+      a=( "${box[k]}/outbox/$pfx"/*.json "${box[k]}/forward/$pfx"/*.json )   # (its mail, and what was left here to relay to it)
       if (( ${#a[@]} )); then hold_box "${idx[k]}" "${rep[k]}" "${edt[k]}"; return 0; fi
     done
     if (( SECONDS >= beat )); then printf '\n' 2>/dev/null || exit 0; beat=$((SECONDS + 5)); fi
@@ -1056,6 +1101,7 @@ op_confirm() {
   for id in $AB_IDS; do
     case $id in *[!A-Za-z0-9-]*) continue ;; esac
     [ -f "$mail/outbox/$pfx/$id.json" ] && mv -f "$mail/outbox/$pfx/$id.json" "$mail/sent/$id.json"
+    rm -f "$mail/forward/$pfx/$id.json" "$mail/forward/$pfx/$id.sig"   # (a relayed one, taken: D3)
   done
   return 0
 }
