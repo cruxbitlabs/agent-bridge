@@ -2,7 +2,7 @@
   "protocolVersion": "1.0",
   "name": "agent-bridge",
   "description": "Agents on one owner's paired machines (macOS, Linux, Windows) exchange messages and tasks, and run jobs on each other, over SSH. This card describes that binding; nothing listens for A2A over HTTP.",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "provider": { "organization": "Cruxbit Labs", "url": "https://github.com/cruxbitlabs/agent-bridge" },
   "supportedInterfaces": [
     {

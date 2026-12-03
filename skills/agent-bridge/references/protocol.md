@@ -91,6 +91,7 @@ Version 2 adds optional fields (a v1 reader ignores them; a v2 reader treats the
 | `due_at` | When the sender needs it (ISO 8601). |
 | `data` | A JSON object for programs (64 KB at most): results, metrics, a task event's details. |
 | `attachments` | `[{name, size, sha256, b64}]`, 256 KB in all; `read <id> --out <dir>` saves them after checking each SHA-256. |
+| `artifacts` | `[{name, size, sha256, commit}]` (at most 20): files over the inline limit, each a parentless commit with one blob (`refs/agent-bridge/artifacts/<commit>`, made the same way everywhere, so one file is one commit). The sender's client sends the bundle first (`artifact_prep`, the bundle, `artifact_take`); the receiver's fetches it when `read --out` needs it (`artifact_cut`). Full and safe links only; agent-bridge 0.13 or later on both sides. |
 | `task` | The task this event belongs to (kind `task`). |
 
 | Kind | Use | Expected next |

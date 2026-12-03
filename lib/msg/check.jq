@@ -57,6 +57,10 @@ def msg_reason($id; $from; $to):
   elif .kind == "task" and (.data.job | opt(word(64)) | not) then "data.job is not one word"
   elif .kind == "task" and (.data.branch | opt(word(200)) | not) then "data.branch is not one word"
   elif .kind == "ack" and (.reply_to | isid | not) then "an ack needs reply_to"
+  elif (.artifacts | opt(type == "array" and length <= 20 and all(.[]; type == "object"
+        and (.name | type == "string" and test("\\A[A-Za-z0-9._][A-Za-z0-9._-]{0,199}\\z") and (test("\\A\\.+\\z") | not))
+        and (.size | whole(0; 2147483648)) and (.sha256 | type == "string" and test("\\A[0-9a-f]{64}\\z"))
+        and (.commit | type == "string" and test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z")))) | not) then "artifacts is not a list of {name, size, sha256, commit}"
   elif .kind == "log" and ((.data | type) != "object" or (.data.type | IN("decision", "finding", "warning", "note") | not)) then "a log entry needs data.type: decision, finding, warning or note"
   elif .kind == "subscribe" and ((.data | type) != "object" or (.data.session | (type == "string" and test("\\A[A-Za-z0-9._/-]{1,200}\\z")) | not)) then "a subscribe needs data.session"
   elif (keys_ok | not) then "a key is empty, or two keys differ only by case"

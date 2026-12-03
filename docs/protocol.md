@@ -244,6 +244,7 @@ held to the same answers by `tests/fixtures/messages`) checks it before anything
 | `priority`, `due_at`, `expires_epoch` | `expires_epoch`: after it, the message is dropped unread |
 | `task`, `data` | a task event: `data.event` (and its other fields) |
 | `refs`, `attachments` | a job and branch; files (name, size, sha256, base64; 256 KB in all) |
+| `artifacts` | bigger files as git objects: name, size, sha256 and the commit that holds the file (0.13) |
 | `sender` | optional: `{agent, mode}`, the sending session's agent CLI and permission mode (one word each) |
 
 **How it travels.** An exchange carries each message as a line:

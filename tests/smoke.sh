@@ -1558,6 +1558,44 @@ coord_flow() { # <label> <client a: sh|ps>
 }
 coord_flow coord-bash sh
 [ -z "$have_pwsh" ] || coord_flow coord-pwsh ps
+# Artifacts (0.13): a file over the inline limit goes as a git object, sent before the message and fetched back when a
+# reader doesn't have it; the same file is the same commit; an older peer is told what to update
+echo "== 9h. artifacts: big files as git objects"
+art_flow() { # <label> <client a: sh|ps>
+  local L=$1 D="$T/ar-$1" C ha hbb id c x
+  if [ "$2" = ps ]; then C=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else C=("$AB"); fi
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+  ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main ); git clone -q -b main "$D/o.git" "$D/peer" 2>/dev/null
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/peer"}}}' "$os" "$D" > "$D/a.json"
+  printf '{"self":"beta","peers":{"alpha":{"ssh":"a","os":"%s","repo":"%s/here"}}}' "$os" "$D" > "$D/b.json"
+  mkdir -p "$D/data/agent-bridge/current/.claude-plugin" "$D/state"
+  printf '{\n  "version": "%s"\n}\n' "$v_plugin" > "$D/data/agent-bridge/current/.claude-plugin/plugin.json"
+  A() { ( cd "$D/here" && export XDG_DATA_HOME="$D/data" XDG_STATE_HOME="$D/state" AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead && "${C[@]}" "$@" < /dev/null ) 2>&1; }
+  B() { ( cd "$D/peer" && export XDG_DATA_HOME="$D/data" XDG_STATE_HOME="$D/state" AGENT_BRIDGE_CONFIG="$D/b.json" AGENT_BRIDGE_SESSION=worker && "$AB" "$@" < /dev/null ) 2>&1; }
+  ha="$D/here/.git/agent-bridge-mail"; hbb="$D/peer/.git/agent-bridge-mail"
+  head -c 400000 /dev/urandom > "$D/here/big.bin"; head -c 300000 /dev/urandom > "$D/peer/back.bin"
+  A beta exchange > /dev/null   # (the first exchange: beta's version is known)
+  id="$(A beta msg any "the build" --attach big.bin | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"
+  c="$(jq -r '.artifacts[0].commit // empty' "$hbb/inbox/$id.json" 2>/dev/null)"
+  check "$L: a file over 256 KB goes as an artifact, delivered with the message" test -n "$c"
+  check "$L: its commit is in the peer's repository before the message" git -C "$D/peer" cat-file -e "$c^{commit}"
+  check "$L: under refs/agent-bridge/artifacts" git -C "$D/peer" rev-parse -q --verify "refs/agent-bridge/artifacts/$c"
+  x="$(B read "$id" --out "$D/out-b")"
+  check "$L: the reader saves it, its SHA-256 checked" cmp -s "$D/here/big.bin" "$D/out-b/big.bin"
+  check "$L: the same file is the same commit" test "$(A beta msg any "again" --attach big.bin > /dev/null; jq -r '.artifacts[0].commit' "$(ls -t "$hbb"/inbox/*.json | head -1)")" = "$c"
+  # the other way, and fetched back when the reader no longer has it
+  id="$(B alpha msg any "from beta" --attach back.bin | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"
+  A beta exchange > /dev/null
+  c="$(jq -r '.artifacts[0].commit // empty' "$ha/inbox/$id.json" 2>/dev/null)"
+  git -C "$D/here" update-ref -d "refs/agent-bridge/artifacts/$c" 2>/dev/null; git -C "$D/here" reflog expire --expire=now --all 2>/dev/null; git -C "$D/here" gc -q --prune=now 2>/dev/null
+  check "$L: (the reader no longer has it)" sh -c "! git -C '$D/here' cat-file -e '$c^{commit}' 2>/dev/null"
+  x="$(A read "$id" --out "$D/out-a")"
+  check "$L: read --out fetches it from the machine that sent it" cmp -s "$D/peer/back.bin" "$D/out-a/back.bin"
+  # an older peer is told, before anything is queued
+  printf '0.12.0\n' > "$ha/.ver-beta"
+  expect_out "$L: an older peer: what to update" "needs 0.13.0 there" A beta msg any "old" --attach big.bin
+}
+if [ -z "$win" ]; then art_flow art-bash sh; [ -z "$have_pwsh" ] || art_flow art-pwsh ps; fi
 
 echo "== 10. monitoring and delegation"
 deleg_flow() { # <label> <client: sh|ps>

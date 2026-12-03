@@ -59,8 +59,10 @@ declined), `status` (progress), `done` (finished: what, where, exit codes). A ba
 itself when it ends.
 
 Options for `msg` and `reply`: `--priority low|normal|high|urgent` (`inbox` marks high `!` and urgent `!!`),
-`--due <ISO time>`, `--data '<JSON object>'` (for programs; 64 KB at most), `--attach <file>` (256 KB in all;
-`read <id> --out <dir>` saves them, checking each one's SHA-256), `--thread <id>` (and `inbox --thread <id>`),
+`--due <ISO time>`, `--data '<JSON object>'` (for programs; 64 KB at most), `--attach <file>` (256 KB in all
+inline; a bigger file, up to 2 GB, goes as an *artifact*: a git object in the project's repository, sent to the peer
+before the message, over a full or safe link; `read <id> --out <dir>` saves them all, fetching an artifact from the
+machine that sent it when it isn't here yet, and checking each one's SHA-256), `--thread <id>` (and `inbox --thread <id>`),
 `--subject`, `--job`, `--branch`. `msg --all` sends a copy to every peer. Reading a request sends a read receipt.
 
 The text can come from stdin or a file instead of the command line, which spares a long text, or one that starts

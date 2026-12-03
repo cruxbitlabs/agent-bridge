@@ -97,6 +97,18 @@ function Get-AbMsgReason([string]$Text, [string]$Id = '', [string]$From = '', [s
             $e = G $data 'branch'; if ($null -ne $e -and -not (Word $e 200)) { return 'data.branch is not one word' }
         }
         if ($kind -ceq 'ack' -and -not (IsId (G $r 'reply_to'))) { return 'an ack needs reply_to' }
+        $e = G $r 'artifacts'
+        if ($null -ne $e) {
+            $bad = 'artifacts is not a list of {name, size, sha256, commit}'
+            if ($e.ValueKind -ne 'Array' -or $e.GetArrayLength() -gt 20) { return $bad }
+            foreach ($a in $e.EnumerateArray()) {
+                if ($a.ValueKind -ne 'Object') { return $bad }
+                $x = S (G $a 'name'); if ($null -eq $x -or $x -cnotmatch '\A[A-Za-z0-9._][A-Za-z0-9._-]{0,199}\z' -or $x -cmatch '\A\.+\z') { return $bad }
+                if (-not (Whole (G $a 'size') 0 2147483648)) { return $bad }
+                $x = S (G $a 'sha256'); if ($null -eq $x -or $x -cnotmatch '\A[0-9a-f]{64}\z') { return $bad }
+                $x = S (G $a 'commit'); if ($null -eq $x -or $x -cnotmatch '\A([0-9a-f]{40}|[0-9a-f]{64})\z') { return $bad }
+            }
+        }
         if ($kind -ceq 'log') { $x = S (G $data 'type'); if ($null -eq $data -or $null -eq $x -or $x -cnotin 'decision', 'finding', 'warning', 'note') { return 'a log entry needs data.type: decision, finding, warning or note' } }
         if ($kind -ceq 'subscribe') { $x = S (G $data 'session'); if ($null -eq $data -or $null -eq $x -or $x -cnotmatch '\A[A-Za-z0-9._/-]{1,200}\z') { return 'a subscribe needs data.session' } }
         if (-not (KeysOk $r)) { return 'a key is empty, or two keys differ only by case' }
