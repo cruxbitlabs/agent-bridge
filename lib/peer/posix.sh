@@ -649,7 +649,49 @@ op_fetch_prep() {
   b="$bridge/bundles/$pfx-$name-back.bundle"; rm -f "$b"
   if [ "$n" -gt 0 ]; then git -C "$wt" bundle create -q "$b" "$base..HEAD" || ab_fail 'git bundle create failed'; echo BUNDLE=yes; else echo BUNDLE=none; fi
 }
-op_rm_bundles() { rm -f "$bridge/bundles/$pfx-$name.bundle" "$bridge/bundles/$pfx-$name-back.bundle"; }
+op_rm_bundles() {
+  rm -f "$bridge/bundles/$pfx-$name.bundle" "$bridge/bundles/$pfx-$name-back.bundle"
+  case ${AB_ID:-} in ''|*[!0-9a-f]*) ;; *) [ "${#AB_ID}" = 16 ] && rm -f "$bridge/bundles/$pfx-art-$AB_ID.bundle" "$bridge/bundles/$pfx-art-$AB_ID-back.bundle" ;; esac
+}
+# --- Artifacts (D5): a file too large for a message travels as a git commit of its own, in a bundle ---
+# refs/agent-bridge/artifacts/<commit>: a commit with no parent whose tree is one file. AB_COMMIT names it, AB_ID is
+# its first 16 hex digits (the bundle's name: <machine>-art-<AB_ID>.bundle, in the bundles folder)
+art_ids() {
+  [[ ${AB_COMMIT:-} =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || ab_fail "AB_COMMIT is a commit id"
+  [[ ${AB_ID:-} =~ ^[0-9a-f]{16}$ ]] && [ "${AB_COMMIT:0:16}" = "$AB_ID" ] || ab_fail "AB_ID is the first 16 hex digits of AB_COMMIT"
+}
+op_artifact_prep() { need_repo; mkdir -p "$bridge/bundles"; echo OK; }
+# Taken only when it is what it says: at most 2 GB, a bundle git verifies, with no prerequisites, holding exactly
+# refs/agent-bridge/artifacts/<AB_COMMIT> at AB_COMMIT; fetched into a ref of its own first, and kept only when that
+# commit has no parent and its tree is one plain file
+op_artifact_take() {
+  need_repo; art_ids
+  local b="$bridge/bundles/$pfx-art-$AB_ID.bundle" ref="refs/agent-bridge/artifacts/$AB_COMMIT" q="refs/agent-bridge/incoming/$pfx-$AB_ID" sz pre t
+  [ -f "$b" ] || ab_fail "no artifact bundle from $pfx for $AB_ID"
+  art_no() { git -C "$repo" update-ref -d "$q" 2>/dev/null || true; rm -f "$b"; ab_fail "artifact $AB_ID refused: $1"; exit 2; }
+  if [ "$(git -C "$repo" rev-parse -q --verify "$ref^{commit}" 2>/dev/null)" = "$AB_COMMIT" ]; then rm -f "$b"; echo "ARTIFACT $AB_COMMIT"; return 0; fi
+  sz="$(wc -c < "$b" | tr -d ' ')"; [[ $sz =~ ^[0-9]+$ ]] && (( sz <= 2147483648 )) || art_no "larger than 2 GB"
+  # (the header, up to its blank line: a line that begins with "-" is a prerequisite)
+  pre="$(LC_ALL=C sed -n '2,/^$/p' "$b" 2>/dev/null | LC_ALL=C grep -c '^-' || true)"
+  [ "${pre:-1}" = 0 ] || art_no "it needs other history"
+  [ "$(git -C "$repo" bundle list-heads "$b" 2>/dev/null)" = "$AB_COMMIT $ref" ] || art_no "it doesn't hold exactly $ref"
+  git -C "$repo" bundle verify -q "$b" > /dev/null 2>&1 || art_no "git doesn't verify it"
+  git -C "$repo" fetch -q --no-tags --no-write-fetch-head "$b" "$ref:$q" > /dev/null 2>&1 || art_no "git couldn't fetch it"
+  [ "$(git -C "$repo" rev-parse -q --verify "$q^{commit}" 2>/dev/null)" = "$AB_COMMIT" ] || art_no "it isn't $AB_COMMIT"
+  [ "$(git -C "$repo" rev-list --parents -n 1 "$q" 2>/dev/null | wc -w | tr -d ' ')" = 1 ] || art_no "its commit has a parent"
+  t="$(git -C "$repo" ls-tree "$q" 2>/dev/null)"
+  [[ $t =~ ^100644\ blob\ [0-9a-f]{40,64}$'\t'[^/]+$ ]] && [ "$(printf '%s\n' "$t" | wc -l | tr -d ' ')" = 1 ] || art_no "its tree isn't one plain file"
+  git -C "$repo" update-ref "$ref" "$AB_COMMIT" && git -C "$repo" update-ref -d "$q" || art_no "git couldn't keep it"
+  rm -f "$b"; echo "ARTIFACT $AB_COMMIT"
+}
+op_artifact_cut() {
+  need_repo; art_ids
+  local ref="refs/agent-bridge/artifacts/$AB_COMMIT" b="$bridge/bundles/$pfx-art-$AB_ID-back.bundle"
+  if [ "$(git -C "$repo" rev-parse -q --verify "$ref^{commit}" 2>/dev/null)" != "$AB_COMMIT" ]; then echo NOARTIFACT; return 0; fi
+  mkdir -p "$bridge/bundles"; rm -f "$b"
+  git -C "$repo" bundle create -q "$b" "$ref" > /dev/null 2>&1 || ab_fail "git bundle create failed for artifact $AB_ID"
+  echo BUNDLE
+}
 op_remove() { need_repo; local n; for n in $AB_NAMES; do ab_remove_job "$n" || return $?; done; }
 # Where a job's file is, for the client's `get` (it never copies a file that isn't there: scp can hang on one)
 op_locate() {
@@ -969,7 +1011,7 @@ ab_op_end() {
 }
 ab_op() {
   case $1 in
-    check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm|ping|locate_repo|activity) ;;
+    check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm|ping|locate_repo|activity|artifact_prep|artifact_take|artifact_cut) ;;
     *) ab_fail "unknown operation '$1' (client and peer versions differ?)" ;;
   esac
   case $1 in ping|locate_repo|activity|doctor) ;; *) [ -n "${AB_MACHINE:-}" ] || ! ab_tracked || ab_fail "$AB_TRACKED" ;; esac   # (doctor says it as a FAIL line)

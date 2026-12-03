@@ -120,7 +120,7 @@ done < "$tmpd/req"
 AUDIT_OP="$op"; AUDIT_ARGS="$(cat "$tmpd/req")"
 [ -n "$ended" ] || fail "the request is cut short (no END)"
 msg_ops="ping exchange confirm activity"
-safe_ops="status ls logs wait stop result sync_prep sync job_start fetch_prep rm_bundles locate put get"
+safe_ops="status ls logs wait stop result sync_prep sync job_start fetch_prep rm_bundles locate put get artifact_prep artifact_take artifact_cut"
 case " $msg_ops " in *" $op "*) ;; *)
   if [ -z "$safe" ]; then fail "'$op' isn't offered to a machine paired messages-only (ping, exchange, confirm, activity are)" 78; fi
   case " $safe_ops " in *" $op "*) ;; *) fail "'$op' isn't offered to a machine paired safe (messages, sync, sandboxed jobs, logs, fetch and get are)" 78 ;; esac ;;
@@ -149,6 +149,8 @@ allow_var() { # <op> <name> <value>
     logs:AB_STEP) [[ $3 =~ ^[A-Za-z0-9._-]{0,64}$ ]] ;;
     locate:AB_PATH|get:AB_PATH) [[ $3 =~ ^[A-Za-z0-9._@/+-]{1,300}$ ]] && [[ $3 != *..* ]] && [[ $3 != /* ]] ;;
     put:AB_KIND|get:AB_KIND) [[ $3 =~ ^(bundle|back|file)$ ]] ;;
+    artifact_take:AB_COMMIT|artifact_cut:AB_COMMIT) [[ $3 =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ;;
+    artifact_take:AB_ID|artifact_cut:AB_ID|rm_bundles:AB_ID) [[ $3 =~ ^[0-9a-f]{16}$ ]] ;;
     *) return 1 ;;
   esac
 }
@@ -245,7 +247,7 @@ case $op in
     peer_side job_start AB_REPO "$repo" ${opvars[@]+"${opvars[@]}"} AB_SANDBOX 1 AB_NET "$net" \
       AB_F_RUNNER "$(base64 < "$plugin/lib/job/runner.sh" | tr -d '\n')" AB_F_STEP "$(base64 < "$plugin/lib/job/step.sh" | tr -d '\n')" \
       AB_F_SUMMARY "$(base64 < "$plugin/lib/job/summary.awk" | tr -d '\n')" AB_F_SANDBOX "$(base64 < "$plugin/lib/job/sandbox.sh" | tr -d '\n')" ;;
-  status|ls|logs|wait|stop|result|sync_prep|sync|fetch_prep|rm_bundles|locate)
+  status|ls|logs|wait|stop|result|sync_prep|sync|fetch_prep|rm_bundles|locate|artifact_prep|artifact_take|artifact_cut)
     [ -n "$repo" ] || { [ "$op" = status ] || fail "no clone of this project here"; }
     peer_side "$op" AB_REPO "$repo" ${opvars[@]+"${opvars[@]}"} ;;
 esac

@@ -600,7 +600,55 @@ function Op-FetchPrep {
     if ([int]$n -gt 0) { git -C $wt bundle create -q $b "$base..HEAD"; if ($LASTEXITCODE) { Fail 'git bundle create failed' }; 'BUNDLE=yes' } else { 'BUNDLE=none' }
     $global:LASTEXITCODE = 0
 }
-function Op-RmBundles { Remove-Item -LiteralPath "$Bridge/bundles/$Pfx-$Name.bundle", "$Bridge/bundles/$Pfx-$Name-back.bundle" -ErrorAction SilentlyContinue }
+function Op-RmBundles {
+    Remove-Item -LiteralPath "$Bridge/bundles/$Pfx-$Name.bundle", "$Bridge/bundles/$Pfx-$Name-back.bundle" -ErrorAction SilentlyContinue
+    $id = [string](Get-Variable AB_ID -ValueOnly -ErrorAction SilentlyContinue)
+    if ($id -cmatch '\A[0-9a-f]{16}\z') { Remove-Item -LiteralPath "$Bridge/bundles/$Pfx-art-$id.bundle", "$Bridge/bundles/$Pfx-art-$id-back.bundle" -ErrorAction SilentlyContinue }
+}
+# --- Artifacts (D5): a file too large for a message travels as a git commit of its own, in a bundle ---
+# refs/agent-bridge/artifacts/<commit>: a commit with no parent whose tree is one file. AB_COMMIT names it, AB_ID is
+# its first 16 hex digits (the bundle's name: <machine>-art-<AB_ID>.bundle, in the bundles folder)
+function Get-ArtIds {
+    $c = [string](Get-Variable AB_COMMIT -ValueOnly -ErrorAction SilentlyContinue); $i = [string](Get-Variable AB_ID -ValueOnly -ErrorAction SilentlyContinue)
+    if ($c -cnotmatch '\A([0-9a-f]{40}|[0-9a-f]{64})\z') { Fail 'AB_COMMIT is a commit id' }
+    if ($i -cnotmatch '\A[0-9a-f]{16}\z' -or -not $c.StartsWith($i, [StringComparison]::Ordinal)) { Fail 'AB_ID is the first 16 hex digits of AB_COMMIT' }
+    @{ Commit = $c; Id = $i; Ref = "refs/agent-bridge/artifacts/$c" }
+}
+function Op-ArtifactPrep { Assert-Repo; [void](New-Item -ItemType Directory -Force "$Bridge/bundles"); 'OK' }
+# Taken only when it is what it says: at most 2 GB, a bundle git verifies, with no prerequisites, holding exactly
+# refs/agent-bridge/artifacts/<AB_COMMIT> at AB_COMMIT; fetched into a ref of its own first, and kept only when that
+# commit has no parent and its tree is one plain file
+function Op-ArtifactTake {
+    Assert-Repo; $a = Get-ArtIds
+    $b = "$Bridge/bundles/$Pfx-art-$($a.Id).bundle"; $q = "refs/agent-bridge/incoming/$Pfx-$($a.Id)"
+    if (-not (Test-Path -LiteralPath $b -PathType Leaf)) { Fail "no artifact bundle from $Pfx for $($a.Id)" }
+    $no = { param($why) git -C $Repo update-ref -d $q 2>$null; Remove-Item -LiteralPath $b -ErrorAction SilentlyContinue; Fail "artifact $($a.Id) refused: $why" }
+    if ("$(git -C $Repo rev-parse -q --verify "$($a.Ref)^{commit}" 2>$null)" -ceq $a.Commit) { Remove-Item -LiteralPath $b -ErrorAction SilentlyContinue; "ARTIFACT $($a.Commit)"; $global:LASTEXITCODE = 0; return }
+    if ((Get-Item -LiteralPath $b).Length -gt 2147483648) { & $no 'larger than 2 GB' }
+    # (the header, up to its blank line: a line that begins with "-" is a prerequisite)
+    $pre = 0; $fs = [IO.File]::OpenRead($b)
+    try { $rd = [IO.StreamReader]::new($fs, [Text.Encoding]::ASCII); [void]$rd.ReadLine(); while ($null -ne ($l = $rd.ReadLine()) -and $l -ne '') { if ($l.StartsWith('-')) { $pre++ } } } finally { $fs.Close() }
+    if ($pre) { & $no 'it needs other history' }
+    if ("$(git -C $Repo bundle list-heads $b 2>$null)".Trim() -cne "$($a.Commit) $($a.Ref)") { & $no "it doesn't hold exactly $($a.Ref)" }
+    git -C $Repo bundle verify -q $b *> $null; if ($LASTEXITCODE) { & $no "git doesn't verify it" }
+    git -C $Repo fetch -q --no-tags --no-write-fetch-head $b "$($a.Ref):$q" *> $null; if ($LASTEXITCODE) { & $no "git couldn't fetch it" }
+    if ("$(git -C $Repo rev-parse -q --verify "$q^{commit}" 2>$null)" -cne $a.Commit) { & $no "it isn't $($a.Commit)" }
+    if (@("$(git -C $Repo rev-list --parents -n 1 $q 2>$null)" -split ' ' | Where-Object { $_ }).Count -ne 1) { & $no 'its commit has a parent' }
+    $t = @(git -C $Repo ls-tree $q 2>$null)
+    if ($t.Count -ne 1 -or $t[0] -cnotmatch '\A100644 blob [0-9a-f]{40,64}\t[^/]+\z') { & $no "its tree isn't one plain file" }
+    git -C $Repo update-ref $a.Ref $a.Commit; if ($LASTEXITCODE) { & $no "git couldn't keep it" }
+    git -C $Repo update-ref -d $q 2>$null
+    Remove-Item -LiteralPath $b -ErrorAction SilentlyContinue
+    "ARTIFACT $($a.Commit)"; $global:LASTEXITCODE = 0
+}
+function Op-ArtifactCut {
+    Assert-Repo; $a = Get-ArtIds
+    if ("$(git -C $Repo rev-parse -q --verify "$($a.Ref)^{commit}" 2>$null)" -cne $a.Commit) { 'NOARTIFACT'; $global:LASTEXITCODE = 0; return }
+    $b = "$Bridge/bundles/$Pfx-art-$($a.Id)-back.bundle"
+    [void](New-Item -ItemType Directory -Force "$Bridge/bundles"); Remove-Item -LiteralPath $b -ErrorAction SilentlyContinue
+    git -C $Repo bundle create -q $b $a.Ref *> $null; if ($LASTEXITCODE) { Fail "git bundle create failed for artifact $($a.Id)" }
+    'BUNDLE'; $global:LASTEXITCODE = 0
+}
 function Op-Remove { Assert-Repo; foreach ($n in ($AB_NAMES -split '\s+' | Where-Object { $_ })) { Remove-BridgeJob $n } }
 # Where a job's file is, for the client's `get` (it never copies a file that isn't there: Windows scp hangs on one)
 function Op-Locate {
@@ -920,7 +968,8 @@ function Invoke-AbOp([string]$Op) {
         checkout_prep = 'Op-CheckoutPrep'; checkout_update = 'Op-CheckoutUpdate'
         job_start = 'Op-JobStart'; logs = 'Op-Logs'; wait = 'Op-Wait'; stop = 'Op-Stop'; ls = 'Op-Ls'; fetch_prep = 'Op-FetchPrep'
         rm_bundles = 'Op-RmBundles'; remove = 'Op-Remove'; locate = 'Op-Locate'; result = 'Op-Result'; clean_scan = 'Op-CleanScan'; sweep = 'Op-Sweep'; run = 'Op-Run'
-        exchange = 'Op-Exchange'; confirm = 'Op-Confirm'; ping = 'Op-Ping'; locate_repo = 'Op-LocateRepo'; activity = 'Op-Activity' }
+        exchange = 'Op-Exchange'; confirm = 'Op-Confirm'; ping = 'Op-Ping'; locate_repo = 'Op-LocateRepo'; activity = 'Op-Activity'
+        artifact_prep = 'Op-ArtifactPrep'; artifact_take = 'Op-ArtifactTake'; artifact_cut = 'Op-ArtifactCut' }
     if (-not $map.ContainsKey($Op)) { Fail "unknown operation '$Op' (client and peer versions differ?)" }
     # The machines that start work here (used-by\<machine>): with what this machine starts elsewhere (started-on\), it
     # tells which way trust goes, so that a key kept only as a way back can go by itself (lib/pair/trust.ps1)
