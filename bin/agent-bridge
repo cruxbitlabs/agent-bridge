@@ -215,7 +215,7 @@ ver_note() { # <peer> <its version, or "-">
 # (AB_VER), kept per mailbox in .ver-<peer>: a version, "-" (no plugin there) or "old" (an exchange that didn't say:
 # a peer from before 0.12). A feature needs that version or later. Not known yet (no exchange so far): it still goes
 # (each row is the release that ships the feature: if log and role ship after subscribe, their rows move with them)
-feature_min() { case $1 in subscribe|log|role|pool) echo 0.12.0 ;; artifact|run) echo 0.13.0 ;; *) echo 0.0.0 ;; esac; }
+feature_min() { case $1 in subscribe|log|role|pool) echo 0.12.0 ;; artifact|run|hold) echo 0.13.0 ;; *) echo 0.0.0 ;; esac; }
 peer_ver() { # <peer>: what its last exchange said, or nothing
   local f v
   for f in "${mail:-/nonexistent}/.ver-$1" "$MBOX/.ver-$1"; do
@@ -1386,7 +1386,7 @@ OVERLAPS=""; OVERLAP_AT=0
 local_edits() { # "<branch> <epoch> <path>" for this project's file edits here in the last 30 minutes
   local d y now; d="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/activity"; now=$(date +%s)
   y="$(date -v-1d +%Y%m%d 2>/dev/null || date -d yesterday +%Y%m%d 2>/dev/null)"
-  for f in "$d/events-$y.jsonl" "$d/events-$(date +%Y%m%d).jsonl"; do [ -f "$f" ] && tail -n 3000 "$f"; done 2>/dev/null \
+  for f in "$d/events-$y.jsonl" "$d/events-$(date +%Y%m%d).jsonl"; do [ ! -f "$f" ] || tail -n 3000 "$f"; done 2>/dev/null \
     | awk -v now="$now" -v p="${main##*/}" '
       function val(k,   r) { if (match($0, "\"" k "\":\"[^\"]*\"")) return substr($0, RSTART + length(k) + 4, RLENGTH - length(k) - 5); return "" }
       /"kind":"tool"/ && /"name":"(Edit|Write|MultiEdit|NotebookEdit|edit_file|write_file|replace|str_replace_based_edit_tool)"/ {
@@ -1401,7 +1401,7 @@ overlap_changes() { # <own: 1 when this watch is one session's>
   now=$(date +%s); (( now - OVERLAP_AT >= 30 )) || return 0; OVERLAP_AT=$now
   [ -n "${main:-}" ] && [ -z "$machine" ] || return 0
   local ef=( "$mail"/.edits-* ); (( ${#ef[@]} )) || return 0
-  mine="$(local_edits)"; [ -n "$mine" ] || return 0
+  mine="$(local_edits)" || mine=""; [ -n "$mine" ] || return 0   # (no journal yet: nothing, and never the watch's end)
   mybr="$(git -C "${here:-.}" symbolic-ref --short -q HEAD 2>/dev/null || true)"
   for f in "$mail"/.edits-*; do
     case $f in *.tmp-*) continue ;; esac; [ -s "$f" ] || continue
@@ -3078,7 +3078,7 @@ case "$cmd" in
       D1_MAP=""; (( poll_wait > 0 )) || return 0
       while read -r p l r; do
         [ -n "$p" ] && [ "$l" = - ] || continue   # (a full link: none of messages or safe)
-        v="$(peer_ver "$p")"; ver_ok "$v" && ! ver_lt "$v" 0.13.0 || continue
+        v="$(peer_ver "$p")"; ver_ok "$v" && ! ver_lt "$v" "$(feature_min hold)" || continue   # (known to have hold: an older peer would refuse it)
         if [ -n "$machine" ]; then r=-; elif [ -z "$r" ]; then continue; fi
         D1_MAP+="$p $r $( [ -n "$machine" ] && echo 0 || echo 1)"$'\n'
       done < <("$jq" -r --arg proj "$project" '.peers // {} | to_entries[] | "\(.key) \(.value.link // "" | if . == "" then "-" else "x" end) \((.value.repos[$proj] // .value.repo // "") | gsub("\\{project\\}"; $proj) | gsub(" "; "%20"))"' <<< "$CFG" 2>/dev/null)
@@ -3115,11 +3115,76 @@ case "$cmd" in
     poll_unlock() { local f; for f in "$mail"/.poll-*.lock "$d1_root"/*.lock; do [ "$(lock_field pid "$f")" != $$ ] || rm -f "$f"; done; rm -f "$d1_root"/*/"$box_key.box"; }
     poll_stop() { local f; for f in "$polls"/*.pid; do pkill -P "$(cat "$f")" 2>/dev/null || true; kill "$(cat "$f")" 2>/dev/null || true; done; poll_unlock; }
     trap 'poll_stop; cleanup' EXIT
+    # d1_start <peer>: this watch's part in the shared long poll. Something to hand over: an ordinary exchange, as
+    # before. The holder: one hold for every registered mailbox, in the background; each mailbox's part of its answer
+    # goes into that mailbox (.held-<peer>-*), and its link state into polls/<peer>.down for every watch. Anyone else:
+    # nothing, until the next interval.
+    d1_start() {
+      local p=$1 pf="$polls/$1" a w
+      d1_reg "$p"
+      a=( "$mail/outbox/$p"/*.json )
+      if (( ${#a[@]} )) || ! poll_lock "$p"; then
+        if (( ${#a[@]} )); then return 1; fi   # (the ordinary exchange: poll_start goes on)
+        echo $(( $(date +%s) + opt_interval )) > "$pf.next"; return 0
+      fi
+      poll_renew "$p"; w=$poll_wait; [ ! -s "$d1_root/$p.down" ] || w=0   # (a peer that was down: no hold, so its coming back is said at once)
+      ( trap - EXIT; tmpd="$pf.d"; rm -rf "$tmpd"; mkdir -p "$tmpd"
+        t0=$(date +%s); peer="$p"; LOAD_NO_REPO=1 load_peer
+        local f r m e i=0 boxes="" rc=0
+        find "$d1_root/$p" -name '*.box' -mmin +10 -exec rm -f {} + 2>/dev/null || true   # (watches long gone)
+        : > "$tmpd/map"
+        for f in "$d1_root/$p"/*.box; do
+          [ -n "$(find "$f" -mmin -2 2>/dev/null)" ] || continue
+          IFS=$'\t' read -r r m e < "$f" || continue
+          [ -n "$r" ] && [ -d "$m" ] || continue
+          boxes+="$i"$'\t'"$r"$'\t'"${e:-0}"$'\n'; printf '%s\t%s\n' "$i" "$m" >> "$tmpd/map"; i=$((i + 1))
+          (( i < 64 )) || break
+        done
+        if (( i == 0 )); then echo $(( t0 + opt_interval )) > "$pf.next"; rm -rf "$tmpd"; exit 0; fi
+        peer_op $(( 60 + w )) hold AB_BOXES "$(printf '%s' "$boxes" | b64)" AB_WAIT "$w" AB_MSG_DEFS "$MSG_DEFS" > "$tmpd/hold.out" 2> "$tmpd/hold.err" || rc=$?
+        if (( rc == 0 )); then
+          strip_cr "$tmpd/hold.out"
+          # (each mailbox's lines, without their index, into that mailbox: its watch takes them in)
+          while IFS=$'\t' read -r i m; do
+            grep "^$i " "$tmpd/hold.out" | sed "s/^$i //" > "$tmpd/box.$i"
+            [ -s "$tmpd/box.$i" ] || continue
+            f="$m/.held-$p-$(date +%s)-$$-$i"; cp "$tmpd/box.$i" "$f.tmp" && mv -f "$f.tmp" "$f"
+          done < "$tmpd/map"
+          : > "$d1_root/$p.down.tmp-$$"
+        else
+          printf '%s: %s\n' "$p" "$(grep -v '^$' "$tmpd/hold.err" | tail -1 | sed -e 's/^agent-bridge: //' -e 's/^ssh [^ ]* failed: //')" > "$d1_root/$p.down.tmp-$$"
+        fi
+        mv -f "$d1_root/$p.down.tmp-$$" "$d1_root/$p.down"
+        t1=$(date +%s)
+        # (at once again, but a moment later when it brought messages: their mailboxes' watches confirm them first)
+        if (( rc == 0 && w > 0 )); then if grep -q '^[0-9]* MSG ' "$tmpd/hold.out"; then echo $(( t1 + 2 )) > "$pf.next"; else echo "$t1" > "$pf.next"; fi
+        else echo $(( t0 + opt_interval )) > "$pf.next"; fi
+        rm -rf "$tmpd" ) &
+      echo "$!" > "$pf.pid"
+      disown "$!" 2>/dev/null || true
+      return 0
+    }
+    # d1_take <peer>: what a holder left in this mailbox for that peer, taken in as an exchange's answer would be
+    d1_take() {
+      local p=$1 f x took=""
+      for f in "$mail/.held-$p-"*; do
+        case $f in *.tmp|*.lf) continue ;; esac
+        [ -f "$f" ] || continue
+        x=0; ( peer="$p"; LOAD_NO_REPO=1 load_peer; ex_take "$f" ) 2> "$tmpd/held.err" || x=$?
+        rm -f "$f" "$f.lf"; took=1   # (strip_cr leaves its .lf beside it)
+        if (( x == 3 )); then echo "$p" > "$polls/$p.nobox"; : > "$mail/.nobox-$p"; else : > "$polls/$p.nobox"; rm -f "$mail/.nobox-$p"; fi
+        grep -E '^agent-bridge: (rejected message|[a-z0-9-]+ rejected message)' "$tmpd/held.err" >&2 || true
+      done
+      [ -n "$took" ]
+    }
     poll_start() { # <peer>: one exchange with it, in the background; then <peer>.next says when to start the next one
       local p=$1 pf="$polls/$1" thr=$(( opt_interval > 2 ? opt_interval - 1 : 1 )) wait=0
+      if d1_of "$p"; then
+        d1_start "$p" && return 0
+        thr=""   # (something to hand over: an ordinary exchange now, that doesn't hold)
       # The holder exchanges every time (a long poll); another watch only reads the link state the holder left (a
       # throttle it never reaches, unless there is no stamp yet)
-      if (( poll_wait > 0 )); then
+      elif (( poll_wait > 0 )); then
         if poll_lock "$p"; then thr=""; wait=$poll_wait; poll_renew "$p"; else thr=999999999; fi
         # (a peer that was down: first an exchange that doesn't hold, so its coming back is said at once)
         [ ! -s "$pf.down" ] || wait=0
@@ -3143,7 +3208,8 @@ case "$cmd" in
       local p
       : > "$tmpd/down"; : > "$tmpd/down.nobox"
       for p in ${peer:-$(peer_names)}; do
-        [ ! -f "$polls/$p.down" ] || cat "$polls/$p.down" >> "$tmpd/down"
+        if d1_of "$p"; then [ ! -f "$d1_root/$p.down" ] || cat "$d1_root/$p.down" >> "$tmpd/down"   # (the shared long poll's)
+        elif [ -f "$polls/$p.down" ]; then cat "$polls/$p.down" >> "$tmpd/down"; fi
         [ ! -f "$polls/$p.nobox" ] || cat "$polls/$p.nobox" >> "$tmpd/down.nobox"
       done
       link_changes "$tmpd/down"
@@ -3154,6 +3220,7 @@ case "$cmd" in
       if [ -z "$opt_quiet" ] && [ -n "$nb" ] && [ "$nb" != "$nobox" ]; then echo "no mailbox for '$project' on: $nb (no clone of it there yet)"; fi
       nobox="$nb"
     }
+    d1_refresh; : > "$polls/.d1map"
     [ -n "$opt_quiet" ] || say "watching $mail/inbox (and ${peer:-every peer}'s outbox$( (( poll_wait > 0 )) && printf ', as it fills' || printf ' every %ss' "$opt_interval")); one line per event"
     while :; do
       now=$(date +%s)
@@ -3164,6 +3231,15 @@ case "$cmd" in
       fi
       ended=""
       for p in ${peer:-$(peer_names)}; do
+        if d1_of "$p"; then
+          ! d1_take "$p" || ended=1   # (what the holder brought for this mailbox)
+          if ! cmp -s "$d1_root/$p.down" "$polls/$p.d1down" 2>/dev/null; then cp "$d1_root/$p.down" "$polls/$p.d1down" 2>/dev/null || : > "$polls/$p.d1down"; ended=1; fi
+          # (the holder, when a watch joined since its hold began: it starts again, with that mailbox too)
+          if [ -f "$polls/$p.pid" ] && [ "$d1_root/$p" -nt "$polls/$p.pid" ] && [ "$(lock_field pid "$d1_root/$p.lock")" = $$ ]; then
+            pkill -P "$(cat "$polls/$p.pid")" 2>/dev/null || true; kill "$(cat "$polls/$p.pid")" 2>/dev/null || true
+            rm -f "$polls/$p.pid" "$polls/$p.next"
+          fi
+        fi
         if [ -f "$polls/$p.pid" ]; then
           ! kill -0 "$(cat "$polls/$p.pid")" 2>/dev/null || continue   # (still waiting there)
           rm -f "$polls/$p.pid"; ended=1
@@ -3173,7 +3249,11 @@ case "$cmd" in
       done
       # (sessions there that wait for their owner: also from an exchange another process made, so a long poll that
       # holds here doesn't keep that line back for up to 45 s)
-      if [ -n "$ended" ]; then poll_report; else wait_changes; fi
+      if [ -n "$ended" ]; then
+        # (a peer whose version is newly known may now share the long poll: one jq, only when an exchange said so)
+        for f in "$mail"/.ver-*; do [ "$f" -nt "$polls/.d1map" ] || continue; d1_refresh; : > "$polls/.d1map"; break; done
+        poll_report
+      else wait_changes; fi
       found=0
       for f in "$mail"/inbox/*.json; do
         id="${f##*/}"; id="${id%.json}"

@@ -1630,6 +1630,43 @@ run_flow() { # <label> <client a: sh|ps>
 }
 if [ -z "$win" ]; then run_flow run-bash sh; [ -z "$have_pwsh" ] || run_flow run-pwsh ps; fi
 
+echo "== 9j. one long poll per peer for every mailbox (D1)"
+# Three projects here, each with a watch on the same peer (0.13: it has hold): one of them holds one call for all
+# three, and a message that lands for any of them comes at once. The trace shows the calls; two never overlap.
+d1_flow() { # <label> <client a: sh|ps>
+  local L=$1 D="$T/d1-$1" C i x n tr
+  if [ "$2" = ps ]; then C=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else C=("$AB"); fi
+  mkdir -p "$D/data/agent-bridge/current/.claude-plugin" "$D/state"
+  printf '{\n  "version": "%s"\n}\n' "$v_plugin" > "$D/data/agent-bridge/current/.claude-plugin/plugin.json"
+  x='{"self":"alpha","peers":{"beta":{"ssh":"b","os":"'"$os"'","repos":{}}}}'
+  for i in 1 2 3; do
+    git init -q --bare "$D/o$i.git"; git clone -q "$D/o$i.git" "$D/p$i" 2>/dev/null
+    ( cd "$D/p$i" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m "one $i" && git push -q origin HEAD:main ); git clone -q -b main "$D/o$i.git" "$D/b$i" 2>/dev/null
+    x="$(jq --arg p "p$i" --arg r "$D/b$i" '.peers.beta.repos[$p] = $r' <<< "$x")"
+  done
+  printf '%s' "$x" > "$D/a.json"; tr="$D/trace"
+  A() { local d=$1; shift; ( cd "$D/$d" && export XDG_DATA_HOME="$D/data" XDG_STATE_HOME="$D/state" AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead AGENT_BRIDGE_WAIT=12 AGENT_BRIDGE_TRACE="$tr" && "${C[@]}" "$@" < /dev/null ) 2>&1; }
+  for i in 1 2 3; do A p$i beta exchange > /dev/null; done   # (each learns the peer's version: 0.13, so it has hold)
+  : > "$tr"
+  for i in 1 2 3; do ( A p$i watch --new --interval 2 --timeout 24 > "$D/w$i.out" ) & done
+  sleep 6
+  for i in 1 2 3; do   # a message from beta for each project, landing there while the hold waits
+    x="$D/b$i/.git/agent-bridge-mail/outbox/alpha"; mkdir -p "$x"
+    jq -cn --arg id "20990101T00000$i-beta-d1d1d1d$i" '{protocol: "agent-bridge/3", id: $id, from: "beta/x", to: "alpha/any", kind: "note", subject: "for one project", body: "d1", created_epoch: 1}' > "$x/.t" && mv "$x/.t" "$x/20990101T00000$i-beta-d1d1d1d$i.json"
+    sleep 1
+  done
+  wait
+  n=0; for i in 1 2 3; do grep -q "msg id=20990101T00000$i-beta-d1d1d1d$i" "$D/w$i.out" && n=$((n + 1)); done
+  if [ "$n" = 3 ]; then ok "$L: each project's watch got the message for it"; else bad "$L: $n of 3 watches got their message"; tail -3 "$D/w1.out" | sed 's/^/      /'; fi
+  if grep -q ' hold ' "$tr"; then ok "$L: the peer was asked with hold"; else bad "$L: no hold call"; sed 's/^/      /' "$tr" | tail -6; fi
+  x="$(grep -c ' exchange ' "$tr")"; n="$(grep -c ' confirm ' "$tr")"
+  if [ "$x" = 0 ] && [ "$n" -le 4 ]; then ok "$L: and nothing else but a confirm for each message ($n)"; else bad "$L: $x exchanges and $n confirms besides the holds"; sed 's/^/      /' "$tr" | tail -8; fi
+  # (each call is "<end epoch> <peer> <op> <rc> <ms>": the held calls, as intervals, never overlap)
+  x="$(awk '$3 == "hold" || $3 == "exchange" { if ($5 + 0 > 3000) { s = $1 * 1000 - $5; print s, $1 * 1000 } }' "$tr" | sort -n | awk 'NR > 1 && $1 < e - 500 { o++ } { if ($2 > e) e = $2 } END { print o + 0 }')"
+  if [ "$x" = 0 ]; then ok "$L: one long poll at a time for the three of them"; else bad "$L: $x long polls overlapped"; sed 's/^/      /' "$tr" | tail -8; fi
+}
+if [ -z "$win" ]; then d1_flow d1-bash sh; fi
+
 echo "== 10. monitoring and delegation"
 deleg_flow() { # <label> <client: sh|ps>
   local L=$1 D="$T/dl-$1" C
