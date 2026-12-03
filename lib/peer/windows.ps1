@@ -762,7 +762,7 @@ function Op-Exchange {
         if ($parts[0] -notmatch '^[A-Za-z0-9-]+$') { continue }
         $brought++
         if ($paused) { continue }   # (not taken, not acknowledged: it comes again once the pause is over)
-        $id = $parts[0]; $dst = "$Mail/inbox/$id.json"; $b = if ($parts.Count -eq 2) { $parts[1] } else { '' }
+        $id = $parts[0]; $dst = "$Mail/inbox/$id.json"; $b = if ($parts.Count -ge 2) { $parts[1] } else { '' }   # ("<id> <message> [<signature>]")
         if (Test-Path -LiteralPath "$Mail/rejected/$id.json") { "REJECTED $id it was rejected before (see rejected.log there)" }
         elseif (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Mail/archive/$id.json")) {
             $t = "$Mail/inbox/.tmp-$id-$PID"
