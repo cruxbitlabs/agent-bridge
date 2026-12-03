@@ -6,3 +6,5 @@ tests/private-terms.txt
 tools/ab-link/target/
 # Local specs and plans, never committed
 specs/
+# the built Pages site (site/build.sh)
+_site/

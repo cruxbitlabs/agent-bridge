@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later · Copyright (C) 2026 Cruxbit Labs -->
+<!-- The landing page's template: site/render.py fills each double-braced key from site/i18n/<language>.json, once per language. -->
+<html lang="{{lang}}">
+<head>
+<meta charset="utf-8">
+<script>try{var t=localStorage.getItem("ab-theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{meta_title}}</title>
+<meta name="description" content="{{meta_description}}">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="{{url}}">
+{{alternates}}
+<meta property="og:title" content="agent-bridge">
+<meta property="og:description" content="{{meta_og}}">
+<meta property="og:type" content="website">
+<meta property="og:url" content="{{url}}">
+<meta property="og:image" content="{{site}}assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="{{og_alt}}">
+<meta property="og:locale" content="{{og_locale}}">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="{{r}}assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="{{r}}assets/site.css">
+<script src="{{r}}assets/site.js" defer></script>
+</head>
+<body class="home" data-lang="{{lang}}">
+<a class="skip" href="#main">{{skip}}</a>
+{{suggest}}
+<header class="top">
+  <div class="wrap top-row">
+    <a class="brand" href="{{r}}{{home}}"><svg class="logo" viewBox="0 0 36 20" aria-hidden="true"><circle class="l-a" cx="6" cy="10" r="5"/><circle class="l-b" cx="30" cy="10" r="5"/><path class="l-c" d="M11 10H25"/></svg>agent-bridge</a>
+    <nav class="top-nav" aria-label="{{nav_label}}">
+      <a href="#get-started">{{nav_start}}</a>
+      <a href="#examples">{{nav_examples}}</a>
+      <a href="{{r}}docs/index.html">{{nav_docs}}</a>
+      <a href="{{r}}docs/security.html">{{nav_security}}</a>
+      {{langmenu}}
+      <button class="theme-btn" type="button" data-theme-toggle aria-label="{{theme_label}}" title="{{theme_label}}"><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></svg></button>
+      <a class="gh" href="https://github.com/cruxbitlabs/agent-bridge" aria-label="{{gh_label}}"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg></a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- hero: the whole story in one animation (assets/site.js draws it): discover, pair, offload, hand over, update -->
+<section class="hero hero-field">
+  <canvas class="halftone hero-ht" data-halftone="hero" aria-hidden="true"></canvas>
+  <div class="wrap hero-grid">
+    <div class="hero-copy">
+      <h1>{{hero_title}}</h1>
+      <p class="lede">{{hero_lede}}</p>
+      <div class="actions">
+        <a class="btn" href="#get-started">{{hero_cta}}</a>
+        <a class="link-arrow" href="#examples">{{hero_example}}</a>
+      </div>
+    </div>
+
+    <div class="stage-wrap">
+      <div class="stage" data-stage data-version="v{{version}}" data-prompt="{{test_prompt}}" role="img" aria-label="{{scene_label}}">
+        <canvas aria-hidden="true"></canvas>
+        <div class="hub-label mono" aria-hidden="true">your LAN · no server</div>
+        <div class="mcard me" data-m="laptop" aria-hidden="true">
+          <span class="pin"></span>
+          <div class="mc-head"><b>laptop</b><span class="os">macOS</span><span class="mc-tag">you</span></div>
+          <p class="l1 mono"></p><p class="l2 mono"></p><span class="mbar"><i></i></span>
+        </div>
+        <div class="mcard" data-m="buildbox" aria-hidden="true">
+          <span class="pin"></span>
+          <div class="mc-head"><b>buildbox</b><span class="os">Windows</span></div>
+          <p class="l1 mono"></p><p class="l2 mono"></p><span class="mbar"><i></i></span>
+        </div>
+        <div class="mcard" data-m="linuxbox" aria-hidden="true">
+          <span class="pin"></span>
+          <div class="mc-head"><b>linuxbox</b><span class="os">Linux</span></div>
+          <p class="l1 mono"></p><p class="l2 mono"></p><span class="mbar"><i></i></span>
+        </div>
+        <div class="mcard" data-m="mini" aria-hidden="true">
+          <span class="pin"></span>
+          <div class="mc-head"><b>mini</b><span class="os">macOS</span></div>
+          <p class="l1 mono"></p><p class="l2 mono"></p><span class="mbar"><i></i></span>
+        </div>
+      </div>
+      <ol class="phases" aria-label="{{ph_label}}">
+        <li><button type="button" data-ph="0"><span class="num">01</span>{{ph_1}}</button></li>
+        <li><button type="button" data-ph="1"><span class="num">02</span>{{ph_2}}</button></li>
+        <li><button type="button" data-ph="2"><span class="num">03</span>{{ph_3}}</button></li>
+        <li><button type="button" data-ph="3"><span class="num">04</span>{{ph_4}}</button></li>
+        <li><button type="button" data-ph="4"><span class="num">05</span>{{ph_5}}</button></li>
+      </ol>
+      <p class="phase-cap" data-cap>{{ph_1_d}}</p>
+      <template data-caps><span>{{ph_1_d}}</span><span>{{ph_2_d}}</span><span>{{ph_3_d}}</span><span>{{ph_4_d}}</span><span>{{ph_5_d}}</span></template>
+    </div>
+  </div>
+</section>
+
+<!-- get started -->
+<section class="sec first" id="get-started">
+  <div class="wrap"><div class="frame">
+    <span class="cross tl" aria-hidden="true"></span><span class="cross br" aria-hidden="true"></span>
+    <div class="gcells cols-2">
+      <div class="gcell">
+        <p class="eyebrow">{{nav_start}}</p>
+        <h2 class="h-section">{{setup_title}}</h2>
+        <p class="lede">{{start_lede}}</p>
+        <p class="note">{{setup_needs}} <a href="{{r}}docs/install.html">{{setup_install_link}}</a></p>
+      </div>
+      <div class="gcell tint">
+      <div class="setup">
+      <p class="muted">{{setup_1}}</p>
+      <div class="term term-copy">
+        <div class="term-bar"><span class="dots" aria-hidden="true"></span><span>Claude Code</span><button class="copy" type="button" data-copy="install" data-done="{{copied}}">{{copy}}</button></div>
+        <pre id="install"><span class="pr">›</span> /plugin marketplace add cruxbitlabs/agent-bridge
+<span class="pr">›</span> /plugin install agent-bridge@cruxbitlabs</pre>
+      </div>
+      <p class="muted">{{setup_2}}</p>
+      <div class="term term-copy term-light">
+        <div class="term-bar"><span>Claude Code</span><button class="copy" type="button" data-copy="pair" data-done="{{copied}}">{{copy}}</button></div>
+        <pre id="pair">/agent-bridge:pair</pre>
+      </div>
+      <p class="note">{{setup_code}}</p>
+
+      <details class="disclose">
+        <summary>{{setup_terminal}}</summary>
+        <div class="term term-copy term-light">
+          <div class="term-bar"><span>{{terminal}}</span><button class="copy" type="button" data-copy="pair-cli" data-done="{{copied}}">{{copy}}</button></div>
+          <pre id="pair-cli">agent-bridge pair --check   # {{cmt_check}}
+agent-bridge pair           # {{cmt_pair}}</pre>
+        </div>
+        <p class="note">{{setup_terminal_note}}</p>
+      </details>
+      <details class="disclose">
+        <summary>{{setup_other}}</summary>
+        <div class="term term-copy term-light">
+          <div class="term-bar"><span>{{terminal}}</span><button class="copy" type="button" data-copy="integrate" data-done="{{copied}}">{{copy}}</button></div>
+          <pre id="integrate">agent-bridge integrate codex   # {{cmt_also}}: antigravity, gemini, grok</pre>
+        </div>
+        <p class="note"><a href="{{r}}docs/other-clis.html">{{setup_other_link}}</a></p>
+      </details>
+    </div>
+      </div>
+    </div>
+    <div class="gcells cols-3 links-row">
+      <a class="gcell link-cell" href="{{r}}docs/index.html"><strong>{{ql_docs}}</strong><span>{{ql_docs_sub}}</span></a>
+      <a class="gcell link-cell" href="{{r}}docs/security.html"><strong>{{ql_security}}</strong><span>{{ql_security_sub}}</span></a>
+      <a class="gcell link-cell" href="https://github.com/cruxbitlabs/agent-bridge"><strong>{{ql_source}}</strong><span>{{ql_source_sub}}</span></a>
+    </div>
+  </div></div>
+</section>
+
+<!-- how it works -->
+<section class="sec" id="how">
+  <div class="wrap"><div class="frame">
+    <span class="cross tl" aria-hidden="true"></span><span class="cross br" aria-hidden="true"></span>
+    <div class="frame-head">
+      <h2 class="h-section">{{how_title}}</h2><p class="lede">{{how_lede}}</p>
+    </div>
+    <div class="cells">
+      <article class="cell feat">
+        <div class="cell-top"><svg class="px" viewBox="0 0 12 12" width="44" height="44" aria-hidden="true" shape-rendering="crispEdges"><path d="M0 4h1v1h-1zM0 5h1v1h-1zM0 6h1v1h-1zM0 7h1v1h-1zM1 3h1v1h-1zM1 8h1v1h-1zM2 3h1v1h-1zM2 8h1v1h-1zM3 3h1v1h-1zM3 8h1v1h-1zM4 3h1v1h-1zM4 8h1v1h-1zM5 3h1v1h-1zM5 4h1v1h-1zM5 5h1v1h-1zM5 6h1v1h-1zM5 7h1v1h-1zM5 8h1v1h-1zM6 3h1v1h-1zM6 4h1v1h-1zM6 5h1v1h-1zM6 6h1v1h-1zM6 7h1v1h-1zM6 8h1v1h-1zM7 3h1v1h-1zM7 8h1v1h-1zM8 3h1v1h-1zM8 8h1v1h-1zM9 3h1v1h-1zM9 8h1v1h-1zM10 3h1v1h-1zM10 8h1v1h-1zM11 4h1v1h-1zM11 5h1v1h-1zM11 6h1v1h-1zM11 7h1v1h-1z" fill="currentColor"/></svg></div>
+        <h3>{{how_1_t}}</h3>
+        <p>{{how_1}}</p>
+      </article>
+      <article class="cell">
+        <div class="cell-top"><svg class="px" viewBox="0 0 12 12" width="44" height="44" aria-hidden="true" shape-rendering="crispEdges"><path d="M1 1h1v1h-1zM1 2h1v1h-1zM1 3h1v1h-1zM1 4h1v1h-1zM1 5h1v1h-1zM1 6h1v1h-1zM1 7h1v1h-1zM1 8h1v1h-1zM2 1h1v1h-1zM2 8h1v1h-1zM2 9h1v1h-1zM3 1h1v1h-1zM3 3h1v1h-1zM3 5h1v1h-1zM3 8h1v1h-1zM3 9h1v1h-1zM3 10h1v1h-1zM4 1h1v1h-1zM4 3h1v1h-1zM4 5h1v1h-1zM4 8h1v1h-1zM4 9h1v1h-1zM5 1h1v1h-1zM5 3h1v1h-1zM5 5h1v1h-1zM5 8h1v1h-1zM6 1h1v1h-1zM6 3h1v1h-1zM6 5h1v1h-1zM6 8h1v1h-1zM7 1h1v1h-1zM7 3h1v1h-1zM7 8h1v1h-1zM8 1h1v1h-1zM8 3h1v1h-1zM8 8h1v1h-1zM9 1h1v1h-1zM9 8h1v1h-1zM10 1h1v1h-1zM10 2h1v1h-1zM10 3h1v1h-1zM10 4h1v1h-1zM10 5h1v1h-1zM10 6h1v1h-1zM10 7h1v1h-1zM10 8h1v1h-1z" fill="currentColor"/></svg></div>
+        <h3>{{how_2_t}}</h3>
+        <p>{{how_2}}</p>
+      </article>
+      <article class="cell">
+        <div class="cell-top"><svg class="px" viewBox="0 0 12 12" width="44" height="44" aria-hidden="true" shape-rendering="crispEdges"><path d="M1 1h1v1h-1zM1 2h1v1h-1zM1 3h1v1h-1zM1 4h1v1h-1zM1 5h1v1h-1zM1 6h1v1h-1zM1 7h1v1h-1zM1 8h1v1h-1zM1 9h1v1h-1zM1 10h1v1h-1zM2 1h1v1h-1zM2 10h1v1h-1zM3 1h1v1h-1zM3 6h1v1h-1zM3 10h1v1h-1zM4 1h1v1h-1zM4 6h1v1h-1zM4 7h1v1h-1zM4 10h1v1h-1zM5 1h1v1h-1zM5 7h1v1h-1zM5 8h1v1h-1zM5 10h1v1h-1zM6 1h1v1h-1zM6 7h1v1h-1zM6 10h1v1h-1zM7 1h1v1h-1zM7 6h1v1h-1zM7 10h1v1h-1zM8 1h1v1h-1zM8 4h1v1h-1zM8 5h1v1h-1zM8 10h1v1h-1zM9 1h1v1h-1zM9 10h1v1h-1zM10 1h1v1h-1zM10 2h1v1h-1zM10 3h1v1h-1zM10 4h1v1h-1zM10 5h1v1h-1zM10 6h1v1h-1zM10 7h1v1h-1zM10 8h1v1h-1zM10 9h1v1h-1zM10 10h1v1h-1z" fill="currentColor"/></svg></div>
+        <h3>{{how_3_t}}</h3>
+        <p>{{how_3}}</p>
+      </article>
+      </div>
+      <p class="cell-wide arch-note">{{fig_caption}} <a href="{{r}}docs/how-it-works.html">{{fig_link}}</a></p>
+  </div></div>
+</section>
+
+<!-- examples: three things to ask, each with a picture of what happens; the real output in the fold -->
+<section class="sec ex2" id="examples">
+  <div class="wrap">
+   <div class="frame">
+    <span class="cross tl" aria-hidden="true"></span><span class="cross br" aria-hidden="true"></span>
+    <div class="frame-head">
+      <h2 class="h-section">{{ex_title}}</h2>
+      <p class="lede">{{ex_lede}}</p>
+    </div>
+    <div class="xc-grid">
+      <article class="xc xc-1">
+        <span class="xc-dot" aria-hidden="true"></span>
+        <h3>{{tab_test}}</h3>
+        <p>{{test_2}}</p>
+        <div class="xc-vis">
+          <canvas class="halftone" data-halftone="c1" aria-hidden="true"></canvas>
+          <span class="xc-pill" aria-hidden="true"><i></i>buildbox · Windows</span>
+          <div class="xc-win">
+            <p class="xc-ask"><span class="who">{{you_ask}}</span>{{test_prompt}}</p>
+            <div class="xc-body mono" aria-hidden="true">
+              <span class="xc-from">↳ agent-bridge</span>
+              <div class="xr ok"><b>✓</b><span>sync</span><em>48K bundle</em></div>
+              <div class="xr ok"><b>✓</b><span>01-cargo-clippy</span><em>exit 0</em></div>
+              <div class="xr run hi"><b>◐</b><span>02-cargo-test</span><em>184s</em></div>
+              <div class="xr wait"><b>·</b><span>03-cargo-doc</span><em>queued</em></div>
+            </div>
+          </div>
+        </div>
+      </article>
+      <article class="xc xc-2">
+        <span class="xc-dot" aria-hidden="true"></span>
+        <h3>{{tab_task}}</h3>
+        <p>{{task_2}}</p>
+        <div class="xc-vis">
+          <canvas class="halftone" data-halftone="c2" aria-hidden="true"></canvas>
+          <span class="xc-pill" aria-hidden="true"><i></i>paired · buildbox</span>
+          <div class="xc-win">
+            <p class="xc-ask"><span class="who">{{you_ask}}</span>{{task_prompt}}</p>
+            <div class="xc-body mono" aria-hidden="true">
+              <span class="xc-from">↳ agent-bridge</span>
+              <div class="xr "><b>→</b><span>task sent</span><em>laptop</em></div>
+              <div class="xr ok"><b>✓</b><span>accepted</span><em>buildbox/claude</em></div>
+              <div class="xr run hi"><b>◐</b><span>running 40%</span><em>parser done</em></div>
+              <div class="xr wait"><b>·</b><span>done</span><em>next</em></div>
+            </div>
+          </div>
+        </div>
+      </article>
+      <article class="xc xc-3">
+        <span class="xc-dot" aria-hidden="true"></span>
+        <h3>{{tab_mon}}</h3>
+        <p>{{mon_2}}</p>
+        <div class="xc-vis">
+          <canvas class="halftone" data-halftone="c3" aria-hidden="true"></canvas>
+          <span class="xc-pill" aria-hidden="true"><i></i>agent-bridge monitor</span>
+          <div class="xc-win">
+            <p class="xc-ask"><span class="who">{{you_ask}}</span>{{mon_prompt}}</p>
+            <div class="xc-body mono" aria-hidden="true">
+              <span class="xc-from">↳ agent-bridge</span>
+              <div class="xr work"><b>●</b><span>laptop</span><em>working</em></div>
+              <div class="xr busy hi"><b>●</b><span>buildbox</span><em>job 2/3</em></div>
+              <div class="xr warn"><b>●</b><span>linuxbox</span><em>waiting</em></div>
+              <div class="xr wait"><b>●</b><span>mini</span><em>idle</em></div>
+            </div>
+          </div>
+        </div>
+      </article>
+    </div>
+    <div class="xc-strip">
+      <p>{{ex_agents}}</p>
+      <ul aria-label="{{plat_agents}}">
+        <li><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></svg><span>Claude Code</span></li><li><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="1"/><path d="M6.5 9.5l3 2.5-3 2.5M12 15h5"/></svg><span>Codex</span></li><li><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81"/></svg><span>Gemini CLI</span></li><li><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="1"/><path d="M6.5 9.5l3 2.5-3 2.5M12 15h5"/></svg><span>Antigravity</span></li><li><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="1"/><path d="M6.5 9.5l3 2.5-3 2.5M12 15h5"/></svg><span>Grok Build</span></li>
+      </ul>
+    </div>
+    <div class="ex-more">
+      <h3 class="ex-more-title">{{ex_more}}</h3>
+      <div class="ex-more-body">
+    <div class="tabs" role="tablist" aria-label="{{ex_eyebrow}}">
+      <button role="tab" id="tab-test" aria-controls="ex-test" aria-selected="true"><span class="tl">{{tab_test}}</span></button>
+      <button role="tab" id="tab-pair" aria-controls="ex-pair" aria-selected="false" tabindex="-1"><span class="tl">{{tab_pair}}</span></button>
+      <button role="tab" id="tab-task" aria-controls="ex-task" aria-selected="false" tabindex="-1"><span class="tl">{{tab_task}}</span></button>
+      <button role="tab" id="tab-mon" aria-controls="ex-mon" aria-selected="false" tabindex="-1"><span class="tl">{{tab_mon}}</span></button>
+    </div>
+
+    <div class="panel" role="tabpanel" id="ex-test" aria-labelledby="tab-test">
+      <div class="ex-copy">
+        <h3>{{test_1_t}}</h3>
+        <div class="term term-copy">
+          <div class="term-bar"><span class="dots" aria-hidden="true"></span><span>{{your_agent}}</span><button class="copy" type="button" data-copy="p-test" data-done="{{copied}}">{{copy}}</button></div>
+          <pre id="p-test" class="prompt"><span class="pr">›</span> {{test_prompt}}</pre>
+        </div>
+        <h3>{{test_2_t}}</h3>
+        <p>{{test_2}}</p>
+        <h3>{{test_3_t}}</h3>
+        <p>{{test_3}}</p>
+        <p class="note"><a href="{{r}}docs/jobs.html">{{test_link}}</a></p>
+      </div>
+      <div class="term term-play" data-play>
+        <div class="term-bar"><span class="dots" aria-hidden="true"></span><span>{{test_term}}</span><button class="replay" type="button">{{replay}}</button></div>
+<pre><span class="c">$ agent-bridge buildbox sync tests</span>
+Sent a bundle (48K).
+<span class="c">$ agent-bridge buildbox job tests --preset check</span>
+step 01-cargo-clippy: exit <span class="ok">0</span>
+step 02-cargo-test: exit <span class="bad">101</span> | tests: 212 passed, <span class="bad">2 failed</span>, 0 ignored | failed: auth::login_redirect, auth::expired
+<span class="m">metrics 02-cargo-test: duration_s=184 peak_cpu=97 min_ram_free_gb=3.2</span>
+<span class="c">$ agent-bridge buildbox done tests</span></pre>
+      </div>
+    </div>
+
+    <div class="panel" role="tabpanel" id="ex-pair" aria-labelledby="tab-pair" hidden>
+      <div class="ex-copy">
+        <h3>{{pair_1_t}}</h3>
+        <div class="term term-copy">
+          <div class="term-bar"><span class="dots" aria-hidden="true"></span><span>{{pair_where}}</span><button class="copy" type="button" data-copy="p-pair" data-done="{{copied}}">{{copy}}</button></div>
+          <pre id="p-pair" class="prompt"><span class="pr">›</span> /agent-bridge:pair</pre>
+        </div>
+        <h3>{{pair_2_t}}</h3>
+        <p>{{pair_2}}</p>
+        <h3>{{pair_3_t}}</h3>
+        <p>{{pair_3}}</p>
+        <p class="note"><a href="{{r}}docs/pairing.html">{{pair_link}}</a></p>
+      </div>
+      <div class="term term-play" data-play>
+        <div class="term-bar"><span class="dots" aria-hidden="true"></span><span>laptop</span><button class="replay" type="button">{{replay}}</button></div>
+<pre><span class="c">$ agent-bridge pair</span>
+Pairing as laptop (macos, me@laptop.local, 192.0.2.10). Run 'agent-bridge pair' on the other machine now.
+Found buildbox.
+
+  Pairing laptop with buildbox (windows, Me@BUILDBOX.local, 192.0.2.20)
+  buildbox's host key: SHA256:1aB2...
+  buildbox will be let in here from: 192.0.2.20
+
+  <span class="hl">CODE:  482 913</span>
+
+Does buildbox show the same code? [y/N] <span class="c">y</span>
+Pinned buildbox's host key as bridge-buildbox, added 'Host bridge-buildbox' to ~/.ssh/config, and buildbox to ~/.config/agent-bridge/peers.json.
+Let buildbox's key in from 192.0.2.20 (~/.ssh/authorized_keys).
+sshd: allows me from 192.0.2.20
+Waiting for buildbox's owner to confirm there too...
+<span class="ok">Paired, and the link works:</span> buildbox up rtt_ms=4 os=windows ...</pre>
+      </div>
+    </div>
+
+    <div class="panel" role="tabpanel" id="ex-task" aria-labelledby="tab-task" hidden>
+      <div class="ex-copy">
+        <h3>{{task_1_t}}</h3>
+        <div class="term term-copy">
+          <div class="term-bar"><span class="dots" aria-hidden="true"></span><span>{{your_agent}}</span><button class="copy" type="button" data-copy="p-task" data-done="{{copied}}">{{copy}}</button></div>
+          <pre id="p-task" class="prompt"><span class="pr">›</span> {{task_prompt}}</pre>
+        </div>
+        <h3>{{task_2_t}}</h3>
+        <p>{{task_2}}</p>
+        <h3>{{task_3_t}}</h3>
+        <p>{{task_3}}</p>
+        <p class="note"><a href="{{r}}docs/messages-and-tasks.html">{{task_link}}</a></p>
+      </div>
+      <div class="term term-play" data-play>
+        <div class="term-bar"><span class="dots" aria-hidden="true"></span><span>{{task_term}}</span><button class="replay" type="button">{{replay}}</button></div>
+<pre><span class="m"># {{task_on_laptop}}</span>
+<span class="c">$ agent-bridge buildbox task new "Port the config loader to Windows paths" \
+    -d "Done means: tests/config pass on Windows" --branch feat-paths</span>
+<span class="c">$ agent-bridge task wait &lt;task&gt;</span>
+
+<span class="m"># {{task_on_buildbox}}</span>
+<span class="c">$ agent-bridge task accept &lt;task&gt;</span>
+<span class="c">$ agent-bridge task start &lt;task&gt;</span>
+<span class="c">$ agent-bridge task progress &lt;task&gt; 40 "parser done, tests next"</span>
+<span class="c">$ agent-bridge task done &lt;task&gt; "branch feat-paths-win, 14 tests pass"</span>
+
+<span class="m"># {{task_back}}</span></pre>
+      </div>
+    </div>
+
+    <div class="panel" role="tabpanel" id="ex-mon" aria-labelledby="tab-mon" hidden>
+      <div class="ex-copy">
+        <h3>{{mon_1_t}}</h3>
+        <div class="term term-copy">
+          <div class="term-bar"><span class="dots" aria-hidden="true"></span><span>{{your_agent}}</span><button class="copy" type="button" data-copy="p-mon" data-done="{{copied}}">{{copy}}</button></div>
+          <pre id="p-mon" class="prompt"><span class="pr">›</span> {{mon_prompt}}</pre>
+        </div>
+        <h3>{{mon_2_t}}</h3>
+        <p>{{mon_2}}</p>
+        <h3>{{mon_3_t}}</h3>
+        <p>{{mon_3}}</p>
+        <p class="note"><a href="{{r}}docs/monitor.html">{{mon_link}}</a></p>
+      </div>
+      <div class="term term-play term-wide" data-play>
+        <div class="term-bar"><span class="dots" aria-hidden="true"></span><span>agent-bridge monitor</span><button class="replay" type="button">{{replay}}</button></div>
+<pre class="nowrap"><span class="hl">agent-bridge monitor  14:02:11   every 5s, q quits</span>
+<span class="m">MACHINES</span>
+  laptop         macos   <span class="ok">idle</span>   cpu 12%  ram 9.1/32.0 GB  (this machine)
+  buildbox       windows <span class="warn">busy</span>   cpu 64%  ram 21.0/64.0 GB  jobs 2
+<span class="m">AGENTS</span>
+  laptop/claude          feat-login@app                 <span class="ok">working</span> Edit: src/auth.rs  8s  "Fix the login redirect"
+  buildbox/codex         main@app                       <span class="warn">waiting</span> Codex needs your approval  1m
+<span class="m">CONNECTED</span>
+  buildbox &lt;- laptop/feat-login  job_start  4s ago  (app)
+<span class="m">JOBS</span>
+  laptop -&gt; buildbox  tests (app)  running  02-cargo-test of 3  4m
+<span class="m">FEED</span>
+  14:02:07  buildbox     laptop/feat-login -&gt;         sync 3f2a9c1b7d0e
+  14:02:09  buildbox     job tests from laptop        started 01-lint,02-cargo-test,03-doc
+  14:02:10  laptop       claude feat-login            Bash: cargo build -p core</pre>
+      </div>
+    </div>
+    <p class="note term-note">{{ex_english}}</p>
+      </div>
+    </div>
+   </div>
+  </div>
+</section>
+
+<!-- features -->
+<section class="sec" id="features">
+  <div class="wrap"><div class="frame">
+    <span class="cross tl" aria-hidden="true"></span><span class="cross br" aria-hidden="true"></span>
+    <div class="frame-head">
+      <h2 class="h-section">{{feat_title}}</h2><p class="lede">{{feat_lede}}</p>
+    </div>
+    <div class="gcells cols-3">
+      <a class="gcell feat-cell" href="{{r}}docs/jobs.html">
+        <div class="cell-top"><svg class="px" viewBox="0 0 12 12" width="40" height="40" aria-hidden="true" shape-rendering="crispEdges"><path d="M0 5h1v1h-1zM0 6h1v1h-1zM1 5h1v1h-1zM1 6h1v1h-1zM2 5h1v1h-1zM2 6h1v1h-1zM3 5h1v1h-1zM3 6h1v1h-1zM4 3h1v1h-1zM4 4h1v1h-1zM4 5h1v1h-1zM4 6h1v1h-1zM4 7h1v1h-1zM4 8h1v1h-1zM5 5h1v1h-1zM5 6h1v1h-1zM6 2h1v1h-1zM6 3h1v1h-1zM6 4h1v1h-1zM6 5h1v1h-1zM6 6h1v1h-1zM6 7h1v1h-1zM6 8h1v1h-1zM6 9h1v1h-1zM7 2h1v1h-1zM7 9h1v1h-1zM8 2h1v1h-1zM8 9h1v1h-1zM9 2h1v1h-1zM9 9h1v1h-1zM10 2h1v1h-1zM10 9h1v1h-1zM11 2h1v1h-1zM11 3h1v1h-1zM11 4h1v1h-1zM11 5h1v1h-1zM11 6h1v1h-1zM11 7h1v1h-1zM11 8h1v1h-1zM11 9h1v1h-1z" fill="currentColor"/></svg><span class="kicker">{{f1_k}}</span></div>
+        <h3>{{f1_t}}</h3>
+        <p>{{f1}}</p>
+        <span class="more">{{f1_more}} →</span>
+      </a>
+      <a class="gcell feat-cell" href="{{r}}docs/jobs.html">
+        <div class="cell-top"><svg class="px" viewBox="0 0 12 12" width="40" height="40" aria-hidden="true" shape-rendering="crispEdges"><path d="M1 3h1v1h-1zM2 3h1v1h-1zM2 8h1v1h-1zM3 3h1v1h-1zM3 7h1v1h-1zM3 8h1v1h-1zM3 9h1v1h-1zM4 3h1v1h-1zM4 6h1v1h-1zM4 8h1v1h-1zM4 10h1v1h-1zM5 3h1v1h-1zM5 8h1v1h-1zM6 3h1v1h-1zM6 8h1v1h-1zM7 1h1v1h-1zM7 3h1v1h-1zM7 5h1v1h-1zM7 8h1v1h-1zM8 2h1v1h-1zM8 3h1v1h-1zM8 4h1v1h-1zM8 8h1v1h-1zM9 3h1v1h-1zM9 8h1v1h-1zM10 8h1v1h-1z" fill="currentColor"/></svg><span class="kicker">{{f2_k}}</span></div>
+        <h3>{{f2_t}}</h3>
+        <p>{{f2}}</p>
+        <span class="more">{{f2_more}} →</span>
+      </a>
+      <a class="gcell feat-cell" href="{{r}}docs/jobs.html">
+        <div class="cell-top"><svg class="px" viewBox="0 0 12 12" width="40" height="40" aria-hidden="true" shape-rendering="crispEdges"><path d="M3 0h1v1h-1zM3 1h1v1h-1zM3 2h1v1h-1zM3 3h1v1h-1zM3 4h1v1h-1zM3 5h1v1h-1zM3 6h1v1h-1zM3 7h1v1h-1zM3 8h1v1h-1zM3 9h1v1h-1zM3 10h1v1h-1zM3 11h1v1h-1zM4 7h1v1h-1zM5 6h1v1h-1zM6 5h1v1h-1zM7 4h1v1h-1zM8 1h1v1h-1zM8 2h1v1h-1zM8 3h1v1h-1zM9 1h1v1h-1zM9 2h1v1h-1zM9 3h1v1h-1z" fill="currentColor"/></svg><span class="kicker">{{f3_k}}</span></div>
+        <h3>{{f3_t}}</h3>
+        <p>{{f3}}</p>
+        <span class="more">{{f3_more}} →</span>
+      </a>
+      <a class="gcell feat-cell" href="{{r}}docs/messages-and-tasks.html">
+        <div class="cell-top"><svg class="px" viewBox="0 0 12 12" width="40" height="40" aria-hidden="true" shape-rendering="crispEdges"><path d="M0 2h1v1h-1zM0 3h1v1h-1zM0 4h1v1h-1zM0 5h1v1h-1zM0 6h1v1h-1zM0 7h1v1h-1zM0 8h1v1h-1zM0 9h1v1h-1zM1 2h1v1h-1zM1 3h1v1h-1zM1 9h1v1h-1zM2 2h1v1h-1zM2 4h1v1h-1zM2 9h1v1h-1zM3 2h1v1h-1zM3 5h1v1h-1zM3 9h1v1h-1zM4 2h1v1h-1zM4 6h1v1h-1zM4 9h1v1h-1zM5 2h1v1h-1zM5 7h1v1h-1zM5 9h1v1h-1zM6 2h1v1h-1zM6 7h1v1h-1zM6 9h1v1h-1zM7 2h1v1h-1zM7 6h1v1h-1zM7 9h1v1h-1zM8 2h1v1h-1zM8 5h1v1h-1zM8 9h1v1h-1zM9 2h1v1h-1zM9 4h1v1h-1zM9 9h1v1h-1zM10 2h1v1h-1zM10 3h1v1h-1zM10 9h1v1h-1zM11 2h1v1h-1zM11 3h1v1h-1zM11 4h1v1h-1zM11 5h1v1h-1zM11 6h1v1h-1zM11 7h1v1h-1zM11 8h1v1h-1zM11 9h1v1h-1z" fill="currentColor"/></svg><span class="kicker">{{f4_k}}</span></div>
+        <h3>{{f4_t}}</h3>
+        <p>{{f4}}</p>
+        <span class="more">{{f4_more}} →</span>
+      </a>
+      <a class="gcell feat-cell" href="{{r}}docs/jobs.html">
+        <div class="cell-top"><svg class="px" viewBox="0 0 12 12" width="40" height="40" aria-hidden="true" shape-rendering="crispEdges"><path d="M0 4h1v1h-1zM0 5h1v1h-1zM0 6h1v1h-1zM0 7h1v1h-1zM1 2h1v1h-1zM1 3h1v1h-1zM1 4h1v1h-1zM1 7h1v1h-1zM1 8h1v1h-1zM1 9h1v1h-1zM2 1h1v1h-1zM2 2h1v1h-1zM2 9h1v1h-1zM2 10h1v1h-1zM3 1h1v1h-1zM3 4h1v1h-1zM3 5h1v1h-1zM3 6h1v1h-1zM3 7h1v1h-1zM3 10h1v1h-1zM4 0h1v1h-1zM4 1h1v1h-1zM4 3h1v1h-1zM4 4h1v1h-1zM4 7h1v1h-1zM4 8h1v1h-1zM4 10h1v1h-1zM4 11h1v1h-1zM5 0h1v1h-1zM5 3h1v1h-1zM5 5h1v1h-1zM5 6h1v1h-1zM5 8h1v1h-1zM5 11h1v1h-1zM6 0h1v1h-1zM6 3h1v1h-1zM6 5h1v1h-1zM6 6h1v1h-1zM6 8h1v1h-1zM6 11h1v1h-1zM7 0h1v1h-1zM7 1h1v1h-1zM7 3h1v1h-1zM7 4h1v1h-1zM7 7h1v1h-1zM7 8h1v1h-1zM7 10h1v1h-1zM7 11h1v1h-1zM8 1h1v1h-1zM8 4h1v1h-1zM8 5h1v1h-1zM8 6h1v1h-1zM8 7h1v1h-1zM8 10h1v1h-1zM9 1h1v1h-1zM9 2h1v1h-1zM9 9h1v1h-1zM9 10h1v1h-1zM10 2h1v1h-1zM10 3h1v1h-1zM10 4h1v1h-1zM10 7h1v1h-1zM10 8h1v1h-1zM10 9h1v1h-1zM11 4h1v1h-1zM11 5h1v1h-1zM11 6h1v1h-1zM11 7h1v1h-1z" fill="currentColor"/></svg><span class="kicker">{{f5_k}}</span></div>
+        <h3>{{f5_t}}</h3>
+        <p>{{f5}}</p>
+        <span class="more">{{f5_more}} →</span>
+      </a>
+      <a class="gcell feat-cell" href="{{r}}docs/other-clis.html">
+        <div class="cell-top"><svg class="px" viewBox="0 0 12 12" width="40" height="40" aria-hidden="true" shape-rendering="crispEdges"><path d="M0 1h1v1h-1zM0 2h1v1h-1zM0 3h1v1h-1zM0 4h1v1h-1zM0 5h1v1h-1zM0 6h1v1h-1zM0 7h1v1h-1zM0 8h1v1h-1zM0 9h1v1h-1zM0 10h1v1h-1zM1 1h1v1h-1zM1 10h1v1h-1zM2 1h1v1h-1zM2 4h1v1h-1zM2 8h1v1h-1zM2 10h1v1h-1zM3 1h1v1h-1zM3 5h1v1h-1zM3 7h1v1h-1zM3 10h1v1h-1zM4 1h1v1h-1zM4 6h1v1h-1zM4 10h1v1h-1zM5 1h1v1h-1zM5 10h1v1h-1zM6 1h1v1h-1zM6 8h1v1h-1zM6 10h1v1h-1zM7 1h1v1h-1zM7 8h1v1h-1zM7 10h1v1h-1zM8 1h1v1h-1zM8 8h1v1h-1zM8 10h1v1h-1zM9 1h1v1h-1zM9 8h1v1h-1zM9 10h1v1h-1zM10 1h1v1h-1zM10 10h1v1h-1zM11 1h1v1h-1zM11 2h1v1h-1zM11 3h1v1h-1zM11 4h1v1h-1zM11 5h1v1h-1zM11 6h1v1h-1zM11 7h1v1h-1zM11 8h1v1h-1zM11 9h1v1h-1zM11 10h1v1h-1z" fill="currentColor"/></svg><span class="kicker">{{f6_k}}</span></div>
+        <h3>{{f6_t}}</h3>
+        <p>{{f6}}</p>
+        <span class="more">{{f6_more}} →</span>
+      </a>
+    </div>
+  </div></div>
+</section>
+
+<!-- security: out of the frame, two halftone panels -->
+<section class="sec-break" id="security">
+  <div class="wrap sb-grid">
+    <div class="sb-panel sb-blue">
+      <canvas class="halftone" data-halftone="blue" aria-hidden="true"></canvas>
+      <div class="sb-in">
+        <p class="sb-eyebrow">{{sec_eyebrow}}</p>
+        <h2 class="sb-title">{{sec_title}}</h2>
+        <p class="sb-lede">{{sec_lede}}</p>
+        <p class="sb-trust">{{sec_trust}}</p>
+        <p class="sb-links"><a href="{{r}}docs/security.html">{{sec_link}}</a> <a href="{{r}}docs/threat-model.html">{{sec_threat}}</a></p>
+      </div>
+    </div>
+    <div class="sb-panel sb-lime">
+      <canvas class="halftone" data-halftone="lime" aria-hidden="true"></canvas>
+      <div class="sb-in">
+        <svg class="logo sb-logo" viewBox="0 0 36 20" aria-hidden="true"><circle class="l-a" cx="6" cy="10" r="5"/><circle class="l-b" cx="30" cy="10" r="5"/><path class="l-c" d="M11 10H25"/></svg>
+        <ul class="sb-list">
+          <li>{{sec_1}}</li>
+          <li>{{sec_2}}</li>
+          <li>{{sec_3}}</li>
+          <li>{{sec_4}}</li>
+          <li>{{sec_5}}</li>
+        </ul>
+        <p class="sb-sign">agent-bridge · SSH + git</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- platforms -->
+<section class="sec" id="platforms">
+  <div class="wrap"><div class="frame">
+    <span class="cross tl" aria-hidden="true"></span><span class="cross br" aria-hidden="true"></span>
+    <div class="frame-head">
+      <h2 class="h-section">{{plat_title}}</h2><p class="lede">{{plat_lede}}</p>
+    </div>
+    <div class="gcells cols-4">
+      <div class="gcell os-cell"><svg class="oslogo" viewBox="0 0 24 24" width="34" height="34" aria-hidden="true"><path fill="currentColor" d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg><h3>macOS</h3><p>{{plat_mac}}</p></div>
+      <div class="gcell os-cell"><svg class="oslogo" viewBox="0 0 24 24" width="34" height="34" aria-hidden="true"><path fill="currentColor" d="M12.504 0c-.155 0-.315.008-.48.021-4.226.333-3.105 4.807-3.17 6.298-.076 1.092-.3 1.953-1.05 3.02-.885 1.051-2.127 2.75-2.716 4.521-.278.832-.41 1.684-.287 2.489a.424.424 0 00-.11.135c-.26.268-.45.6-.663.839-.199.199-.485.267-.797.4-.313.136-.658.269-.864.68-.09.189-.136.394-.132.602 0 .199.027.4.055.536.058.399.116.728.04.97-.249.68-.28 1.145-.106 1.484.174.334.535.47.94.601.81.2 1.91.135 2.774.6.926.466 1.866.67 2.616.47.526-.116.97-.464 1.208-.946.587-.003 1.23-.269 2.26-.334.699-.058 1.574.267 2.577.2.025.134.063.198.114.333l.003.003c.391.778 1.113 1.132 1.884 1.071.771-.06 1.592-.536 2.257-1.306.631-.765 1.683-1.084 2.378-1.503.348-.199.629-.469.649-.853.023-.4-.2-.811-.714-1.376v-.097l-.003-.003c-.17-.2-.25-.535-.338-.926-.085-.401-.182-.786-.492-1.046h-.003c-.059-.054-.123-.067-.188-.135a.357.357 0 00-.19-.064c.431-1.278.264-2.55-.173-3.694-.533-1.41-1.465-2.638-2.175-3.483-.796-1.005-1.576-1.957-1.56-3.368.026-2.152.236-6.133-3.544-6.139zm.529 3.405h.013c.213 0 .396.062.584.198.19.135.33.332.438.533.105.259.158.459.166.724 0-.02.006-.04.006-.06v.105a.086.086 0 01-.004-.021l-.004-.024a1.807 1.807 0 01-.15.706.953.953 0 01-.213.335.71.71 0 00-.088-.042c-.104-.045-.198-.064-.284-.133a1.312 1.312 0 00-.22-.066c.05-.06.146-.133.183-.198.053-.128.082-.264.088-.402v-.02a1.21 1.21 0 00-.061-.4c-.045-.134-.101-.2-.183-.333-.084-.066-.167-.132-.267-.132h-.016c-.093 0-.176.03-.262.132a.8.8 0 00-.205.334 1.18 1.18 0 00-.09.4v.019c.002.089.008.179.02.267-.193-.067-.438-.135-.607-.202a1.635 1.635 0 01-.018-.2v-.02a1.772 1.772 0 01.15-.768c.082-.22.232-.406.43-.533a.985.985 0 01.594-.2zm-2.962.059h.036c.142 0 .27.048.399.135.146.129.264.288.344.465.09.199.14.4.153.667v.004c.007.134.006.2-.002.266v.08c-.03.007-.056.018-.083.024-.152.055-.274.135-.393.2.012-.09.013-.18.003-.267v-.015c-.012-.133-.04-.2-.082-.333a.613.613 0 00-.166-.267.248.248 0 00-.183-.064h-.021c-.071.006-.13.04-.186.132a.552.552 0 00-.12.27.944.944 0 00-.023.33v.015c.012.135.037.2.08.334.046.134.098.2.166.268.01.009.02.018.034.024-.07.057-.117.07-.176.136a.304.304 0 01-.131.068 2.62 2.62 0 01-.275-.402 1.772 1.772 0 01-.155-.667 1.759 1.759 0 01.08-.668 1.43 1.43 0 01.283-.535c.128-.133.26-.2.418-.2zm1.37 1.706c.332 0 .733.065 1.216.399.293.2.523.269 1.052.468h.003c.255.136.405.266.478.399v-.131a.571.571 0 01.016.47c-.123.31-.516.643-1.063.842v.002c-.268.135-.501.333-.775.465-.276.135-.588.292-1.012.267a1.139 1.139 0 01-.448-.067 3.566 3.566 0 01-.322-.198c-.195-.135-.363-.332-.612-.465v-.005h-.005c-.4-.246-.616-.512-.686-.71-.07-.268-.005-.47.193-.6.224-.135.38-.271.483-.336.104-.074.143-.102.176-.131h.002v-.003c.169-.202.436-.47.839-.601.139-.036.294-.065.466-.065zm2.8 2.142c.358 1.417 1.196 3.475 1.735 4.473.286.534.855 1.659 1.102 3.024.156-.005.33.018.513.064.646-1.671-.546-3.467-1.089-3.966-.22-.2-.232-.335-.123-.335.59.534 1.365 1.572 1.646 2.757.13.535.16 1.104.021 1.67.067.028.135.06.205.067 1.032.534 1.413.938 1.23 1.537v-.043c-.06-.003-.12 0-.18 0h-.016c.151-.467-.182-.825-1.065-1.224-.915-.4-1.646-.336-1.77.465-.008.043-.013.066-.018.135-.068.023-.139.053-.209.064-.43.268-.662.669-.793 1.187-.13.533-.17 1.156-.205 1.869v.003c-.02.334-.17.838-.319 1.35-1.5 1.072-3.58 1.538-5.348.334a2.645 2.645 0 00-.402-.533 1.45 1.45 0 00-.275-.333c.182 0 .338-.03.465-.067a.615.615 0 00.314-.334c.108-.267 0-.697-.345-1.163-.345-.467-.931-.995-1.788-1.521-.63-.4-.986-.87-1.15-1.396-.165-.534-.143-1.085-.015-1.645.245-1.07.873-2.11 1.274-2.763.107-.065.037.135-.408.974-.396.751-1.14 2.497-.122 3.854a8.123 8.123 0 01.647-2.876c.564-1.278 1.743-3.504 1.836-5.268.048.036.217.135.289.202.218.133.38.333.59.465.21.201.477.335.876.335.039.003.075.006.11.006.412 0 .73-.134.997-.268.29-.134.52-.334.74-.4h.005c.467-.135.835-.402 1.044-.7zm2.185 8.958c.037.6.343 1.245.882 1.377.588.134 1.434-.333 1.791-.765l.211-.01c.315-.007.577.01.847.268l.003.003c.208.199.305.53.391.876.085.4.154.78.409 1.066.486.527.645.906.636 1.14l.003-.007v.018l-.003-.012c-.015.262-.185.396-.498.595-.63.401-1.746.712-2.457 1.57-.618.737-1.37 1.14-2.036 1.191-.664.053-1.237-.2-1.574-.898l-.005-.003c-.21-.4-.12-1.025.056-1.69.176-.668.428-1.344.463-1.897.037-.714.076-1.335.195-1.814.12-.465.308-.797.641-.984l.045-.022zm-10.814.049h.01c.053 0 .105.005.157.014.376.055.706.333 1.023.752l.91 1.664.003.003c.243.533.754 1.064 1.189 1.637.434.598.77 1.131.729 1.57v.006c-.057.744-.48 1.148-1.125 1.294-.645.135-1.52.002-2.395-.464-.968-.536-2.118-.469-2.857-.602-.369-.066-.61-.2-.723-.4-.11-.2-.113-.602.123-1.23v-.004l.002-.003c.117-.334.03-.752-.027-1.118-.055-.401-.083-.71.043-.94.16-.334.396-.4.69-.533.294-.135.64-.202.915-.47h.002v-.002c.256-.268.445-.601.668-.838.19-.201.38-.336.663-.336zm7.159-9.074c-.435.201-.945.535-1.488.535-.542 0-.97-.267-1.28-.466-.154-.134-.28-.268-.373-.335-.164-.134-.144-.333-.074-.333.109.016.129.134.199.2.096.066.215.2.36.333.292.2.68.467 1.167.467.485 0 1.053-.267 1.398-.466.195-.135.445-.334.648-.467.156-.136.149-.267.279-.267.128.016.034.134-.147.332a8.097 8.097 0 01-.69.468zm-1.082-1.583V5.64c-.006-.02.013-.042.029-.05.074-.043.18-.027.26.004.063 0 .16.067.15.135-.006.049-.085.066-.135.066-.055 0-.092-.043-.141-.068-.052-.018-.146-.008-.163-.065zm-.551 0c-.02.058-.113.049-.166.066-.047.025-.086.068-.14.068-.05 0-.13-.02-.136-.068-.01-.066.088-.133.15-.133.08-.031.184-.047.259-.005.019.009.036.03.03.05v.02h.003z"/></svg><h3>Linux</h3><p>{{plat_linux}}</p></div>
+      <div class="gcell os-cell"><svg class="oslogo" viewBox="0 0 24 24" width="34" height="34" aria-hidden="true"><path fill="currentColor" d="M0 0h11.2v11.2H0zM12.8 0H24v11.2H12.8zM0 12.8h11.2V24H0zM12.8 12.8H24V24H12.8z"/></svg><h3>Windows</h3><p>{{plat_win}}</p></div>
+      <div class="gcell os-cell"><svg class="oslogo" viewBox="0 0 24 24" width="34" height="34" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><rect x="1.5" y="3" width="21" height="18" rx="2.5"/><path d="M6 9l4 3-4 3M12.5 16H18"/></svg><h3>{{plat_agents}}</h3><p>Claude Code · Codex · Gemini CLI · Antigravity · Grok Build</p></div>
+    </div>
+  </div></div>
+</section>
+
+<!-- docs: out of the frame, a lime directory -->
+<section class="sec-lime" id="docs">
+  <div class="wrap">
+    <div class="dl-head">
+      <h2 class="dl-title">{{docs_title}}</h2>
+      <div class="dl-side"><p class="dl-note">{{docs_english_note}}</p><a class="dl-all" href="{{r}}docs/index.html">{{ql_docs}}</a></div>
+    </div>
+    <div class="dl-groups">
+      <div class="dl-group">
+        <div class="dl-meta"><h3>{{docs_1_t}}</h3><p>{{docs_1}}</p></div>
+        <ul class="dl-links">
+          <li><a href="{{r}}docs/install.html"><span>{{d_install}}</span><b aria-hidden="true">→</b></a></li>
+          <li><a href="{{r}}docs/pairing.html"><span>{{d_pairing}}</span><b aria-hidden="true">→</b></a></li>
+        </ul>
+      </div>
+      <div class="dl-group">
+        <div class="dl-meta"><h3>{{docs_2_t}}</h3><p>{{docs_2}}</p></div>
+        <ul class="dl-links">
+          <li><a href="{{r}}docs/jobs.html"><span>{{d_jobs}}</span><b aria-hidden="true">→</b></a></li>
+          <li><a href="{{r}}docs/messages-and-tasks.html"><span>{{d_messages}}</span><b aria-hidden="true">→</b></a></li>
+          <li><a href="{{r}}docs/monitor.html"><span>{{d_monitor}}</span><b aria-hidden="true">→</b></a></li>
+        </ul>
+      </div>
+      <div class="dl-group">
+        <div class="dl-meta"><h3>{{docs_3_t}}</h3><p>{{docs_3}}</p></div>
+        <ul class="dl-links">
+          <li><a href="{{r}}docs/commands.html"><span>{{d_commands}}</span><b aria-hidden="true">→</b></a></li>
+          <li><a href="{{r}}docs/configuration.html"><span>{{d_config}}</span><b aria-hidden="true">→</b></a></li>
+          <li><a href="{{r}}docs/troubleshooting.html"><span>{{d_trouble}}</span><b aria-hidden="true">→</b></a></li>
+        </ul>
+      </div>
+      <div class="dl-group">
+        <div class="dl-meta"><h3>{{docs_built}}</h3></div>
+        <p class="dl-body">{{docs_built_body}}</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- the end -->
+<section class="sec last" id="questions">
+  <div class="wrap"><div class="frame">
+    <span class="cross tl" aria-hidden="true"></span><span class="cross br" aria-hidden="true"></span>
+    <div class="gcells cols-2">
+      <div class="gcell cta-cell">
+        <p class="eyebrow">{{cta_eyebrow}}</p>
+        <h2 class="h-cta">{{cta_title}}</h2>
+        <p class="muted">{{cta_sub}}</p>
+        <a class="btn" href="{{r}}docs/install.html">{{cta_btn}}</a>
+      </div>
+      <div class="gcell">
+        <h2 class="h-cta">{{q_title}}</h2>
+        <p class="muted">{{q_1}}</p>
+        <p class="muted">{{q_2}}</p>
+      </div>
+    </div>
+  </div></div>
+</section>
+
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-grid">
+    <div>
+      <p class="brand"><svg class="logo" viewBox="0 0 36 20" aria-hidden="true"><circle class="l-a" cx="6" cy="10" r="5"/><circle class="l-b" cx="30" cy="10" r="5"/><path class="l-c" d="M11 10H25"/></svg>agent-bridge</p>
+      <p class="muted">{{foot_about}}</p>
+      <p class="muted small">© 2026 Cruxbit Labs · <a href="https://github.com/cruxbitlabs/agent-bridge/blob/main/LICENSE">AGPL-3.0-or-later</a>. {{foot_license}}</p>
+    </div>
+    <nav aria-label="{{foot_product}}"><p class="nav-group">{{foot_product}}</p>
+      <a href="#get-started">{{nav_start}}</a><a href="{{r}}docs/index.html">{{nav_docs}}</a><a href="{{r}}docs/commands.html">{{d_commands}}</a><a href="{{r}}docs/security.html">{{nav_security}}</a></nav>
+    <nav aria-label="{{foot_project}}"><p class="nav-group">{{foot_project}}</p>
+      <a href="https://github.com/cruxbitlabs/agent-bridge">GitHub</a><a href="https://github.com/cruxbitlabs/agent-bridge/issues">{{foot_issues}}</a><a href="https://github.com/cruxbitlabs/agent-bridge/releases">{{foot_releases}}</a><a href="{{r}}docs/development.html">{{foot_contrib}}</a></nav>
+  </div>
+</footer>
+</body>
+</html>

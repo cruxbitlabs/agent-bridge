@@ -1,0 +1,11 @@
+[
+  { "code": "en",    "dir": "",      "name": "English",            "og": "en_US" },
+  { "code": "es",    "dir": "es",    "name": "Español",            "og": "es_ES" },
+  { "code": "pt-BR", "dir": "pt-br", "name": "Português (Brasil)", "og": "pt_BR" },
+  { "code": "fr",    "dir": "fr",    "name": "Français",           "og": "fr_FR" },
+  { "code": "de",    "dir": "de",    "name": "Deutsch",            "og": "de_DE" },
+  { "code": "ja",    "dir": "ja",    "name": "日本語",              "og": "ja_JP" },
+  { "code": "ko",    "dir": "ko",    "name": "한국어",              "og": "ko_KR" },
+  { "code": "zh-CN", "dir": "zh-cn", "name": "简体中文",            "og": "zh_CN" },
+  { "code": "zh-TW", "dir": "zh-tw", "name": "繁體中文",            "og": "zh_TW" }
+]
