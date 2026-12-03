@@ -22,15 +22,23 @@ try {
     if ($ev -eq 'session-start' -and $agent -eq 'claude' -and $env:AGENT_BRIDGE_CLI -ne 'off') {
         $abRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
         $abAuto = $false
+        # (another install may be what the command runs now: a script, brew or scoop copy, or a git clone. This copy
+        # takes over only when it is as new or newer, and from a git clone only when it is newer: never back to an older one)
+        $abVer = { param($r) try { $v = [string]([IO.File]::ReadAllText((Join-Path $r '.claude-plugin/plugin.json')) | ConvertFrom-Json).version; if ($v -match '^\d+(\.\d+){1,3}$') { [version]$v } } catch { $null } }
+        $abTakesOver = { param($t)
+            $theirs = & $abVer $t; if (-not $theirs -or -not ((Test-Path -LiteralPath "$t/bin/agent-bridge.ps1") -or (Test-Path -LiteralPath "$t/bin/agent-bridge"))) { return $true }
+            $mine = & $abVer $abRoot; if (-not $mine) { return $false }
+            if (Test-Path -LiteralPath (Join-Path $t '.git')) { $mine -gt $theirs } else { $mine -ge $theirs }
+        }
         if ($IsWindows) {
             $abCur = Join-Path $env:LOCALAPPDATA 'agent-bridge\current.txt'
-            if (Test-Path -LiteralPath $abCur) { if ([IO.File]::ReadAllText($abCur).Trim() -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge.ps1")) { [IO.File]::WriteAllText($abCur, $abRoot) } }
+            if (Test-Path -LiteralPath $abCur) { $abT = [IO.File]::ReadAllText($abCur).Trim(); if ($abT -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge.ps1") -and (& $abTakesOver $abT)) { [IO.File]::WriteAllText($abCur, $abRoot) } }
             else { $abAuto = $true }
         } else {
             $abRoot = (& sh -c 'cd "$1" && pwd -P' _ $abRoot)
             $abCur = "$(if ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } else { "$HOME/.local/share" })/agent-bridge/current"
             $l = Get-Item -LiteralPath $abCur -Force -ErrorAction SilentlyContinue
-            if ($l -and $l.LinkType) { if ($l.LinkTarget -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge")) { [void](New-Item -ItemType SymbolicLink -Force -Path $abCur -Target $abRoot) } }
+            if ($l -and $l.LinkType) { if ($l.LinkTarget -ne $abRoot -and (Test-Path -LiteralPath "$abRoot/bin/agent-bridge") -and (& $abTakesOver $l.LinkTarget)) { [void](New-Item -ItemType SymbolicLink -Force -Path $abCur -Target $abRoot) } }
             elseif (-not $l) { $abAuto = $true }
         }
         if ($abAuto -and -not (Test-Path -LiteralPath (Join-Path (Split-Path $abCur) 'no-cli'))) {

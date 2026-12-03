@@ -1921,6 +1921,24 @@ fi
 export XDG_STATE_HOME="$T/xdg-state"; [ -z "$win" ] || export LOCALAPPDATA="$T/win/local"
 
 echo "== 12. the CLI on PATH (install-cli), and other agent CLIs (integrate)"
+# Which copy the command runs, when several are installed (a plugin, a script, brew or scoop copy, a git clone): a
+# session's hook moves "current" to its own copy only when that copy is as new or newer, and from a git clone only when
+# newer (lib/activity/hook.sh's ab_takes_over; hook.ps1 has the same rule)
+(
+  CT="$T/cur-rule"; mkdir -p "$CT"
+  eval "$(sed -n '/^  ab_ver() {/,/^  }$/p' "$root/lib/activity/hook.sh")"
+  cmk() { mkdir -p "$CT/$1/bin" "$CT/$1/.claude-plugin"; printf '#!/bin/sh\n' > "$CT/$1/bin/agent-bridge"; chmod +x "$CT/$1/bin/agent-bridge"; [ -z "$2" ] || printf '{\n  "version": "%s"\n}\n' "$2" > "$CT/$1/.claude-plugin/plugin.json"; [ -z "${3:-}" ] || mkdir -p "$CT/$1/.git"; }
+  ct() { rm -rf "$CT/a" "$CT/b"; cmk a "$3"; cmk b "$4" "${5:-}"; ab_root="$CT/a"; if ab_takes_over "$CT/b"; then g=yes; else g=no; fi; [ "$g" = "$2" ] && ok "current: $1" || bad "current: $1 (got $g)"; }
+  ct "a newer copy takes over an older one" yes 0.14.0 0.13.0
+  ct "the same version takes over (the copy whose hook runs)" yes 0.13.0 0.13.0
+  ct "an older copy never takes over a newer one" no 0.12.0 0.13.0
+  ct "versions compare as numbers (0.10 after 0.9)" yes 0.10.0 0.9.0
+  ct "a git clone stays on a tie" no 0.14.0 0.14.0 dev
+  ct "a newer copy takes over from a git clone" yes 0.15.0 0.14.0 dev
+  ct "a current without a version is replaced" yes 0.13.0 ""
+  echo "$pass $fail" > "$CT/counts"
+)
+read -r pass fail < "$T/cur-rule/counts"
 if [ -n "$win" ]; then win_skip "install-cli and integrate" "they edit the user's PATH in the registry"; else
 abv="$("$AB" version)"
 for c in sh ${have_pwsh:+ps}; do

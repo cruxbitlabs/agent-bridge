@@ -32,8 +32,19 @@ while (( $# )); do case $1 in --agent) agent="${2:-claude}"; shift 2 ;; *) shift
 case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) ab_win=1 ;; *) ab_win="" ;; esac
 if [ "$ev" = session-start ] && [ "$agent" = claude ] && [ "${AGENT_BRIDGE_CLI:-}" != off ] && [ -z "$ab_win" ]; then
   ab_cur="${XDG_DATA_HOME:-$HOME/.local/share}/agent-bridge/current"; ab_root="$(cd "$here_dir/../.." && pwd -P)"
+  # (another install may be what the command runs now: a script, brew or scoop copy, or a git clone. This copy takes
+  # over only when it is as new or newer, and from a git clone only when it is newer: never back to an older one)
+  ab_ver() { sed -n 's/.*"version" *: *"\([0-9][0-9.]*\)".*/\1/p' "$1/.claude-plugin/plugin.json" 2>/dev/null | head -1; }
+  ab_takes_over() { # <current target>
+    local mine theirs top; mine="$(ab_ver "$ab_root")"; theirs="$(ab_ver "$1")"
+    [ -x "$1/bin/agent-bridge" ] && [ -n "$theirs" ] || return 0   # (it points at nothing that runs: this copy)
+    [ -n "$mine" ] || return 1
+    top="$(printf '%s\n%s\n' "$mine" "$theirs" | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -1)"
+    if [ -e "$1/.git" ]; then [ "$mine" != "$theirs" ] && [ "$top" = "$mine" ]; else [ "$top" = "$mine" ]; fi
+  }
   if [ -L "$ab_cur" ]; then
-    if [ "$(readlink "$ab_cur")" != "$ab_root" ] && [ -x "$ab_root/bin/agent-bridge" ]; then ln -sfn "$ab_root" "$ab_cur" 2>/dev/null || true; fi
+    ab_t="$(readlink "$ab_cur")"
+    if [ "$ab_t" != "$ab_root" ] && [ -x "$ab_root/bin/agent-bridge" ] && ab_takes_over "$ab_t"; then ln -sfn "$ab_root" "$ab_cur" 2>/dev/null || true; fi
   elif [ ! -e "${ab_cur%/*}/no-cli" ] && [ -f "$ab_root/lib/integrate/integrate.sh" ]; then
     bash "$ab_root/lib/integrate/integrate.sh" install-cli --auto < /dev/null > /dev/null 2>&1 || true
   fi
