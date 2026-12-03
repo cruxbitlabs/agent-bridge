@@ -145,7 +145,7 @@
 set -eo pipefail
 shopt -s nullglob
 
-AB_VERSION=0.10.0
+AB_VERSION=0.11.0
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
 plugin="$(cd "$(dirname "$src")/.." && pwd -P)"   # the plugin's real folder (not install-cli's link to it, which can move)
@@ -1791,6 +1791,13 @@ case "$cmd" in
       init_bridge
       n=0; for f in "$mail"/outbox/"$peer"/*.json; do n=$((n + 1)); done
       if (( n )); then warn "$n message(s) for $peer wait in this machine's outbox (agent-bridge $peer exchange)"; else ok "outbox for $peer empty"; fi
+      # What runs by itself, reported (nothing here asks for anything, but pairing again when a key isn't on record)
+      if has_signer "$peer"; then ok "messages from $peer are signed: its key is on record ($signers)"
+      else warn "no key of $peer on record: its messages are read as unsigned (pairing with it again records one)"; fi
+      if peer_paused "$peer"; then warn "$peer is paused (it delivered too many messages this machine rejected): nothing is taken from it until $(date -r "$(head -1 "$paused_dir/$peer")" '+%H:%M' 2>/dev/null || date -d "@$(head -1 "$paused_dir/$peer")" '+%H:%M' 2>/dev/null), then it resumes by itself"
+      else ok "$peer isn't paused (circuit breaker)"; fi
+      n=0; for f in "$mail"/quarantine/*.json; do n=$((n + 1)); done
+      (( n == 0 )) || warn "$n message(s) in quarantine ($mail/quarantine): not signed by the machine they say they are from"
     fi
     if (( fails )); then echo "$fails problem(s) found."; exit 1; fi
     echo "All checks passed."

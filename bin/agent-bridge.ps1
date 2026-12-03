@@ -94,7 +94,7 @@
 $ErrorActionPreference = 'Stop'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
-$AbVersion = '0.10.0'
+$AbVersion = '0.11.0'
 $Plugin = Split-Path -Parent $PSScriptRoot
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('agent-bridge-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -2015,6 +2015,13 @@ try {
                 Initialize-LocalBridge
                 $n = @(Get-ChildItem -LiteralPath "$Mail/outbox/$Peer" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
                 if ($n) { "warn  $n message(s) for $Peer wait in this machine's outbox (agent-bridge $Peer exchange)" } else { "ok    outbox for $Peer empty" }
+                # What runs by itself, reported (nothing here asks for anything, but pairing again when a key isn't on record)
+                if (Test-Signer $Peer) { "ok    messages from $Peer are signed: its key is on record ($Signers)" }
+                else { "warn  no key of $Peer on record: its messages are read as unsigned (pairing with it again records one)" }
+                if (Test-PeerPaused $Peer) { $u = [long]([IO.File]::ReadAllLines((Join-Path $PausedDir $Peer))[0]); "warn  $Peer is paused (it delivered too many messages this machine rejected): nothing is taken from it until $([DateTimeOffset]::FromUnixTimeSeconds($u).ToLocalTime().ToString('HH:mm')), then it resumes by itself" }
+                else { "ok    $Peer isn't paused (circuit breaker)" }
+                $nq = @(Get-ChildItem -LiteralPath "$Mail/quarantine" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
+                if ($nq) { "warn  $nq message(s) in quarantine ($Mail/quarantine): not signed by the machine they say they are from" }
             }
             if ($fails) { "$fails problem(s) found."; $rc = 1 } else { 'All checks passed.' }
         }

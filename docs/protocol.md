@@ -171,20 +171,67 @@ agent-bridge's task states map onto A2A v1.0's, several onto one, and A2A has st
 | declined | REJECTED |
 | (none) | AUTH_REQUIRED, UNSPECIFIED |
 
-## Next
+## The message, on the wire
 
-- **After the first real-machine tests:** a non-admin bridge user on Windows, made with the one elevation prompt,
-  once, on that machine.
-- **0.10, safe jobs.**
-  - **Allowlisted operations,** pinned by hash.
-  - **A sandbox with the OS's own tools:** `sandbox-exec` on macOS, `unshare` on Linux, the bridge user on Windows.
-  - **Deny rules** for pushes, credentials and configuration.
-  - **Secrets redacted before they leave.**
-  - **A hash-chained audit log** with signed checkpoints.
-- **1.0, agent identity.**
-  - **An owner SSH certificate authority:** short-lived machine certificates replace `authorized_keys`.
-  - **Per-agent certificates.**
-  - **Scoped delegation:** a narrower task carries a short-lived certificate of its own.
+A message is one JSON object, `"protocol": "agent-bridge/3"`. One rule (`lib/msg/check.jq` and its PowerShell twin,
+held to the same answers by `tests/fixtures/messages`) checks it before anything reads it.
+
+| Field | |
+|---|---|
+| `id` | `<time>-<machine>-<random>`: unique, time-ordered; a repeat is dropped by id at every step |
+| `from`, `to` | `<machine>/<session>`; `from`'s machine must be the one that delivered it, and the signer |
+| `kind` | note, request, reply, status, done, task, ack (a newer sender's new kind is still a message) |
+| `created_at`, `created_epoch` | when it was written |
+| `seq`, `thread`, `reply_to` | order per peer (gaps show a lost message), the conversation, what it answers |
+| `subject`, `body` | text, redacted of secrets before it left |
+| `priority`, `due_at`, `expires_epoch` | `expires_epoch`: after it, the message is dropped unread |
+| `task`, `data` | a task event: `data.event` (and its other fields) |
+| `refs`, `attachments` | a job and branch; files (name, size, sha256, base64; 256 KB in all) |
+
+**How it travels.** An exchange carries each message as a line:
+- `<id> TAB <message, base64> TAB <signature, base64>` from the asker;
+- `MSG <id> <message, base64> <signature, base64>` back from the peer.
+
+An older machine sends no signature and ignores one.
+
+**The signature.** `ssh-keygen -Y sign -n agent-bridge` over the message file's exact bytes. It is made with the key
+the sending machine uses for the receiving one (`~/.ssh/agent_bridge_<peer>_ed25519`), and checked with
+`ssh-keygen -Y verify -I <machine> -n agent-bridge` against `allowed_signers` next to `peers.json`. Pairing writes
+that file; machines paired before 0.9 take it from `authorized_keys`. It is kept as `sigs/<id>.sig`. A verified
+message gets a `verified/<id>` marker; one from a machine whose key is on record and that fails goes to `quarantine/`.
+
+## 1.0: agent identity (designed; built after the first real-machine tests)
+
+1.0 replaces long-lived keys with certificates from the owner's own certificate authority, made only with OpenSSH's
+`ssh-keygen`. It waits for the real-machine tests of 0.8 to 0.10, because its first step adds a way to log in, and
+that must be proven on the machines before it replaces anything.
+
+- **An owner CA (P4-1), which also covers 0.9's key rotation and expiry.**
+  - **Creation:** the first machine that starts work on a peer creates `~/.config/agent-bridge/ca/` (`ssh-keygen -t
+    ed25519`). Each machine signs its own client key for each peer: 7 days, `source-address` = its addresses,
+    principal `agent-bridge`. It renews that by itself at each session's start when 2 days are left, or when its
+    addresses change.
+  - **Trust:** a peer learns to trust the CA over the existing link. It appends, to its own `authorized_keys`, a
+    `cert-authority,principals="agent-bridge",from=...,restrict` line next to the key line. Only once a login with
+    the certificate has worked is the raw key line removed.
+  - **What it buys:** a lost machine's certificates lapse within 7 days by themselves. A KRL (`ssh-keygen -k`) covers
+    the days before that, wherever sshd's `RevokedKeys` can be set.
+  - **Windows:** on an administrator's key file this waits for the bridge user.
+  - **Acceptance:**
+    - a login works with the certificate alone;
+    - an expired one is refused;
+    - a renewal across a sleep works;
+    - nothing locks a machine out if the CA's machine is off for longer than 7 days, because the raw key stays until
+      a certificate login worked, and returns if renewals stop.
+- **Per-agent identity (P4-2).** At its start, each agent session gets a key and an 8-hour certificate for
+  `<machine>/<session>`. It signs its messages with it, and `allowed_signers` trusts the CA (`cert-authority`), so a
+  receiver knows which *session* wrote a message, not only which machine.
+- **Scoped delegation (P4-3).** An agent that hands another a narrower task mints a short-lived certificate for it
+  (`force-command` running the safe tier's job with that op, `source-address`, a validity in minutes), so the
+  delegate can do exactly that and nothing after.
+- **Post-quantum signatures (P4-4).** Messages and certificates move to the hybrid `ssh-mldsa44-ed25519` once every
+  paired machine's OpenSSH has it outside an experimental flag. Today Windows' 9.5 and 10.4 and Debian 12's 9.2
+  don't. The key exchange is already post-quantum wherever both sides allow it.
 
 ## Off the LAN (a spike: `tools/ab-link`)
 
