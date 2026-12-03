@@ -52,17 +52,28 @@ agent-bridge pair
 ```
 
 ```
-Pairing as laptop (macos, me@laptop.local, 192.0.2.10). Run 'agent-bridge pair' on the other machine now.
-Found buildbox.
+  agent-bridge pair  laptop (macos, me@laptop.local, 192.0.2.10)
+         Run 'agent-bridge pair' on the other machine now.
 
-  Pairing laptop with buildbox (windows, Me@BUILDBOX.local, 192.0.2.20)
-  buildbox's host key: SHA256:1aB2...
-  buildbox will be let in here from: 192.0.2.20
+  ✓ 1/4  Looking for machines on the LAN
+  ✓ 2/4  Found buildbox
+  ● 3/4  Check the code
 
-  CODE:  482 913
+  ╭─────────────────────────────────────────────────╮
+  │  Pairing laptop ⇄ buildbox                      │
+  │  windows · Me@BUILDBOX.local · 192.0.2.20       │
+  │  host key  SHA256:1aB2...                       │
+  │  let in    192.0.2.20                           │
+  │                                                 │
+  │  CODE   482 913                                 │
+  ╰─────────────────────────────────────────────────╯
 
-Does buildbox show the same code? [y/N]
+  Does buildbox show the same code? [y/N]
 ```
+
+In a terminal, pairing shows its steps, and the code in a frame, in color (`NO_COLOR=1` turns the colors off; a
+terminal that isn't UTF-8 gets an ASCII frame). Piped, or run by an agent (`pair --bg`), it prints the same steps as
+plain lines, and never the code.
 
 Compare the two screens. Answer `y` on each **only if both show the same code**. If they differ, answer `N`:
 something else answered, or one side restarted (nothing is written on a side that says no). After `y` you may be
@@ -70,12 +81,15 @@ asked whether to let the other machine in from its whole network instead (see [W
 for your password (sudo; on Windows a UAC prompt), and you'll see:
 
 ```
-Pinned buildbox's host key as bridge-buildbox, added 'Host bridge-buildbox' to ~/.ssh/config, and buildbox to ~/.config/agent-bridge/peers.json.
-Let buildbox's key in from 192.0.2.20 (~/.ssh/authorized_keys).
-sshd: allows me from 192.0.2.20
-Waiting for buildbox's owner to confirm there too...
-Paired, and the link works: buildbox up rtt_ms=4 os=windows ...
-Next, in a project: agent-bridge buildbox doctor (its repo there is found by itself the first time).
+  ✓ 3/4  The code matches
+  ● 4/4  Applying, then testing the link
+         Pinned buildbox's host key as bridge-buildbox, added 'Host bridge-buildbox' to ~/.ssh/config, and buildbox to ~/.config/agent-bridge/peers.json.
+         Let buildbox's key in from 192.0.2.20 (~/.ssh/authorized_keys).
+         sshd: allows me from 192.0.2.20
+         Waiting for buildbox's owner to confirm there too...
+  ✓ 4/4  Applied here, and buildbox confirmed there
+  ✓ Paired, and the link works: buildbox up rtt_ms=4 os=windows ...
+         Next, in a project: agent-bridge buildbox doctor (its repo there is found by itself the first time).
 ```
 
 With more than two machines pairing at once, name the one you want: `agent-bridge pair buildbox`.

@@ -45,6 +45,50 @@ $SshExe = Get-SshTool 'ssh'; $KeygenExe = Get-SshTool 'ssh-keygen'
 function Say([string]$m) { [Console]::Error.WriteLine("agent-bridge: $m") }
 function Stop-Usage([string]$m) { Say $m; exit 2 }
 function Out-Line([string]$m) { [Console]::Out.WriteLine($m); [Console]::Out.Flush() }
+# --- How pairing looks in a console: the bash side's ui_* helpers (read them). Look only: off a console (pair --bg, its
+# log, a pipe, an agent) every line is the plain one it always was. NO_COLOR turns the colors off; a console that isn't
+# UTF-8 gets ASCII marks and frame.
+$script:UI = -not [Console]::IsOutputRedirected -and -not $env:PAIR_BG -and $env:TERM -ne 'dumb'
+$script:UC = $script:UI -and -not $env:NO_COLOR
+$script:UU = $script:UI -and [Console]::OutputEncoding.CodePage -eq 65001
+$script:UiOpen = $false
+$script:Esc = [char]27
+function Get-UiC([string]$Sgr, [string]$T) { if ($script:UC) { "$($script:Esc)[${Sgr}m$T$($script:Esc)[0m" } else { $T } }
+function Get-UiG([string]$S) {   # a step's mark
+    $m = switch ($S) { 'done' { [char]0x2713, '[ok]', '32' } 'now' { [char]0x25CF, '[..]', '36' } 'todo' { [char]0x25CB, '[  ]', '2' } 'fail' { [char]0x2717, '[!!]', '31' } default { '!', '[!]', '33' } }
+    Get-UiC $m[2] $(if ($script:UU) { [string]$m[0] } else { $m[1] })
+}
+function Close-UiStep { if ($script:UiOpen) { [Console]::Out.WriteLine(); $script:UiOpen = $false } }
+function Write-UiStep([int]$N, [string]$State, [string]$Text, [string]$Plain = '') {
+    if (-not $script:UI) { if ($Plain) { Out-Line $Plain }; return }
+    if ($script:UiOpen) { [Console]::Out.Write("`r$($script:Esc)[K"); $script:UiOpen = $false }   # (the step that was going on: its line, now done)
+    $t = if ($State -eq 'now') { Get-UiC 1 $Text } else { $Text }
+    [Console]::Out.Write("  $(Get-UiG $State) $(Get-UiC 2 "$N/4")  $t")
+    if ($State -eq 'now') { $script:UiOpen = $true } else { [Console]::Out.WriteLine() }
+    [Console]::Out.Flush()
+}
+function Write-UiLine([string]$Kind, [string]$Text) {   # a result or a detail (off a console: the text as it always was)
+    if (-not $script:UI) { Out-Line $Text; return }
+    Close-UiStep
+    Out-Line $(switch ($Kind) { 'ok' { "  $(Get-UiG done) $(Get-UiC 32 $Text)" } 'warn' { "  $(Get-UiG warn) $(Get-UiC 33 $Text)" } 'err' { "  $(Get-UiG fail) $(Get-UiC 31 $Text)" } default { "         $(Get-UiC 2 $Text)" } })
+}
+function Write-UiBox([string[]]$Lines) {   # a frame around them (a line with CODE in it in bold), on a console only
+    Close-UiStep
+    $w = (@($Lines | ForEach-Object { $_.Length }) | Measure-Object -Maximum).Maximum + 4
+    $c = if ($script:UU) { [char]0x256D, [char]0x256E, [char]0x2570, [char]0x256F, [char]0x2500, [char]0x2502 } else { '+', '+', '+', '+', '-', '|' }
+    $h = ([string]$c[4]) * $w
+    Out-Line ''; Out-Line "  $(Get-UiC 2 "$($c[0])$h$($c[1])")"
+    foreach ($l in $Lines) { $s = if ($l.Contains('CODE')) { Get-UiC '1;36' $l } else { $l }; Out-Line "  $(Get-UiC 2 ([string]$c[5]))  $s$(' ' * ($w - 4 - $l.Length))  $(Get-UiC 2 ([string]$c[5]))" }
+    Out-Line "  $(Get-UiC 2 "$($c[2])$h$($c[3])")"; Out-Line ''
+}
+function Get-UiArrow { if ($script:UU) { [string][char]0x21C4 } else { '<->' } }
+function Get-UiDot { if ($script:UU) { " $([char]0x00B7) " } else { ', ' } }
+function Get-UiInd { if ($script:UI) { '  ' } else { '' } }   # (a prompt's indent, on a console)
+function Format-UiCheck([string]$l) {   # pair --check: only the prefix word colored, on a console
+    if (-not $script:UC) { return $l }
+    if ($l.StartsWith('ok    ')) { (Get-UiC 32 'ok    ') + $l.Substring(6) } elseif ($l.StartsWith('warn  ')) { (Get-UiC 33 'warn  ') + $l.Substring(6) }
+    elseif ($l.StartsWith('needs the owner: ')) { (Get-UiC 31 'needs the owner: ') + $l.Substring(17) } else { $l }
+}
 
 # On Windows the profile ($HOME follows USERPROFILE), where Windows' ssh looks, whatever HOME a Git Bash sets
 $HomeDir = if ($IsWindows -or -not $env:HOME) { $HOME } else { $env:HOME }
@@ -243,7 +287,7 @@ function Invoke-Fleet([string[]]$A) {
             New-Item -ItemType Directory -Force (Split-Path $FleetFile) | Out-Null
             Write-Secret $FleetFile ((Get-RandHex 32) + "`n")
             $k = Get-FleetHex
-            Out-Line "New fleet key (id $(Get-FleetId $k)), kept in ${FleetFile}:"; Out-Line ''; Out-Line "  $(Format-Fleet $k)"; Out-Line ''
+            Out-Line "New fleet key (id $(Get-FleetId $k)), kept in ${FleetFile}:"; if ($script:UI) { Write-UiBox @(Format-Fleet $k) } else { Out-Line ''; Out-Line "  $(Format-Fleet $k)"; Out-Line '' }
             Out-Line "On each machine that should join: agent-bridge fleet join (it asks for this key; paste it there, never in a"
             Out-Line 'chat, message or command line). Anyone with the key can pair with machines that accept fleet joins.'
             Write-FleetLog "fleet init: id $(Get-FleetId $k)"
@@ -259,7 +303,7 @@ function Invoke-Fleet([string[]]$A) {
         }
         'show' {
             $k = Get-FleetHex; if (-not $k) { Stop-Usage 'no fleet key here (agent-bridge fleet init, or fleet join)' }
-            Out-Line "Fleet key (id $(Get-FleetId $k)). It is a secret: type or paste it only into 'agent-bridge fleet join'."; Out-Line "  $(Format-Fleet $k)"
+            Out-Line "Fleet key (id $(Get-FleetId $k)). It is a secret: type or paste it only into 'agent-bridge fleet join'."; if ($script:UI) { Write-UiBox @(Format-Fleet $k) } else { Out-Line "  $(Format-Fleet $k)" }
         }
         'status' {
             $k = Get-FleetHex
@@ -605,8 +649,11 @@ function Read-OwnerCode {
     $msg += " Type the 6-digit code that $peerName shows (the other machine's screen, not this one's):"
     $c = $null; $global:LASTEXITCODE = 0
     if (-not [Console]::IsInputRedirected) {
-        [Console]::Error.WriteLine($msg); $c = Read-Host 'Code'
-        if ($net -and (Read-Host "Let $peerName in from $from only (Enter), or from all of $net (w)?") -ceq 'w') { $script:Wide = '1' }
+        if ($script:UI) {
+            $bl = @("Pairing $Self $(Get-UiArrow) $peerName", "address   $(& $kv 'peer_addresses')", "host key  $(& $kv 'peer_host_key')") + @(if ($from -and $from -ne '-') { "let in    $from" })
+            Write-UiBox $bl; Out-Line "  Type the 6-digit code that $peerName shows (the other machine's screen, not this one's)"; $c = Read-Host '  Code'
+        } else { [Console]::Error.WriteLine($msg); $c = Read-Host 'Code' }
+        if ($net -and (Read-Host "$(Get-UiInd)Let $peerName in from $from only (Enter), or from all of $net (w)?") -ceq 'w') { $script:Wide = '1' }
     } elseif ($IsWindows) {
         if (-not (Test-Desktop)) { return $null }
         try {
@@ -707,7 +754,11 @@ function Stop-Pairing {
     if ($script:NewKey -and -not $script:Applied) { Remove-Item -LiteralPath $script:NewKey, "$($script:NewKey).pub" -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath (Join-Path $StateDir 'pid') -ErrorAction SilentlyContinue
 }
-function Stop-Failed([string]$Why) { Set-State 'failed' @("reason=$Why"); Say "pairing stopped: $Why"; Stop-Pairing; exit 1 }
+function Stop-Failed([string]$Why) {
+    Set-State 'failed' @("reason=$Why")
+    if ($script:UI -and -not [Console]::IsErrorRedirected) { Close-UiStep; [Console]::Error.WriteLine("`n  $(Get-UiG fail) $(Get-UiC 31 "pairing stopped: $Why")") } else { Say "pairing stopped: $Why" }
+    Stop-Pairing; exit 1
+}
 function Assert-NotCancelled { if (Test-Path -LiteralPath (Join-Path $StateDir 'cancel')) { Stop-Failed 'cancelled' } }
 
 # pair --check: what this machine still needs before it can pair, one line each: "ok", "warn" (pairing deals with it,
@@ -815,7 +866,7 @@ function Invoke-Pair([string[]]$A) {
         if ($fleet) { Stop-Usage '--messages-only is for a pairing with one machine, not for a fleet' }
         if (-not (Get-ServeCmd 'x')) { Stop-Usage $ServeNeeds }
     }
-    if ($check) { $c = Get-CheckLines $accept; $c.Lines | ForEach-Object { Out-Line $_ }; if ($c.Needs) { exit 1 }; return }
+    if ($check) { $c = Get-CheckLines $accept; $c.Lines | ForEach-Object { Out-Line (Format-UiCheck $_) }; if ($c.Needs) { exit 1 }; return }
     New-Item -ItemType Directory -Force $StateDir | Out-Null
     # pair --host: start the other machine's pairing over the login this one has there, and carry the records over it
     if ($hostT -and -not $env:PAIR_RELAY_HOST) {
@@ -930,7 +981,11 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     $life = $timeout + 300
     $script:Pubs += Start-Publish $Self $PT (@('v=1', "name=$Self", "os=$MyOs", "host=$MyHost") + @(if ($fl) { "fl=$fl" }) + @(if ($peer) { "want=$peer" })) $life
     Set-State 'looking' @("self=$Self")
-    Out-Line "Pairing as $Self ($MyOs, $MyUser@$MyHost, $ips). Run 'agent-bridge pair' on the other machine now."
+    if ($script:UI) {
+        Out-Line ''; Out-Line "  $(Get-UiC 1 'agent-bridge pair')  $(Get-UiC 2 "$Self ($MyOs, $MyUser@$MyHost, $ips)")"
+        Write-UiLine detail "Run 'agent-bridge pair' on the other machine now."; Out-Line ''
+        Write-UiStep 1 now 'Looking for machines on the LAN'
+    } else { Out-Line "Pairing as $Self ($MyOs, $MyUser@$MyHost, $ips). Run 'agent-bridge pair' on the other machine now." }
 
     $since = $null
     while ($true) {
@@ -939,7 +994,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         if ($peer) { if ($cands -contains $peer) { break } }
         elseif ($cands.Count -eq 1) { if (-not $since) { $since = [DateTime]::UtcNow }; if (([DateTime]::UtcNow - $since).TotalSeconds -ge 3) { $peer = $cands[0]; break } }
         elseif ($cands.Count -gt 1) {
-            if (Test-Tty) { $peer = Read-Host "Machines pairing now: $($cands -join ' '). Pair with which one?"; if ($cands -notcontains $peer) { Stop-Failed "'$peer' isn't one of them" }; break }
+            if (Test-Tty) { Close-UiStep; $peer = Read-Host "$(Get-UiInd)Machines pairing now: $($cands -join ' '). Pair with which one?"; if ($cands -notcontains $peer) { Stop-Failed "'$peer' isn't one of them" }; break }
             Stop-Failed "more than one machine is pairing ($($cands -join ',')): run agent-bridge pair <name>"
         } else { $since = $null }
         Start-Sleep 1
@@ -947,7 +1002,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     if (-not (Test-Name $peer)) { Stop-Failed "the other machine's name isn't usable: '$peer'" }
     if ("$peer-".StartsWith("$Self-") -or "$Self-".StartsWith("$peer-")) { Stop-Failed "'$peer' and '$Self': one is the other's name and a dash; job folders could collide. Rename one (`"self`")" }
     foreach ($n in @(if ($Cfg.peers) { $Cfg.peers.Keys })) { if ($n -ne $peer -and ("$peer-".StartsWith("$n-") -or "$n-".StartsWith("$peer-"))) { Stop-Failed "'$peer' and '$n' (a peer already here): one is the other's name and a dash; job folders could collide" } }
-    Out-Line "Found $peer."
+    if ($script:UI) { Write-UiStep 1 done 'Looking for machines on the LAN'; Write-UiStep 2 done "Found $peer" } else { Out-Line "Found $peer." }
     Set-State 'found' @("peer=$peer")
 
     $kf = Get-KeyFile $peer
@@ -1023,12 +1078,19 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     $from = if ($network) { $network } elseif ($env:AGENT_BRIDGE_FLEET_NET) { $env:AGENT_BRIDGE_FLEET_NET } elseif ($fleetOk -and $Cfg.fleet -and $Cfg.fleet.network) { [string]$Cfg.fleet.network } else { [string]$t.ip }
     Set-State 'code' @("peer=$peer", "peer_os=$($t.os)", "peer_user=$($t.user)", "peer_host=$($t.host)", "peer_addresses=$($t.ip)",
         "peer_host_key=$(if ($t.hk -eq '-') { 'none (it only connects out)' } else { Get-Fp $t.hk })", "accept_from=$(if ($hk -eq '-') { '-' } else { $from })")
-    Out-Line ''; Out-Line "  Pairing $Self with $peer ($($t.os), $($t.user)@$($t.host), $($t.ip))"
-    if ($t.hk -ne '-') { Out-Line "  ${peer}'s host key: $(Get-Fp $t.hk)" }
-    if ($hk -ne '-') { Out-Line "  $peer will be let in here from: $from" }
+    if ($script:UI) {
+        Write-UiStep 3 now $(if ($fleetOk) { 'Check the fleet key' } else { 'Check the code' })
+        $bl = @("Pairing $Self $(Get-UiArrow) $peer", "$($t.os)$(Get-UiDot)$($t.user)@$($t.host)$(Get-UiDot)$($t.ip)") + @(if ($t.hk -ne '-') { "host key  $(Get-Fp $t.hk)" }) + @(if ($hk -ne '-') { "let in    $from" })
+        if (-not $fleetOk -and (Test-Tty)) { $bl += @('', "CODE   $(Format-Code $code)") }
+        Write-UiBox $bl
+    } else {
+        Out-Line ''; Out-Line "  Pairing $Self with $peer ($($t.os), $($t.user)@$($t.host), $($t.ip))"
+        if ($t.hk -ne '-') { Out-Line "  ${peer}'s host key: $(Get-Fp $t.hk)" }
+        if ($hk -ne '-') { Out-Line "  $peer will be let in here from: $from" }
+    }
     # The code goes only where the owner, not an agent, reads it: this console, or a desktop message
     if (-not $fleetOk) {
-        if (Test-Tty) { [Console]::Out.WriteLine("`n  CODE:  $(Format-Code $code)`n") }
+        if (Test-Tty) { if (-not $script:UI) { [Console]::Out.WriteLine("`n  CODE:  $(Format-Code $code)`n") } }
         else {
             Show-CodeWindow $peer (Format-Code $code) ([int]($deadline - [DateTime]::UtcNow).TotalSeconds)
             Out-Line "This machine's code isn't printed here (an agent could read it): it's in a window on this machine's desktop,"
@@ -1036,13 +1098,14 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         }
     }
     if ($fleetOk) {
-        Out-Line "Both machines hold fleet ${fl}'s key: no code needed."
+        if ($script:UI) { Write-UiStep 3 done "Both machines hold fleet ${fl}'s key: no code needed." } else { Out-Line "Both machines hold fleet ${fl}'s key: no code needed." }
         Write-FleetLog "pair $peer ($($t.os), $($t.user)@$($t.host), $($t.ip)): fleet key verified, letting it in from $from"
     } elseif (Test-Tty) {
-        $ans = Read-Host "Does $peer show the same code? [y/N]"
+        $ans = Read-Host "$(Get-UiInd)Does $peer show the same code? [y/N]"
         if ($ans -notin 'y', 'Y', 'yes', 'YES') { Stop-Failed 'not confirmed. Nothing was written' }
         $net = if ($hk -ne '-') { Get-WideNet $t.ip $from } else { '' }
-        if ($net -and (Read-Host "Let $peer in from $from only (Enter), or from all of $net, its network, if it moves between addresses there (w)?") -ceq 'w') { $from = $net; Out-Line "Letting $peer in from $from." }
+        if ($net -and (Read-Host "$(Get-UiInd)Let $peer in from $from only (Enter), or from all of $net, its network, if it moves between addresses there (w)?") -ceq 'w') { $from = $net; Write-UiLine detail "Letting $peer in from $from." }
+        if ($script:UI) { Out-Line ''; Write-UiStep 3 done 'The code matches' }
     } else {
         Out-Line "Waiting for the owner: agent-bridge pair --confirm (the owner types the code $peer shows)"
         $cf = Join-Path $StateDir 'confirm'
@@ -1068,21 +1131,27 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     }
 
     Set-State 'applying' @("peer=$peer")
+    Write-UiStep 4 now 'Applying, then testing the link'
     $script:Applied = $true
     $sshdLine = ''
     if ([string]$t.ck -cmatch '\AAAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}=*\z') { Set-Signer $peer ([string]$t.ck) }   # (its messages are signed with that key)
     if ($t.hk -ne '-') {
         Set-Pin $peer $t.hk; Set-ScBlock $peer $t.user $t.host
         Set-Config $peer $t.os $t.host $t.ip $(if ($hk -ne '-') { "bridge-$Self" } else { '' }) $ips
-        Out-Line "Pinned ${peer}'s host key as bridge-$peer, added 'Host bridge-$peer' to $ScFile, and $peer to $UserCfg."
+        Write-UiLine detail "Pinned ${peer}'s host key as bridge-$peer, added 'Host bridge-$peer' to $ScFile, and $peer to $UserCfg."
     }
-    if ($hk -ne '-') { $sshdLine = Grant-Peer $peer $t.ck $from; Out-Line "Let ${peer}'s key in from $from$(if ($script:MessagesOnly) { ", for messages only (it runs this machine's serve: no jobs, sync or run)" })."; Out-Line $sshdLine }
+    if ($hk -ne '-') {
+        if ($script:UI -and $IsWindows -and $env:AGENT_BRIDGE_UNATTENDED -ne '1' -and $env:AGENT_BRIDGE_PAIR_SSHD -ne 'skip') { Write-UiLine detail "Windows may ask for approval next (UAC): to let $peer in through the SSH server and firewall." }
+        $sshdLine = Grant-Peer $peer $t.ck $from
+        Write-UiLine detail "Let ${peer}'s key in from $from$(if ($script:MessagesOnly) { ", for messages only (it runs this machine's serve: no jobs, sync or run)" })."
+        Write-UiLine $(if ($sshdLine -like 'sshd: NOT updated*') { 'warn' } else { 'detail' }) $sshdLine
+    }
     $script:Pubs += Start-Publish "${Self}_ok" $PT @('v=1', "name=$Self", "to=$peer", "af=$(if ($hk -eq '-') { '-' } else { $from })") $life
     $script:OkAt = [DateTime]::UtcNow
     Set-State 'applied' @("peer=$peer", "sshd=$sshdLine")
     $sshdKeep = @(if ($sshdLine) { "sshd=$sshdLine" })   # still there in the final state, for pair --status
 
-    Out-Line $(if ($fleetOk) { "Waiting for $peer to finish..." } else { "Waiting for ${peer}'s owner to confirm there too..." })
+    Write-UiLine detail $(if ($fleetOk) { "Waiting for $peer to finish..." } else { "Waiting for ${peer}'s owner to confirm there too..." })
     # The other side sends "_ok" only after its own owner confirmed there and answered its sudo or UAC prompt: wait for it
     # as long as the pairing itself may take, and two minutes more for that prompt
     $until = $deadline.AddSeconds(120)
@@ -1090,13 +1159,14 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
         Assert-NotCancelled
         $ok = (Get-Seen $script:Watch)["${peer}_ok"]
         if ($ok -and $ok.Txt.to -eq $Self) { break }
-        if ([DateTime]::UtcNow -gt $until) { Set-State 'done' (@("peer=$peer", "link=unknown: $peer didn't confirm in time (agent-bridge $peer ping shows whether it did; else run pair again on both)") + $sshdKeep); Out-Line "$peer didn't confirm in time."; return }
+        if ([DateTime]::UtcNow -gt $until) { Set-State 'done' (@("peer=$peer", "link=unknown: $peer didn't confirm in time (agent-bridge $peer ping shows whether it did; else run pair again on both)") + $sshdKeep); Write-UiLine warn "$peer didn't confirm in time."; return }
         Start-Sleep 1
     }
+    if ($script:UI) { Write-UiStep 4 done "Applied here, and $peer confirmed there" }
     $af = [string]$ok.Txt.af
     if ($t.hk -ne '-' -and $af -and $af -ne '-' -and (Test-List { param($x) Test-Cidr $x } $af)) { Set-Config $peer $t.os $t.host $t.ip $(if ($hk -ne '-') { "bridge-$Self" } else { '' }) $af }
-    if ($t.hk -eq '-') { Set-State 'done' (@("peer=$peer", "link=$peer connects to this machine; this machine doesn't connect to it (it paired with --no-accept)") + $sshdKeep); Out-Line "Paired: $peer can now reach $Self."; return }
-    if ($env:AGENT_BRIDGE_PAIR_PING -eq 'skip') { Set-State 'done' (@("peer=$peer", 'link=not checked') + $sshdKeep); Out-Line "Paired with $peer."; return }
+    if ($t.hk -eq '-') { Set-State 'done' (@("peer=$peer", "link=$peer connects to this machine; this machine doesn't connect to it (it paired with --no-accept)") + $sshdKeep); Write-UiLine ok "Paired: $peer can now reach $Self."; return }
+    if ($env:AGENT_BRIDGE_PAIR_PING -eq 'skip') { Set-State 'done' (@("peer=$peer", 'link=not checked') + $sshdKeep); Write-UiLine ok "Paired with $peer."; return }
     $client = Join-Path $Root 'bin/agent-bridge.ps1'; $out = ''; $rc = 1
     for ($k = 0; $k -lt 12; $k++) {
         $env:AGENT_BRIDGE_DISCOVERY = 'off'
@@ -1109,13 +1179,13 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     $oneWay = $sshdLine -like 'sshd: NOT updated*'
     if ($rc -eq 0 -and $oneWay) {
         Set-State 'done' (@("peer=$peer", "link=one way: this machine reaches $peer, $peer can't reach this machine until its sshd lets it in", "ping=$last") + $sshdKeep)
-        Out-Line "Half paired: this machine reaches $peer ($last), but $peer can't reach this machine yet."
+        Write-UiLine err "Half paired: this machine reaches $peer ($last), but $peer can't reach this machine yet."
         $i = $sshdLine.IndexOf('The owner runs'); $fix = if ($i -ge 0) { $sshdLine.Substring($i) } else { $sshdLine }
-        Out-Line "To finish: $fix"
+        Write-UiLine detail "To finish: $fix"
         $script:ExitCode = 1
     }
-    elseif ($rc -eq 0) { Set-State 'done' (@("peer=$peer", 'link=up', "ping=$last") + $sshdKeep); Out-Line "Paired, and the link works: $last"; Out-Line "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)." }
-    else { Set-State 'done' (@("peer=$peer", "link=down: $last") + $sshdKeep); Out-Line "Paired, but $peer doesn't answer over SSH yet: $last"; Out-Line "Check on $peer that its SSH server lets this machine in (its pair output says), then: agent-bridge $peer doctor" }
+    elseif ($rc -eq 0) { Set-State 'done' (@("peer=$peer", 'link=up', "ping=$last") + $sshdKeep); Write-UiLine ok "Paired, and the link works: $last"; Write-UiLine detail "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)." }
+    else { Set-State 'done' (@("peer=$peer", "link=down: $last") + $sshdKeep); Write-UiLine warn "Paired, but $peer doesn't answer over SSH yet: $last"; Write-UiLine detail "Check on $peer that its SSH server lets this machine in (its pair output says), then: agent-bridge $peer doctor" }
 }
 
 # --- unpair ---
