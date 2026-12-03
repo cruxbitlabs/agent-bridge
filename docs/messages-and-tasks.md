@@ -172,6 +172,22 @@ The two machines' clocks needn't agree: each event is stamped after everything i
 task, so a cancel sent after seeing "done" can't undo it. Two events that cross on the way (a cancel and a done sent
 at the same moment) are ordered by the clocks; whichever comes first, both machines end with the same state.
 
+## An agent on demand
+
+A task doesn't need a session waiting for it. `agent-bridge task new "Port the loader" -d "Done means: tests pass." --run`
+(add `--needs xcode`, `--agent-cli codex`, `--branch B`, or name the peer) does it all:
+1. It picks the machine (as `pick` does, or the one you name) and syncs this branch (or `--branch`) to a job there.
+2. It gives the task to that job, and starts it in the background. The job runs that machine's own agent CLI headless
+   in the job's worktree: `claude -p`, or `codex exec`, with the task as its prompt on stdin.
+3. The job reports to the task (started, done or failed with its exit code). `task wait <task>`, then
+   `agent-bridge <peer> fetch <job>` brings its commits back.
+
+The agent runs in its normal permission mode, never bypassing it: what would need a person's approval is refused,
+as nobody is there to give it. It is stopped after two hours (`--timeout` on `job` changes that). Over a full link
+only: a safe link's sandbox has no network for the model's API, and a messages-only link runs no jobs. A machine
+without that CLI fails the task with exit 127. By hand: `agent-bridge <peer> job <name> --agent-cli claude
+("<prompt>" | - | --body-file <file>) [--task T] [--bg]`.
+
 ## The project log
 
 What one agent decided or found shouldn't have to be told again to every other session on the project.

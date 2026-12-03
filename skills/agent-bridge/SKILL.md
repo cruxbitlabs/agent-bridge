@@ -186,6 +186,9 @@ EOF
 - **A paused thread is a hint to stop.** A `paused thread=...` line means you and another agent have sent each other
   many messages with no prompt from the owner. Don't work around it (a new thread, `--machine`): finish what you can
   and tell the owner. It resumes by itself at the owner's next prompt.
+- **Nobody there? Start an agent.** `agent-bridge task new "<title>" -d "<what done means>" --run [--needs X]` picks a
+  machine, syncs this branch, and runs its own `claude -p` (or `--agent-cli codex`) on the task in a job; `task wait`,
+  then `fetch <job>` for its commits. It can't approve anything: give it work that needs no one's OK.
 - **A pool task is for whoever takes it first.** When the digest or a monitor line shows `open in the pool`, and
   the work fits what you're doing, `agent-bridge task claim <task>`; start only once `assigned` names you. Keep sending
   progress: an assignee that goes quiet for the lease loses the task back to the pool.

@@ -112,6 +112,11 @@
 #   task new ... --pool --needs xcode,gpu     offered only to peers that have those (their last ping, status or pick)
 #   pick --has xcode,gpu                      only peers that have those: cargo go node dotnet docker python xcode
 #                                             nvidia metal (gpu: nvidia or metal), as each peer's own probe says
+#   task new "<title>" --run [--agent-cli claude|codex] [--needs X]   an agent on demand: the task goes to the
+#                                             machine pick chooses (or the one named), and a background job there runs
+#                                             that agent CLI headless on it (claude -p, codex exec; never bypassing its
+#                                             permission prompts); the job reports to the task. Full links only
+#   job <name> --agent-cli claude|codex ["<prompt>" | -] [--task T] [--timeout S] [--bg]   the same, by hand
 #   task claim <task>                         claim a pool task (it is yours once its creator's machine says so)
 #   task progress <task> <0-100> ["<text>"]; task reassign <task> --to <session>
 #                                             only the assignee's machine moves the work along; only the creator's
@@ -1279,7 +1284,15 @@ exchange_once() {
   # (the files the peer's sessions edited lately, for overlap warnings: asked only over a full link, for a project)
   local edits=(); [ -n "${p_link:-}" ] || [ -n "$machine" ] || edits=(AB_EDITS 1)
   peer_op $(( 60 + w )) exchange AB_INCOMING "$(printf '%s' "$incoming" | b64)" AB_WAIT "$w" AB_MSG_DEFS "$MSG_DEFS" ${edits[@]+"${edits[@]}"} > "$tmpd/ex.out" || return $?
-  strip_cr "$tmpd/ex.out"
+  ex_take "$tmpd/ex.out"
+}
+# ex_take <file>: an exchange's answer from the peer, taken into this mailbox: acknowledgements, refusals, its messages
+# (checked, signed, within the rate), its sessions and what they edited, its version; then the confirm. Also for the
+# answer a hold brought for this mailbox (watch, one long poll per peer: D1).
+ex_take() {
+  local f id line got="" bad="" t waits="" sig="" pv=old edits_got=""
+  EX_GOT=""; EX_REFUSED=""; EX_NOREPO=""; EX_LIVE=""
+  strip_cr "$1"
   while IFS= read -r line; do
     case "$line" in
       NOREPO) EX_NOREPO=1 ;;
@@ -1311,7 +1324,7 @@ exchange_once() {
         fi
         got+=" $id" ;;
     esac
-  done < "$tmpd/ex.out"
+  done < "$1"
   EX_GOT="$got"
   keep_peer_ver "$peer" "$pv"
   if [ -n "$EX_LIVE" ] && [ -z "${p_link:-}" ] && [ -z "$machine" ]; then   # (what it listed, or nothing now: for every watch here)
@@ -1976,7 +1989,7 @@ POS=()
 opt_cs=(); opt_presets=(); opt_expect=(); opt_f=""; opt_fail_fast=""; opt_step=""; opt_bg=""; opt_n=40; opt_follow=""
 opt_held=""; opt_release=""; opt_prune=""; opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
 opt_branch=""; opt_json=""; opt_unread=""; opt_to=""; opt_pull=""; opt_once=""; opt_new=""; opt_interval=15; opt_all=""; opt_save=""
-opt_body_file=""; opt_priority=""; opt_due=""; opt_expires=""; opt_op=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""; opt_pool=""; opt_lease=""; opt_has=""
+opt_body_file=""; opt_priority=""; opt_due=""; opt_expires=""; opt_op=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""; opt_pool=""; opt_lease=""; opt_has=""; opt_agent_cli=""; opt_run=""
 opt_state=""; opt_details=""; opt_mine=""; opt_theirs=""; opt_os=""; opt_need_ram=""; opt_need_disk=""; opt_allow_battery=""; opt_agent=""
 opt_set=""; opt_clear=""; opt_dry_run=""; opt_quick=""; opt_quiet=""; opt_events=""; opt_since=0; opt_stale=7; opt_value=""; opt_lcov=""; opt_max_drop=2
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
@@ -2041,6 +2054,8 @@ while (( $# )); do
     --new) opt_new=1; shift ;;
     --all) opt_all=1; shift ;;
     --pool) opt_pool=1; shift ;;
+    --run) opt_run=1; shift ;;
+    --agent-cli) need "$@"; opt_agent_cli="$2"; shift 2 ;;
     --has|--needs) need "$@"; opt_has="$2"; shift 2; [[ $opt_has =~ ^[a-z,-]{1,200}$ ]] || die "--has and --needs take names like xcode,gpu" ;;
     --lease) need "$@"; opt_lease="$2"; shift 2 ;;
     --clear) opt_clear=1; shift ;;
@@ -2607,6 +2622,26 @@ case "$cmd" in
 
   job)
     pick_peer; check_name "$name"; check_expect
+    if [ -n "$opt_agent_cli" ]; then   # (an agent on demand: that CLI, headless, in the job worktree; E3)
+      case $opt_agent_cli in claude|codex) ;; *) die "--agent-cli is claude or codex" ;; esac
+      [ -z "${p_link:-}" ] || die "an agent runs only over a full link ($peer's is \"$p_link\")"
+      ! peer_lacks "$peer" run || die "$(lacks_note "$peer" run 'an agent job')"
+      [ -z "$opt_op$opt_f" ] && (( ${#opt_cs[@]} + ${#opt_presets[@]} == 0 )) || die "a job is an agent or commands, not both"
+      prompt="$(msg_text "${POS[1]:-}")" || exit $?
+      [ -n "$prompt" ] || die "job <name> --agent-cli claude|codex (\"<prompt>\" | - | --body-file <file>)"
+      (( ${#prompt} <= 65536 )) || die "the prompt is over 64 KB"
+      if (( 10#${opt_timeout:-0} > 0 )); then (( 10#$opt_timeout >= 60 && 10#$opt_timeout <= 86400 )) || die "--timeout for an agent is 60 to 86400 seconds"; fi
+      if [ -n "$opt_task" ]; then
+        init_bridge; ingest; opt_task="$(task_resolve "$opt_task")"
+        ts="$(task_state "$opt_task")"; ta="$("$jq" -r .assignee <<< "$ts")"; task_floor="$(task_newest "$ts")"
+        [ "${ta%%/*}" = "$peer" ] || die "task $opt_task is assigned to ${ta%%/*}, not $peer: its events would be rejected"
+      fi
+      args=(AB_AGENT "$opt_agent_cli" AB_AGENT_PROMPT "$(printf '%s' "$prompt" | b64)" AB_AGENT_TIMEOUT "$( (( 10#${opt_timeout:-0} > 0 )) && echo "$opt_timeout" || echo 7200)"
+        AB_OPNAME "" AB_REPLY_TO "$opt_reply_to" AB_FAIL_FAST 0 AB_BG "${opt_bg:-0}" AB_TASK "$opt_task" AB_TASK_FLOOR "${task_floor:-0}" AB_EXPECT_B64 "$(printf '\n' | b64)")
+      while IFS= read -r l; do args+=("$l"); done < <(job_files)   # (the runner's own files, as for any job)
+      if [ -n "$opt_bg" ]; then peer_op 120 job_start "${args[@]}"; else peer_op 0 job_start "${args[@]}"; fi
+      exit $?
+    fi
     if [ -n "$opt_op" ]; then code="# step: $opt_op"   # (the repo's own build or test command, found there)
     else code="$(user_code)" || die "job <name> [--bg] [--fail-fast] [--preset P] -c '<command>' [-c ...] | -f <file> | --op build|test"; fi
     files=(); while IFS= read -r l; do files+=("$l"); done < <(job_files)
@@ -3031,7 +3066,33 @@ case "$cmd" in
       echo $(( $(date +%s) - (10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$sec) ))
     }
     my_start="$(proc_start $$)" || my_start=0
-    lock_of() { echo "$mail/.poll-$1.lock"; }
+    # One long poll per peer for every mailbox here (D1): with a peer that has hold (0.13) over a full link, the lock is
+    # the machine's (polls/<peer>.lock in the state folder), and its holder asks for every mailbox whose watch is
+    # registered (polls/<peer>/<key>.box: "<its clone there, or ->\t<the mailbox here>\t<edits 0|1>", touched each
+    # minute, dropped after two). The holder leaves each mailbox's part of the answer in it (.held-<peer>-*), and the
+    # watch of that mailbox takes it in, as an exchange's answer. Anything to hand over still goes by an exchange.
+    d1_root="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/polls"
+    D1_MAP=""   # "<peer> <repo there or -> <edits>" for each peer the long poll is shared with
+    d1_refresh() {
+      local p l v r
+      D1_MAP=""; (( poll_wait > 0 )) || return 0
+      while read -r p l r; do
+        [ -n "$p" ] && [ "$l" = - ] || continue   # (a full link: none of messages or safe)
+        v="$(peer_ver "$p")"; ver_ok "$v" && ! ver_lt "$v" 0.13.0 || continue
+        if [ -n "$machine" ]; then r=-; elif [ -z "$r" ]; then continue; fi
+        D1_MAP+="$p $r $( [ -n "$machine" ] && echo 0 || echo 1)"$'\n'
+      done < <("$jq" -r --arg proj "$project" '.peers // {} | to_entries[] | "\(.key) \(.value.link // "" | if . == "" then "-" else "x" end) \((.value.repos[$proj] // .value.repo // "") | gsub("\\{project\\}"; $proj) | gsub(" "; "%20"))"' <<< "$CFG" 2>/dev/null)
+    }
+    d1_of() { case $'\n'"$D1_MAP" in *$'\n'"$1 "*) return 0 ;; esac; return 1; }
+    box_key="$(printf '%s' "$mail" | cksum | cut -d' ' -f1)"
+    d1_reg() { # <peer>: this mailbox in that peer's long poll (made: the holder starts again with it; else touched)
+      local d="$d1_root/$1" f r e
+      f="$d/$box_key.box"
+      if [ -f "$f" ]; then touch "$f"; return 0; fi
+      read -r _ r e <<< "$(printf '%s' "$D1_MAP" | grep "^$1 " | head -1)"
+      mkdir -p "$d" && printf '%s\t%s\t%s\n' "${r//%20/ }" "$mail" "${e:-0}" > "$f.tmp-$$" && mv -f "$f.tmp-$$" "$f"
+    }
+    lock_of() { if d1_of "$1"; then echo "$d1_root/$1.lock"; else echo "$mail/.poll-$1.lock"; fi; }
     lock_field() { sed -n "s/.*$1=\([0-9]*\).*/\1/p" "$2" 2>/dev/null | head -1; }
     poll_lock() { # <peer>: 0 when this watch holds the long poll with that peer (already, or from now)
       local f pid st dl ps now
@@ -3051,7 +3112,7 @@ case "$cmd" in
       [ "$(lock_field pid "$f")" = $$ ] || return 0
       printf 'pid=%s start=%s deadline=%s\n' $$ "$my_start" $(( $(date +%s) + poll_wait + 20 )) > "$f.tmp-$$" && mv -f "$f.tmp-$$" "$f"
     }
-    poll_unlock() { local f; for f in "$mail"/.poll-*.lock; do [ "$(lock_field pid "$f")" != $$ ] || rm -f "$f"; done; }
+    poll_unlock() { local f; for f in "$mail"/.poll-*.lock "$d1_root"/*.lock; do [ "$(lock_field pid "$f")" != $$ ] || rm -f "$f"; done; rm -f "$d1_root"/*/"$box_key.box"; }
     poll_stop() { local f; for f in "$polls"/*.pid; do pkill -P "$(cat "$f")" 2>/dev/null || true; kill "$(cat "$f")" 2>/dev/null || true; done; poll_unlock; }
     trap 'poll_stop; cleanup' EXIT
     poll_start() { # <peer>: one exchange with it, in the background; then <peer>.next says when to start the next one
@@ -3225,8 +3286,26 @@ case "$cmd" in
           echo "$id"; say "$id is in the pool for:$pp (the first claim gets it; a watch here gives it out)"
           exit $rc
         fi
-        [ "$peer" != auto ] || opt_agent=1   # an agent must be there to take it: prefer peers where one is at work
+        if [ -n "$opt_run" ]; then   # (an agent on demand: no session needed there; E3)
+          [ -z "$opt_pool" ] || die "--run gives the task to one machine (pick chooses it): drop --pool"
+          [ -z "$opt_after" ] || die "--run starts the agent at once: a task that waits for others can't have it yet"
+          opt_agent_cli="${opt_agent_cli:-claude}"; case $opt_agent_cli in claude|codex) ;; *) die "--agent-cli is claude or codex" ;; esac
+        else [ "$peer" != auto ] || opt_agent=1; fi   # (else an agent must be there to take it: prefer peers where one is at work)
         pick_peer; prepare_extras
+        if [ -n "$opt_run" ]; then
+          [ -z "${p_link:-}" ] || die "an agent runs only over a full link ($peer's is \"$p_link\")"
+          ! peer_lacks "$peer" run || die "$(lacks_note "$peer" run 'an agent job')"
+          if [ -n "$opt_has" ]; then
+            cps="$(peer_caps "$peer")" || cps=""
+            [ -n "$cps" ] || { ping_line > /dev/null 2>&1 || true; cps="$(peer_caps "$peer")" || cps=""; }
+            miss="$(caps_lacks "${cps:-}" "$opt_has")"; [ -z "$miss" ] || die "$peer lacks $miss$( [ -n "$cps" ] || echo " (it hasn't said what it has)")"
+          fi
+          opt_to="job-r$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"   # (the job's session: its events come from <peer>/job-<name>)
+          # (its worktree first: this branch, or --branch, synced to the job)
+          rb="${opt_branch:-$(git -C "$here" symbolic-ref --short -q HEAD 2>/dev/null || true)}"; [ -n "$rb" ] || die "--run needs a branch for the agent to work on: check one out, or give --branch"
+          opt_branch="$rb"
+          AGENT_BRIDGE_SESSION="$session" "$src" "$peer" sync "${opt_to#job-}" "$rb" < /dev/null > "$tmpd/sync.out" 2>&1 || die "couldn't sync $rb to $peer for the agent: $(grep -v '^$' "$tmpd/sync.out" | tail -1)"
+        fi
         to="${opt_to:-any}"; [[ $to =~ ^(@[A-Za-z0-9._-]{1,40}|[A-Za-z0-9._/-]+)$ ]] || die "a session name is letters, digits and . _ / - (or @<role>): '$to'"
         [ "${to:0:1}" != @ ] || ! peer_lacks "$peer" role || die "$(lacks_note "$peer" role 'a task for a role')"
         for x in ${opt_parent:+"$opt_parent"} $(printf '%s' "$opt_after" | tr ',' ' '); do [[ $x =~ ^[A-Za-z0-9-]+$ ]] || die "not a task id: '$x'"; done
@@ -3243,6 +3322,12 @@ case "$cmd" in
         rc=0
         MSG_ID="$id" MSG_TASK="$id" MSG_THREAD="$id" MSG_DATA="$data" MSG_LOCAL_COPY=1 MSG_SUBJECT="[task] $arg" MSG_WAIT="$pend" \
           post_msg_rc task "$peer/$to" "${opt_details:-$arg}" "" > /dev/null || rc=$?
+        if [ -n "$opt_run" ] && (( rc == 0 )); then   # the agent, in a background job that reports to the task
+          printf '%s\n\n%s\n\n(This is task %s, from %s/%s through agent-bridge. Work in this folder; commit what you change on this branch. Your progress and result are reported to the task by the job.)\n' \
+            "$arg" "${opt_details:-}" "$id" "$self" "$session" > "$tmpd/prompt.txt"
+          AGENT_BRIDGE_SESSION="$session" "$src" "$peer" job "${to#job-}" --agent-cli "$opt_agent_cli" --task "$id" --bg --body-file "$tmpd/prompt.txt" < /dev/null || rc=$?
+          (( rc != 0 )) || say "$id: $opt_agent_cli works on it on $peer (job ${to#job-}); agent-bridge task wait $id, then agent-bridge $peer fetch ${to#job-} for its commits"
+        elif [ -n "$opt_run" ]; then say "$id: the task is queued for $peer, so its agent didn't start: run it once $peer answers (agent-bridge $peer job ${to#job-} --agent-cli $opt_agent_cli --task $id --bg -)"; fi
         echo "$id"
         exit $rc ;;
       accept|decline|start|block|done|fail|cancel|note|progress|reassign|claim)

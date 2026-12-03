@@ -1596,6 +1596,39 @@ art_flow() { # <label> <client a: sh|ps>
   expect_out "$L: an older peer: what to update" "needs 0.13.0 there" A beta msg any "old" --attach big.bin
 }
 if [ -z "$win" ]; then art_flow art-bash sh; [ -z "$have_pwsh" ] || art_flow art-pwsh ps; fi
+# An agent on demand (0.13): task new --run gives the task to a job that runs this machine's agent CLI headless (here a
+# stand-in on the login shell's PATH); the job reports to the task; a CLI that isn't there fails it with 127
+echo "== 9i. an agent on demand"
+run_flow() { # <label> <client a: sh|ps>
+  local L=$1 D="$T/rn-$1" C ha id st jn x
+  if [ "$2" = ps ]; then C=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else C=("$AB"); fi
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+  ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main ); git clone -q -b main "$D/o.git" "$D/peer" 2>/dev/null
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/peer"}}}' "$os" "$D" > "$D/a.json"
+  mkdir -p "$D/data/agent-bridge/current/.claude-plugin" "$D/state" "$D/bin" "$D/home"
+  printf '{\n  "version": "%s"\n}\n' "$v_plugin" > "$D/data/agent-bridge/current/.claude-plugin/plugin.json"
+  printf '#!/bin/sh\ncat > agent-did.txt\necho "stand-in agent: done"\n' > "$D/bin/claude"; chmod +x "$D/bin/claude"
+  printf 'export PATH="%s/bin:$PATH"\n' "$D" > "$D/home/.bash_profile"
+  A() { ( cd "$D/here" && export HOME="$D/home" SHELL=/bin/bash XDG_DATA_HOME="$D/data" XDG_STATE_HOME="$D/state" AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead && "${C[@]}" "$@" < /dev/null ) 2>&1; }
+  ha="$D/here/.git/agent-bridge-mail"
+  A beta exchange > /dev/null
+  id="$(A beta task new "Write the notes" -d "Put them in NOTES.md." --run | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"
+  st="$(A task show "$id" --json)"; jn="$(jq -r '.assignee | split("/")[1] // ""' <<< "$st" 2>/dev/null)"
+  case $jn in job-r*) ok "$L: --run gives the task to a job there ($jn)" ;; *) bad "$L: --run: no job assignee ($jn)"; printf '%s\n' "$st" | head -3 ;; esac
+  A beta wait "${jn#job-}" --timeout 120 > /dev/null
+  A beta exchange > /dev/null
+  expect_out "$L: the agent's job finishes the task" '"done"' A task show "$id" --json
+  x="$(find "$D" -name agent-did.txt -print -quit 2>/dev/null)"
+  if [ -n "$x" ] && grep -q "Write the notes" "$x" && grep -q "Put them in NOTES.md" "$x"; then ok "$L: the agent got the task as its prompt, on stdin"
+  else bad "$L: the stand-in agent didn't get the prompt ($x)"; fi
+  id="$(A beta task new "Lint it" --run --agent-cli codex | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"
+  jn="$(A task show "$id" --json | jq -r '.assignee | split("/")[1] // ""' 2>/dev/null)"
+  A beta wait "${jn#job-}" --timeout 120 > /dev/null; A beta exchange > /dev/null
+  expect_out "$L: a CLI that isn't there fails the task with 127" '"exit": 127' A task show "$id" --json
+  printf '0.12.0\n' > "$ha/.ver-beta"
+  expect_out "$L: an older peer: what to update" "needs 0.13.0 there" A beta task new "x" --run
+}
+if [ -z "$win" ]; then run_flow run-bash sh; [ -z "$have_pwsh" ] || run_flow run-pwsh ps; fi
 
 echo "== 10. monitoring and delegation"
 deleg_flow() { # <label> <client: sh|ps>

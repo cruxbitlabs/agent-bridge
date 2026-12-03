@@ -2223,15 +2223,15 @@ $Opt = @{ c = @(); preset = @(); expect = @(); f = $null; failfast = $false; ste
     to = ''; pull = $false; once = $false; new = $false; interval = 15; all = $false; set = $null; clear = $false; dryrun = $false; staledays = 7
     value = ''; lcov = ''; maxdrop = '2'; peer = ''; save = ''; priority = ''; due = ''; data = ''; attach = @(); thread = ''; bodyfile = ''; out = ''; task = ''
     exit = ''; parent = ''; after = ''; state = ''; details = ''; mine = $false; theirs = $false; os = ''; needram = '0'; needdisk = '0'
-    allowbattery = $false; agent = $false; events = $false; since = '0'; pool = $false; lease = ''; has = '' }
+    allowbattery = $false; agent = $false; events = $false; since = '0'; pool = $false; lease = ''; has = ''; agentcli = ''; run = $false }
 $Pos = @()
 $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' = 'step'; '-f' = 'f'; '-n' = 'n'; '--timeout' = 'timeout'; '--kind' = 'kind'
     '--subject' = 'subject'; '--reply-to' = 'replyto'; '--job' = 'job'; '--branch' = 'branch'; '--to' = 'to'; '--interval' = 'interval'; '--set' = 'set'
     '--stale-days' = 'staledays'; '--value' = 'value'; '--lcov' = 'lcov'; '--max-drop' = 'maxdrop'; '--peer' = 'peer'; '--save' = 'save'
     '--priority' = 'priority'; '--due' = 'due'; '--expires' = 'expires'; '--op' = 'op'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--body-file' = 'bodyfile'; '--prune' = 'prune'; '--out' = 'out'; '--task' = 'task'
     '--exit' = 'exit'; '--parent' = 'parent'; '--after' = 'after'; '--state' = 'state'; '-d' = 'details'; '--details' = 'details'
-    '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since'; '--lease' = 'lease'; '--has' = 'has'; '--needs' = 'has' }
-$flags = @{ '--pool' = 'pool'; '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
+    '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since'; '--lease' = 'lease'; '--has' = 'has'; '--needs' = 'has'; '--agent-cli' = 'agentcli' }
+$flags = @{ '--pool' = 'pool'; '--run' = 'run'; '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
     '--machine' = 'machine'; '--unread' = 'unread'; '--held' = 'held'; '--release' = 'release'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun'; '--quick' = 'quick'; '--events' = 'events'; '--quiet' = 'quiet' }
 $rc = 0
 try {
@@ -2702,6 +2702,28 @@ try {
         }
         'job' {
             Select-Peer; Test-JobName $Name; Assert-Expect
+            if ($Opt.agentcli) {   # (an agent on demand: the bash client's job --agent-cli, read it)
+                if ($Opt.agentcli -cnotin 'claude', 'codex') { Stop-Usage '--agent-cli is claude or codex' }
+                if ($P.Link) { Stop-Usage "an agent runs only over a full link ($Peer's is `"$($P.Link)`")" }
+                if (Test-PeerLacks $Peer 'run') { Stop-Usage (Get-LacksNote $Peer 'run' 'an agent job') }
+                if ($Opt.op -or $Opt.f -or @($Opt.c).Count -or @($Opt.preset).Count) { Stop-Usage 'a job is an agent or commands, not both' }
+                $prompt = Get-MsgText $(if ($Pos.Count -gt 1) { [string]$Pos[1] } else { '' })
+                if (-not $prompt) { Stop-Usage 'job <name> --agent-cli claude|codex ("<prompt>" | - | --body-file <file>)' }
+                if ($prompt.Length -gt 65536) { Stop-Usage 'the prompt is over 64 KB' }
+                if ($Opt.timeout -gt 0 -and ($Opt.timeout -lt 60 -or $Opt.timeout -gt 86400)) { Stop-Usage '--timeout for an agent is 60 to 86400 seconds' }
+                $floor = '0'
+                if ($Opt.task) {
+                    Initialize-LocalBridge; Import-Received; $Opt.task = Resolve-Task $Opt.task
+                    $ta = ([string](Get-TaskState $Opt.task).assignee -split '/')[0]
+                    if ($ta -ne $Peer) { Stop-Usage "task $($Opt.task) is assigned to $ta, not ${Peer}: its events would be rejected" }
+                    $floor = [string](Get-TaskNewest (Get-TaskState $Opt.task))
+                }
+                $vars = [ordered]@{ AB_AGENT = $Opt.agentcli; AB_AGENT_PROMPT = (B64 $prompt); AB_AGENT_TIMEOUT = $(if ($Opt.timeout -gt 0) { [string]$Opt.timeout } else { '7200' })
+                    AB_OPNAME = ''; AB_REPLY_TO = $Opt.replyto; AB_FAIL_FAST = '0'; AB_BG = $(if ($Opt.bg) { '1' } else { '0' }); AB_TASK = $Opt.task; AB_TASK_FLOOR = $floor; AB_EXPECT_B64 = (B64 "`n") }
+                $jf = Get-JobFiles; foreach ($k in $jf.Keys) { $vars[$k] = $jf[$k] }   # (the runner's own files, as for any job)
+                $rc = (Invoke-PeerOp job_start $vars $(if ($Opt.bg) { 120 } else { 0 })).Code
+                break
+            }
             if ($Opt.op -and $Opt.op -cnotin 'build', 'test') { Stop-Usage '--op is build or test' }
             $code = if ($Opt.op) { "# step: $($Opt.op)" } else { Get-UserCode }   # (--op: the repo's own build or test command, found there)
             if ($null -eq $code) { Stop-Usage "job <name> [--bg] [--fail-fast] [--preset P] -c '<command>' [-c ...] | -f <file> | --op build|test" }
@@ -3198,6 +3220,7 @@ try {
             switch ($sub) {
                 'new' {
                     if (-not $arg) { Stop-Usage 'task new "<title>" [--to <session>] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B] [--priority P] [--due ISO]' }
+                    if ($Opt.pool -and $Opt.run) { Stop-Usage '--run gives the task to one machine (pick chooses it): drop --pool' }
                     if ($Opt.pool) {   # offered to every peer that can take a pool task: the first claim gets it
                         if ($Opt.after) { Stop-Usage "a pool task can't wait for others yet: give it once they are done" }
                         $to = if ($Opt.to) { $Opt.to } else { 'any' }; if ($to -cnotmatch '\A(@[A-Za-z0-9._-]{1,40}|[A-Za-z0-9._/-]+)\z') { Stop-Usage "a session name is letters, digits and . _ / - (or @<role>): '$to'" }
@@ -3228,8 +3251,26 @@ try {
                         $id; Say "$id is in the pool for: $($pp -join ' ') (the first claim gets it; a watch here gives it out)"
                         break
                     }
-                    if ($Peer -eq 'auto') { $Opt.agent = $true }   # an agent must be there to take it: prefer peers where one is at work
+                    if ($Opt.run) {   # (an agent on demand: no session needed there; E3)
+                        if ($Opt.after) { Stop-Usage "--run starts the agent at once: a task that waits for others can't have it yet" }
+                        if (-not $Opt.agentcli) { $Opt.agentcli = 'claude' }; if ($Opt.agentcli -cnotin 'claude', 'codex') { Stop-Usage '--agent-cli is claude or codex' }
+                    } elseif ($Peer -eq 'auto') { $Opt.agent = $true }   # (else an agent must be there to take it: prefer peers where one is at work)
                     Select-Peer; Initialize-Extras
+                    if ($Opt.run) {
+                        if ($P.Link) { Stop-Usage "an agent runs only over a full link ($Peer's is `"$($P.Link)`")" }
+                        if (Test-PeerLacks $Peer 'run') { Stop-Usage (Get-LacksNote $Peer 'run' 'an agent job') }
+                        if ($Opt.has) {
+                            $cps = Get-PeerCaps $Peer; if (-not $cps) { try { [void](Get-PingLine) } catch { }; $cps = Get-PeerCaps $Peer }
+                            $miss = Get-CapsLacks ([string]$cps) $Opt.has; if ($miss) { Stop-Usage "$Peer lacks $miss$(if (-not $cps) { " (it hasn't said what it has)" })" }
+                        }
+                        $Opt.to = 'job-r' + [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(3)).ToLowerInvariant()   # (the job's session: its events come from <peer>/job-<name>)
+                        # (its worktree first: this branch, or --branch, synced to the job)
+                        $rb = if ($Opt.branch) { [string]$Opt.branch } else { "$(git -C $Here symbolic-ref --short -q HEAD 2>$null)".Trim() }
+                        if (-not $rb) { Stop-Usage '--run needs a branch for the agent to work on: check one out, or give --branch' }
+                        $Opt.branch = $rb; $env:AGENT_BRIDGE_SESSION = $Session
+                        $so = @(& (Get-Process -Id $PID).Path -NoProfile -File $PSCommandPath $Peer sync $Opt.to.Substring(4) $rb 2>&1)
+                        if ($LASTEXITCODE) { Stop-Usage "couldn't sync $rb to $Peer for the agent: $(@($so | ForEach-Object { "$_" } | Where-Object { $_.Trim() })[-1])" }
+                    }
                     $to = if ($Opt.to) { $Opt.to } else { 'any' }; if ($to -cnotmatch '\A(@[A-Za-z0-9._-]{1,40}|[A-Za-z0-9._/-]+)\z') { Stop-Usage "a session name is letters, digits and . _ / - (or @<role>): '$to'" }
                     if ($to.StartsWith('@') -and (Test-PeerLacks $Peer 'role')) { Stop-Usage (Get-LacksNote $Peer 'role' 'a task for a role') }
                     $after = @($Opt.after -split ',' | Where-Object { $_ })
@@ -3243,7 +3284,16 @@ try {
                     if ($Opt.parent) { $data.parent = $Opt.parent }; if ($Opt.job) { $data.job = $Opt.job }; if ($Opt.branch) { $data.branch = $Opt.branch }
                     $id = New-MsgId
                     $out = @(Send-Msg 'task' "$Peer/$to" $(if ($Opt.details) { $Opt.details } else { $arg }) '' @{ Id = $id; Task = $id; Thread = $id; Data = $data; LocalCopy = $true; Subject = "[task] $arg"; Wait = ($pend -join ',') })
-                    $id; $rc = $out[-1]
+                    $rc = $out[-1]
+                    if ($Opt.run -and -not $rc) {   # the agent, in a background job that reports to the task
+                        $pf = Join-Path $Tmp 'prompt.txt'
+                        [IO.File]::WriteAllText($pf, "$arg`n`n$($Opt.details)`n`n(This is task $id, from $Self/$Session through agent-bridge. Work in this folder; commit what you change on this branch. Your progress and result are reported to the task by the job.)`n")
+                        $env:AGENT_BRIDGE_SESSION = $Session
+                        & (Get-Process -Id $PID).Path -NoProfile -File $PSCommandPath $Peer job $to.Substring(4) --agent-cli $Opt.agentcli --task $id --bg --body-file $pf
+                        $rc = $LASTEXITCODE
+                        if (-not $rc) { Say "${id}: $($Opt.agentcli) works on it on $Peer (job $($to.Substring(4))); agent-bridge task wait $id, then agent-bridge $Peer fetch $($to.Substring(4)) for its commits" }
+                    } elseif ($Opt.run) { Say "${id}: the task is queued for $Peer, so its agent didn't start: run it once $Peer answers (agent-bridge $Peer job $($to.Substring(4)) --agent-cli $($Opt.agentcli) --task $id --bg -)" }
+                    $id
                 }
                 { $_ -in 'accept', 'decline', 'start', 'block', 'done', 'fail', 'cancel', 'note', 'progress', 'reassign', 'claim' } {
                     if (-not $arg) { Stop-Usage "task $sub <task> [`"<text>`"]" }

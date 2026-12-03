@@ -35,6 +35,7 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | Command | What it does |
 |---|---|
 | `sync <job> [<ref>] [--force]` | Send `<ref>` (default HEAD) to the job's worktree on the peer, as a bundle of only what it lacks. Refuses to drop commits there you haven't fetched. |
+| `job <job> --agent-cli claude\|codex ("<prompt>" \| - \| --body-file <file>) [--task T] [--timeout S] [--bg]` | An agent on demand: that machine's own agent CLI, headless, in the job's worktree (never bypassing its permission prompts). Full links only. `task new ... --run` syncs, makes the task and starts it in one step. |
 | `job <job> [--bg] [--fail-fast] [--preset P]… [-c '<cmd>']… \| -f <file> [--expect <path>]… [--task T]` | Run steps in the job's worktree ([Jobs](jobs.md#running-job)). |
 | `wait <job> [--timeout S]` | Wait for it; print each step's result; return its exit code. |
 | `logs <job> [-n N] [--follow] [--step NN]` | The job's log, or one step's. |
