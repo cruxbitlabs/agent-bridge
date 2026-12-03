@@ -188,6 +188,11 @@ only: a safe link's sandbox has no network for the model's API, and a messages-o
 without that CLI fails the task with exit 127. By hand: `agent-bridge <peer> job <name> --agent-cli claude
 ("<prompt>" | - | --body-file <file>) [--task T] [--bg]`.
 
+The CLI there needs a login that works without anyone at the screen. On a Mac, Claude Code keeps its login in the
+Keychain, which a job started over SSH can't open, so it answers "Not logged in". Run `claude setup-token` there once
+(or set `ANTHROPIC_API_KEY` in that machine's environment). Codex is the same: log it in there for non-interactive
+use, or give it an API key.
+
 ## The project log
 
 What one agent decided or found shouldn't have to be told again to every other session on the project.
