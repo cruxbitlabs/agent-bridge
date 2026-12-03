@@ -65,6 +65,8 @@ match_blocks() {
     printf 'Match User %s Address %s\n' "$u" "$(printf '%s\n' $allow | sed -n "s/^$u@//p" | paste -sd, -)"
     printf '  PasswordAuthentication no\n  KbdInteractiveAuthentication no\n  PermitEmptyPasswords no\n  PubkeyAuthentication yes\n'
     printf '  DisableForwarding yes\n  PermitTunnel no\n  MaxAuthTries 3\n'
+    # (a client that went away, or a machine that slept, is noticed within 45 s: what it ran here ends with it)
+    printf '  ClientAliveInterval 15\n  ClientAliveCountMax 3\n'
   done
   printf 'Match all\n'
 }

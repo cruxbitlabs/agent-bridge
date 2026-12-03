@@ -11,6 +11,7 @@
 #   OP <ping|exchange|confirm|activity>
 #   PROJECT <name>            ROOT <the project's first commit>     SESSION <the asking session's name>
 #   INCOMING <base64>         IDS <ids>      REFUSED <ids>          SINCE <epoch>
+#   WAIT <seconds>            (exchange: hold the answer up to that long, 45 at most, for a message to it)
 #   END
 #
 # and answers as the peer side does for that operation. What it never takes from the request: who is asking (that is
@@ -44,11 +45,11 @@ if ($lines[0] -cne 'agent-bridge-serve/1') {
     [Console]::Error.WriteLine("agent-bridge: $self takes only messages from $peer (it is paired messages-only): messages, tasks, sessions and ping work; jobs, sync, run and the rest don't. Run 'agent-bridge <this peer> ping' once on ${peer}: it notes that.")
     exit 78
 }
-$q = @{ OP = ''; PROJECT = ''; ROOT = ''; SESSION = ''; INCOMING = ''; IDS = ''; REFUSED = ''; SINCE = '0' }; $ended = $false
+$q = @{ OP = ''; PROJECT = ''; ROOT = ''; SESSION = ''; INCOMING = ''; IDS = ''; REFUSED = ''; SINCE = '0'; WAIT = '0' }; $ended = $false
 foreach ($l in ($lines | Select-Object -Skip 1)) {
     $k, $v = $l -split ' ', 2
     if ($k -ceq 'END') { $ended = $true; break }
-    if ([string]$k -cin 'OP', 'PROJECT', 'ROOT', 'SESSION', 'INCOMING', 'IDS', 'REFUSED', 'SINCE') { $q[[string]$k] = [string]$v }
+    if ([string]$k -cin 'OP', 'PROJECT', 'ROOT', 'SESSION', 'INCOMING', 'IDS', 'REFUSED', 'SINCE', 'WAIT') { $q[[string]$k] = [string]$v }
 }
 if (-not $ended) { Stop-Serve 'the request is cut short (no END)' }
 $op = $q.OP
@@ -57,6 +58,7 @@ if ($q.PROJECT -cnotmatch '\A[A-Za-z0-9._-]{0,64}\z') { Stop-Serve "a project's 
 if ($q.ROOT -cnotmatch '\A([0-9a-f]{40,64})?\z') { Stop-Serve 'ROOT is a commit id' }
 if ($q.SESSION -cnotmatch '\A[A-Za-z0-9._/-]{0,64}\z') { $q.SESSION = '' }
 if ($q.SINCE -cnotmatch '\A[0-9]{1,12}\z') { $q.SINCE = '0' }
+if ($q.WAIT -cnotmatch '\A[0-9]{1,2}\z') { $q.WAIT = '0' }
 if ($q.IDS -cnotmatch '\A[A-Za-z0-9 -]*\z') { Stop-Serve 'IDS holds message ids' }
 if ($q.REFUSED -cnotmatch '\A[A-Za-z0-9 -]*\z') { Stop-Serve 'REFUSED holds message ids' }
 if ($q.INCOMING -cnotmatch '\A[A-Za-z0-9+/=]*\z') { Stop-Serve 'INCOMING is base64' }
@@ -66,7 +68,7 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("agent-bridge-serve-" + [guid]::New
 [void](New-Item -ItemType Directory -Force $tmp)
 # One operation of this machine's own peer side, with the variables given here and nothing from the request but data
 function Invoke-PeerSide([string]$o, [System.Collections.IDictionary]$Vars) {
-    $all = [ordered]@{ AB_ORIGIN = $peer; AB_PEER = $self; AB_SESSION = $q.SESSION; AB_PROJECT = $q.PROJECT; AB_NAME = ''; AB_SHELL = ''; AB_BACK_SSH = ''; AB_BACK_RECV = ''; AB_FORCE = '' }
+    $all = [ordered]@{ AB_ORIGIN = $peer; AB_PEER = $self; AB_SESSION = $q.SESSION; AB_PROJECT = $q.PROJECT; AB_NAME = ''; AB_SHELL = ''; AB_FORCE = '' }
     foreach ($k in $Vars.Keys) { $all[$k] = [string]$Vars[$k] }
     $sb = [Text.StringBuilder]::new()
     if ($OnWindows) {
@@ -114,7 +116,7 @@ try {
         'ping' { $r = Invoke-PeerSide ping @{ AB_REPO = $repo }; Write-Lines $r.Lines; $rc = $r.Code }
         'exchange' {
             if (-not $repo) { Write-Lines 'NOREPO'; break }   # (no clone of this project here: no mailbox, and none is made)
-            $r = Invoke-PeerSide exchange @{ AB_REPO = $repo; AB_INCOMING = $q.INCOMING; AB_MSG_DEFS = ([IO.File]::ReadAllText("$Plugin/lib/msg/check.jq") -replace "`r", '') }
+            $r = Invoke-PeerSide exchange @{ AB_REPO = $repo; AB_INCOMING = $q.INCOMING; AB_WAIT = $q.WAIT; AB_MSG_DEFS = ([IO.File]::ReadAllText("$Plugin/lib/msg/check.jq") -replace "`r", '') }
             Write-Lines $r.Lines; $rc = $r.Code
         }
         'confirm' { if ($repo) { $r = Invoke-PeerSide confirm @{ AB_REPO = $repo; AB_IDS = $q.IDS; AB_REFUSED = $q.REFUSED }; Write-Lines $r.Lines; $rc = $r.Code } }

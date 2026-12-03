@@ -2,3 +2,5 @@
 .agent-bridge.local.json
 .DS_Store
 tests/private-terms.txt
+# ab-link builds (cargo puts them in target/ unless CARGO_TARGET_DIR says elsewhere)
+tools/ab-link/target/

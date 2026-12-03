@@ -1,0 +1,19 @@
+[package]
+name = "ab-link"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "agent-bridge's off-LAN path (a spike): an SSH ProxyCommand over iroh, dialled by key, with an allowlist on the accepting side"
+publish = false
+
+[dependencies]
+iroh = "1.6"   # (built and measured with 1.6.0, what crates.io served on 2026-12-03)
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "signal"] }
+anyhow = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

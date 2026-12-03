@@ -39,6 +39,7 @@ def msg_reason($id; $from; $to):
   elif (.seq | opt(whole(0; 9999999999)) | not) then "seq is not a whole number"
   elif (.priority | opt(type == "string" and IN("low", "normal", "high", "urgent")) | not) then "priority is not low, normal, high or urgent"
   elif (.due_at | opt(line(64)) | not) then "due_at is not a short line"
+  elif (.expires_epoch | opt(whole(0; 9999999999)) | not) then "expires_epoch is not a whole number of seconds"
   elif (.data | opt(type == "object") | not) then "data is not an object"
   elif (.refs | opt(type == "object") | not) then "refs is not an object"
   elif (.attachments | opt(type == "array" and all(.[]; type == "object" and (.name | type) == "string" and (.b64 | type) == "string" and (.sha256 | type) == "string" and (.size | type) == "number")) | not) then "attachments is not a list of files"

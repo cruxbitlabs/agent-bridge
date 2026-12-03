@@ -84,8 +84,9 @@ agent-bridge buildbox job tests --bg --preset check                             
 
 In the foreground the log streams to your terminal and the command returns the job's exit code: the first failing
 step's. `--fail-fast` skips the remaining steps after a failure. `--bg` returns at once with the job running
-detached on the peer; a done message comes to [your inbox](messages-and-tasks.md) when it ends (at once with
-`back_ssh`, otherwise at your next exchange), and the plugin's monitor shows it in your session.
+detached on the peer; a done message comes to [your inbox](messages-and-tasks.md) when it ends (within a second or
+two while a session's `watch` runs: it holds a long poll there; otherwise at your next exchange), and the plugin's
+monitor shows it in your session. Nothing comes back from the peer by itself: it needs no key into this machine.
 
 A job runs detached from the SSH session, so a dropped link never kills it, and it keeps the peer awake while it
 runs: macOS (`caffeinate`), Windows (`SetThreadExecutionState`), and Linux with systemd (`systemd-inhibit`, where the

@@ -25,6 +25,8 @@
 - [Troubleshooting](troubleshooting.md): messages you may see, and what to do.
 - [How it works](how-it-works.md): client and peer, bundles, jobs, the mailbox, discovery, what's in the plugin;
   compared with Remote Control.
+- [The link's design](protocol.md): why SSH, what 0.8 changed (long polls, one-way trust), what was weighed and turned
+  down, and the off-LAN spike.
 - [The message protocol](../skills/agent-bridge/references/protocol.md): the mailbox's files and formats.
 
 **Contributing**

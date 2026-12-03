@@ -131,6 +131,8 @@ if ($what -eq 'install-cli') {
             '(other agent CLIs set up with integrate use them too: run integrate <cli> --uninstall for those)'
         }
         'auto' {   # from the plugin's session hook: quiet, and never in the owner's way
+            # (one-way trust, kept by itself: a key here that only served as a way back goes; lib/pair/trust.ps1, logged)
+            try { & (Join-Path $Plugin 'lib/pair/trust.ps1') --quiet *> $null } catch { }
             if (Test-Path -LiteralPath $NoCli) { exit 0 }
             if ((Test-Path -LiteralPath $Wrapper) -and -not (Get-Item -LiteralPath $Wrapper -Force).LinkType -and -not (Test-Ours $Wrapper) -and -not ($OnWindows -and [IO.File]::ReadAllText($Wrapper).Contains('agent-bridge.ps1'))) { exit 0 }
             try { [void](Install-Cli *>&1) } catch { }

@@ -183,7 +183,10 @@ No script it sends is run; no job, `sync`, `run`, `fetch` or `status`. Each side
   `wait-idle` and `ping` work over the link, and anything else says that this peer takes only messages.
 - **Changing it later, without pairing again:** `agent-bridge pair <peer> --limit messages` and
   `agent-bridge pair <peer> --limit full` rewrite that machine's line in `authorized_keys`.
-- Not offered on a Windows machine yet (a Windows machine can be the one that is let in for messages only).
+- On Windows the key's line runs this machine's own `serve.ps1`, found through `%LOCALAPPDATA%\agent-bridge\current.txt`
+  (`agent-bridge install-cli` writes it), so it keeps working across plugin updates; the setup script, elevated,
+  writes that line (an administrator's keys are in a file only an elevated shell may change) and takes no other
+  command. `pair <peer> --limit` asks for the same elevation.
 
 ## What pairing writes
 
@@ -195,7 +198,7 @@ Each machine writes only its own files, and only after you confirmed the code th
 | The other's host key, pinned | `~/.ssh/known_hosts`, as `bridge-<peer>` | `unpair` |
 | An ssh config entry | `~/.ssh/config`: a `Host bridge-<peer>` block (key only, `StrictHostKeyChecking yes`, `HostKeyAlias bridge-<peer>`, no forwarding), between `# agent-bridge:<peer> begin/end` lines | `unpair` |
 | The other's key, allowed in | `~/.ssh/authorized_keys`: `from="<addresses>",restrict ssh-ed25519 ... agent-bridge <peer> to <self>` (Windows administrators: `%ProgramData%\ssh\administrators_authorized_keys`) | `unpair` |
-| The peer | `~/.config/agent-bridge/peers.json`: `ssh`, `os`, `name`, `addresses`, `back_ssh`, `allowed_from`, and `self` if it wasn't set | `unpair` |
+| The peer | `~/.config/agent-bridge/peers.json`: `ssh`, `os`, `name`, `addresses`, `allowed_from`, and `self` if it wasn't set | `unpair` |
 | sshd's allow list | the drop-in or `sshd_config` block above; the Windows firewall rule | by hand (it may serve other peers) |
 
 The first change to each existing file keeps a backup next to it (`<file>.agent-bridge.bak`). Pairing again replaces
@@ -210,7 +213,7 @@ agent-bridge buildbox doctor
 ```
 
 It checks the link both ways (ssh config, key, pin, name resolution, your address against what the peer accepts,
-the port, the login, the peer's tools, its sleep settings, the way back) with one `ok`/`warn`/`FAIL` line each and
+the port, the login and its key exchange, the peer's tools, its sleep settings) with one `ok`/`warn`/`FAIL` line each and
 the fix. The first command that needs the project on the peer finds its clone there by itself (a clone holding the
 project's first commit) and keeps it in `peers.json` as `peers.<peer>.repos.<project>`. It looks, in this order:
 

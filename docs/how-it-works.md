@@ -75,7 +75,16 @@ The peer side needs nothing installed beyond git, SSH and its shell. Each comman
 base64-encoded on SSH's stdin, so no quoting layer can break it and nothing lands on a command line. With the bash
 client (macOS and Linux) one SSH connection per peer is kept open for a minute and shared by every call
 (`ControlMaster`; when the cache folder's path is short enough for a socket), so a sync-job-fetch round is one
-handshake.
+handshake. Windows' OpenSSH can't share one (it has no `ControlMaster`), so there every call logs in.
+
+Files (git bundles, `get`) go over the same SSH stream as one ordinary command (`cat` on macOS/Linux, PowerShell on
+Windows), not scp: the peer needs no sftp subsystem, and a file that isn't there fails at once. Each lands under a
+`.part` name and is renamed when whole.
+
+`AGENT_BRIDGE_TRACE=<file>` appends one line per call to a peer, `<epoch> <peer> <operation> <exit> <ms>` (the
+operation's name only), to measure the link. `doctor` reports the link itself: each side's OpenSSH, the key exchange
+they chose (post-quantum or not), how long a login and an operation take, and whether the connection is shared.
+See [the link's design](protocol.md) for why it is SSH, and what was weighed against it.
 
 ## Code: git bundles cut against what the peer has
 

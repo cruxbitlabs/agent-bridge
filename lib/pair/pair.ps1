@@ -319,7 +319,7 @@ function Set-Config([string]$p, [string]$os, [string]$h, [string]$ips, [string]$
     if (-not $c.peers) { $c.peers = [ordered]@{} }
     $x = if ($c.peers.Contains($p)) { $c.peers[$p] } else { [ordered]@{} }
     $x.ssh = "bridge-$p"; $x.os = $os; $x.name = $h; $x.addresses = @($ips -split ',' | Where-Object { $_ })
-    if ($back) { $x.back_ssh = $back }
+    if ($x.Contains('back_ssh')) { $x.Remove('back_ssh') }   # (0.7 and earlier: a way back for done messages; they come by long poll now)
     if ($af) { $x.allowed_from = @($af -split ',' | Where-Object { $_ }) }
     $c.peers[$p] = $x
     Write-Atomic $UserCfg ($c | ConvertTo-Json -Depth 20)
@@ -334,21 +334,27 @@ function Remove-Config([string]$p) {
 function Test-Admin { $IsWindows -and ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
 
 # Let the peer in: its key with from=, and (Windows) the firewall rule and sshd hardening, via the setup script
-# The forced command of a messages-only key: the agent-bridge that install-cli keeps at a path that stays the same
-# across plugin updates (sshd hands it to the user's shell, so the path is quoted). Not on Windows yet: the key file and
-# the command line there go through the setup script, and no test runs that.
+# The forced command of a messages-only key: this machine's own serve, found at a path that stays the same across plugin
+# updates (sshd hands it to the user's shell, so the path is quoted). macOS/Linux: the agent-bridge that install-cli
+# keeps in ~/.local/bin. Windows (where sshd's shell is PowerShell 7): serve.ps1 in the plugin folder that install-cli
+# names in %LOCALAPPDATA%\agent-bridge\current.txt; the setup script takes only a command of exactly that form.
 $script:MessagesOnly = $false
-$ServeNeeds = "a messages-only key runs the agent-bridge command, which must be at a path that stays: run 'agent-bridge install-cli' first (it writes ~/.local/bin/agent-bridge)"
-$ServeNoWin = "a messages-only key isn't offered on a Windows machine yet (this machine can still be the one that is let in for messages only: run pair --messages-only on the other one)"
+$ServeNeeds = if ($IsWindows) { "a messages-only key runs this machine's own agent-bridge, found through %LOCALAPPDATA%\agent-bridge\current.txt: run 'agent-bridge install-cli' first (it writes that file)" }
+    else { "a messages-only key runs the agent-bridge command, which must be at a path that stays: run 'agent-bridge install-cli' first (it writes ~/.local/bin/agent-bridge)" }
 function Get-ServeCmd([string]$p) {
+    if ($IsWindows) {
+        $cur = Join-Path (Join-Path $env:LOCALAPPDATA 'agent-bridge') 'current.txt'
+        if (-not (Test-Path -LiteralPath $cur) -or $cur -match '[''"`$;|&<>]') { return '' }
+        return "& ((Get-Content -LiteralPath '$cur' -TotalCount 1).Trim() + '\lib\peer\serve.ps1') --peer $p; exit `$LASTEXITCODE"
+    }
     $w = Join-Path (Join-Path (Join-Path $HOME '.local') 'bin') 'agent-bridge'
-    if ($IsWindows -or -not (Test-Path -LiteralPath $w) -or $w -match '[''"\\$`]') { return '' }
+    if (-not (Test-Path -LiteralPath $w) -or $w -match '[''"\\$`]') { return '' }
     "'$w' serve --peer $p"
 }
 # pair <peer> --limit messages|full: what a paired machine's key may do here, changed without pairing again
 function Set-PeerLimit([string]$p, [string]$what) {
     if (-not $p) { Stop-Usage 'pair <peer> --limit messages|full' }
-    if ($IsWindows) { Stop-Usage $ServeNoWin }
+    if ($IsWindows) { Set-PeerLimitWindows $p $what; return }
     $tag = " $(Get-AkTag $p)"; $line = @(Read-Lines $AkFile | Where-Object { $_.EndsWith($tag) }) | Select-Object -Last 1
     if (-not $line) { Stop-Usage "$p has no key here ($AkFile has no line tagged '$($tag.Trim())'): pair with it first" }
     if ($line -cnotmatch '\Afrom="([^"]*)".* ssh-ed25519 ([A-Za-z0-9+/=]+) ') { Stop-Usage "the line for $p in $AkFile isn't one agent-bridge wrote: left as it is" }
@@ -361,6 +367,26 @@ function Set-PeerLimit([string]$p, [string]$what) {
     }
     else {
         $script:MessagesOnly = $false; [void](Grant-Peer $p $key $from)
+        Out-Line "${p}'s key is a full one again: jobs, sync and run work from there."
+        Out-Line "On $p, remove `"link`": `"messages`" from this machine's entry in its peers.json."
+    }
+}
+# Windows: the key lines are in a file only an elevated shell may write (an administrator's, in ProgramData), so the
+# setup script changes them, elevated
+function Set-PeerLimitWindows([string]$p, [string]$what) {
+    $cmd = ''
+    if ($what -ceq 'messages') { $cmd = Get-ServeCmd $p; if (-not $cmd) { Stop-Usage $ServeNeeds } }
+    $script = Join-Path $Root 'setup/enable-ssh-windows.ps1'
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Limit', (Get-AkTag $p)) + $(if ($cmd) { @('-Command', $cmd) } else { @() })
+    $ok = $false
+    if (Test-Admin) { & $Pwsh @a | Out-Host; $ok = $LASTEXITCODE -eq 0 }
+    else { try { $proc = Start-Process -FilePath $Pwsh -ArgumentList (ConvertTo-ArgList $a) -Verb RunAs -Wait -PassThru; $ok = $proc.ExitCode -eq 0 } catch { } }
+    $hint = "& '$script' -Limit '$(Get-AkTag $p)'"; if ($cmd) { $hint += ' -Command "' + $cmd.Replace('$', '`$') + '"' }
+    if (-not $ok) { Stop-Usage "the key lines for $p weren't changed (the elevated setup failed or the UAC prompt was declined). The owner runs, in an elevated PowerShell 7 here: $hint" }
+    if ($cmd) {
+        Out-Line "${p}'s key now runs only this machine's serve: it can exchange messages and tasks, see this project's sessions and ping. No jobs, sync or run."
+        Out-Line "On $p, 'agent-bridge $Self ping' notes that (`"link`": `"messages`")."
+    } else {
         Out-Line "${p}'s key is a full one again: jobs, sync and run work from there."
         Out-Line "On $p, remove `"link`": `"messages`" from this machine's entry in its peers.json."
     }
@@ -381,6 +407,7 @@ function Grant-Peer([string]$p, [string]$ck, [string]$from) {
     }
     $script = Join-Path $Root 'setup/enable-ssh-windows.ps1'
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Add', '-SourceIPs', $from, '-PubKey', $line, '-User', $MyUser)
+    if ($script:MessagesOnly) { $sc = Get-ServeCmd $p; if (-not $sc) { Stop-Usage $ServeNeeds }; $a += @('-Command', $sc) }
     if (Test-Admin) { & $Pwsh @a | Out-Host; if ($LASTEXITCODE -eq 0) { return "sshd: lets $p in from $from (key, firewall rule)" } }
     elseif ($env:AGENT_BRIDGE_UNATTENDED -eq '1') { }   # an unattended join (advertise): a UAC prompt nobody answers would block it
     else {
@@ -766,7 +793,6 @@ function Invoke-Pair([string[]]$A) {
     if ($script:MessagesOnly) {
         if (-not $accept) { Stop-Usage '--messages-only says what the other machine may do here; with --no-accept it does nothing here at all' }
         if ($fleet) { Stop-Usage '--messages-only is for a pairing with one machine, not for a fleet' }
-        if ($IsWindows) { Stop-Usage $ServeNoWin }
         if (-not (Get-ServeCmd 'x')) { Stop-Usage $ServeNeeds }
     }
     if ($check) { $c = Get-CheckLines $accept; $c.Lines | ForEach-Object { Out-Line $_ }; if ($c.Needs) { exit 1 }; return }

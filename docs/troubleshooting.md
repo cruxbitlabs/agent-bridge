@@ -125,8 +125,14 @@ right now, and why the others don't.
   there whatever is sent. If a command fails with it before `"link": "messages"` is in your config, run
   `agent-bridge <peer> ping` once: it notes that. Its owner changes it there with `pair <this machine> --limit full`;
   then remove `"link"` from that peer's entry here.
-- **Done messages arrive late.** Without `back_ssh` (the way back), they wait in the peer's outbox until this
-  machine's next exchange. Pairing sets it; `doctor` checks it.
+- **Done messages arrive late.** They wait in the peer's outbox until this machine takes them: within a second or two
+  while a session's `watch` runs (a long poll), otherwise at the next exchange, `wait-reply` or `task wait`. A peer
+  on agent-bridge before 0.8 doesn't hold the poll: it is asked every 15 s (`agent-bridge update` there).
+- **`doctor` says the key exchange is classical.** One side's OpenSSH has no post-quantum exchange (older than 9.0,
+  or Windows' built-in 9.5). The link is still encrypted and authenticated. To get one: on macOS and Linux, the
+  system's OpenSSH 9.0 or later has it; on Windows, install OpenSSH from Microsoft's release
+  (`winget install Microsoft.OpenSSH.Preview`), which agent-bridge then prefers over the built-in one.
+  `"require_pq": true` for a peer refuses anything else.
 
 ## Windows
 

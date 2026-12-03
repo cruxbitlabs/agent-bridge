@@ -12,8 +12,8 @@
 # that branch is checked out with no uncommitted changes to tracked files, and otherwise changes nothing.
 #
 # Variables: AB_REPO AB_ORIGIN (the client machine's name, the job prefix) AB_PEER (this machine's name, as the client
-# knows it) AB_NAME (job) AB_SESSION AB_SHELL AB_BUILD_ROOT AB_JOBS AB_CARGO_TARGET AB_ENV_B64 AB_BACK_SSH
-# AB_BACK_RECV AB_ROOT_COMMIT, and per operation the ones named there.
+# knows it) AB_NAME (job) AB_SESSION AB_SHELL AB_BUILD_ROOT AB_JOBS AB_CARGO_TARGET AB_ENV_B64
+# AB_ROOT_COMMIT, and per operation the ones named there.
 set -o pipefail
 shopt -s nullglob
 
@@ -22,8 +22,6 @@ ab_expand() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s/%s' "$HOM
 ab_b64d() { base64 --decode 2>/dev/null; }
 ab_unb64() { printf '%s' "$1" | ab_b64d; }
 
-# The way back is an ssh Host alias, never an option: anything else is dropped (done messages then wait in the outbox)
-[[ ${AB_BACK_SSH:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { AB_BACK_SSH=""; AB_BACK_RECV=""; }
 repo="$(ab_expand "$AB_REPO")"
 bridge="$repo/.claude/agent-bridge"   # job logs, bundles in transit, build folders
 # The mailbox is in the clone's own git folder, where no repository can put a file (without a clone: a folder that
@@ -299,8 +297,8 @@ op_job_start() {
   {
     ab_q job_name "$name"; ab_q job_origin "$pfx"; ab_q job_peer "$AB_PEER"; ab_q job_wt "$wt"; ab_q job_build "$(bd_of "$name")"
     ab_q job_bridge "$bridge"; ab_q job_mail "$mail"; ab_q job_bg "$AB_BG"; ab_q job_session "$AB_SESSION"; ab_q job_reply_to "${AB_REPLY_TO:-}"
-    ab_q job_fail_fast "$AB_FAIL_FAST"; ab_q job_shell "$(ab_login_shell)"; ab_q job_back_ssh "${AB_BACK_SSH:-}"
-    ab_q job_back_recv "${AB_BACK_RECV:-}"; ab_q job_task "${AB_TASK:-}"; ab_q job_task_floor "${AB_TASK_FLOOR:-0}"; ab_q job_max "${AB_MAX_JOBS:-}"
+    ab_q job_fail_fast "$AB_FAIL_FAST"; ab_q job_shell "$(ab_login_shell)"
+    ab_q job_task "${AB_TASK:-}"; ab_q job_task_floor "${AB_TASK_FLOOR:-0}"; ab_q job_max "${AB_MAX_JOBS:-}"
     ab_q job_project "${repo##*/}"
   } > "$jd/job.env"
   # The runner writes the job's progress into this machine's activity journal with the same functions
@@ -398,17 +396,8 @@ op_doctor() {
     for d in "$mail"/outbox/*/; do d="${d%/}"; names="$names ${d##*/}"; done
   fi
   echo "OUTBOXES=$names"
-  if [ -n "${AB_BACK_SSH:-}" ]; then
-    local log; log="$(mktemp "${TMPDIR:-/tmp}/agent-bridge-doctor.XXXXXX")"
-    if ab_limit 25 ssh -o BatchMode=yes -o ConnectTimeout=8 -E "$log" -- "$AB_BACK_SSH" 'exit 0' < /dev/null > /dev/null 2>&1; then
-      say ok "$AB_PEER -> $pfx ($AB_BACK_SSH): the way back works (done messages arrive at once)"
-    else
-      say warn "$AB_PEER -> $pfx ($AB_BACK_SSH) failed: $(tail -1 "$log" 2>/dev/null). Done messages wait in the outbox until the next exchange."
-    fi
-    rm -f "$log"
-  else
-    say ok "no back_ssh set: done messages wait in $AB_PEER's outbox until the next exchange, watch or wait-reply"
-  fi
+  # (nothing goes back from here by itself: the asking machine's watch takes done messages from this outbox)
+  say ok "done messages for $pfx wait in this outbox until its watch (a long poll), exchange or wait-reply takes them"
   echo "EPOCH=$(date +%s)"; echo "AB_VER=$(ab_installed_version)"
 }
 
@@ -703,6 +692,7 @@ ab_accept() { # <decoded file> <id>
   if [ "$why" = ok ]; then ln "$t" "$dst" 2>/dev/null || { [ -e "$dst" ] || mv -f "$t" "$dst"; }; return 0; fi
   mkdir -p "$mail/rejected"; mv -f "$t" "$mail/rejected/$id.json"
   printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "$pfx" "$why" >> "$mail/rejected.log"
+  ab_note_bad "$pfx"
   echo "REJECTED $id $why"
 }
 # LIVELIST, then "LIVE <name> <id>" for each agent session that is live here in this project (the activity journal's:
@@ -723,14 +713,30 @@ ab_live() {
         if ($0 ~ /"state":"waiting"/ && now - u >= 180) print "WAITS " n " " i " " u " " (now - u) }' "$f" 2>/dev/null
   done
 }
+# The circuit breaker (the same as the clients'): a machine that delivered 5 messages this one rejected within 10
+# minutes is paused for 10 (paused/<machine> in this machine's state folder); while it is, what it brings isn't taken
+# (no ACK: it stays in its outbox, and comes again by itself once it resumes)
+ab_paused_dir() { printf '%s/agent-bridge/paused' "${XDG_STATE_HOME:-$HOME/.local/state}"; }
+ab_paused() { local u; [ -f "$(ab_paused_dir)/$1" ] && u="$(head -1 "$(ab_paused_dir)/$1")" && case $u in ''|*[!0-9]*) false ;; *) (( $(date +%s) < u )) ;; esac; }
+ab_note_bad() {
+  local n now; now=$(date +%s)
+  ab_paused "$1" && return 0
+  n="$(awk -F'\t' -v p="$1" -v t=$(( now - 600 )) '$3 == p && $1 + 0 >= t' "$mail/rejected.log" 2>/dev/null | wc -l | tr -d ' ')"
+  [ "${n:-0}" -ge 5 ] || return 0
+  mkdir -p "$(ab_paused_dir)" && echo $(( now + 600 )) > "$(ab_paused_dir)/$1"
+  printf '%s\t%s\t%s\t%s\n' "$now" "-" "$1" "$n rejected messages from $1 in 10 minutes: nothing is taken from it for 10 minutes (it resumes by itself)" >> "$mail/rejected.log"
+}
 op_exchange() {
   # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
   if [ -z "${AB_MACHINE:-}" ] && ! { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; }; then echo NOREPO; return 0; fi
   ab_init
   ab_live
-  local id b64 out="$mail/outbox/$pfx" f b
+  local id b64 out="$mail/outbox/$pfx" f b n=0 paused=""
+  ab_paused "$pfx" && paused=1
   while IFS="$(printf '\t')" read -r id b64; do
     case $id in ''|*[!A-Za-z0-9-]*) continue ;; esac
+    n=$((n + 1))
+    [ -z "$paused" ] || continue   # (not taken, not acknowledged: it comes again once the pause is over)
     if [ -e "$mail/rejected/$id.json" ]; then echo "REJECTED $id it was rejected before (see rejected.log there)"
     elif [ ! -e "$mail/inbox/$id.json" ] && [ ! -e "$mail/archive/$id.json" ]; then
       ab_unb64 "$b64" > "$mail/inbox/.tmp-$id-$$" || : > "$mail/inbox/.tmp-$id-$$"   # (not base64: an empty file, rejected)
@@ -741,7 +747,25 @@ op_exchange() {
   done <<EOF
 $(ab_unb64 "${AB_INCOMING:-}")
 EOF
+  (( n > 0 )) || ab_hold "$out"
   for f in "$out"/*.json; do b="${f##*/}"; echo "MSG ${b%.json} $(base64 < "$f" | tr -d '\n')"; done
+}
+# A long poll: when the asking machine brought nothing (the caller checks that) and nothing waits for it here, hold
+# the answer up to AB_WAIT seconds (45 at most) until a message for it lands in <outbox> (every writer renames a whole
+# file into place), so it arrives in about a second instead of at the asker's next poll. Bounded: it ends at the
+# deadline whatever happens. It also ends itself as soon as the asker is gone, without relying on sshd to stop it: every
+# 5 s it writes an empty line (which every client skips), and once the connection is gone that write fails (SIGPIPE).
+ab_hold() { # <outbox>
+  local w="${AB_WAIT:-0}" end a beat
+  case $w in ''|*[!0-9]*) return 0 ;; esac
+  [ "${#w}" -le 3 ] && (( w > 0 )) || return 0; (( w <= 45 )) || w=45
+  end=$((SECONDS + w)); beat=$((SECONDS + 5))
+  while :; do
+    a=( "$1"/*.json ); (( ${#a[@]} == 0 )) || return 0
+    (( SECONDS < end )) || return 0
+    if (( SECONDS >= beat )); then printf '\n' 2>/dev/null || exit 0; beat=$((SECONDS + 5)); fi
+    sleep 1
+  done
 }
 # What the client took goes to sent/; what it wouldn't take (AB_REFUSED) goes to refused/, with a line in refused.log
 # for this machine's watch
@@ -884,5 +908,8 @@ ab_op() {
       *) AB_OP=$1; AB_OP_T0=$(date +%s); trap 'ab_op_end $?' EXIT ;;
     esac
   fi
+  # The machines that start work here (used-by/<machine>): with what this machine starts elsewhere (started-on/), it
+  # tells which way trust goes, so that a key kept only as a way back can go by itself (lib/pair/trust.sh)
+  case $1 in job_start|sync|run|checkout_update) [ "$pfx" = "${AB_PEER:-}" ] || { local u="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/used-by"; mkdir -p "$u" 2>/dev/null && date +%s > "$u/$pfx" 2>/dev/null; } ;; esac
   "op_$1"
 }

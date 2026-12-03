@@ -11,6 +11,7 @@
 #   OP <ping|exchange|confirm|activity>
 #   PROJECT <name>            ROOT <the project's first commit>     SESSION <the asking session's name>
 #   INCOMING <base64>         IDS <ids>      REFUSED <ids>          SINCE <epoch>
+#   WAIT <seconds>            (exchange: hold the answer up to that long, 45 at most, for a message to it)
 #   END
 #
 # and answers as the peer side does for that operation (lib/peer/posix.sh). What it never takes from the request: who
@@ -50,12 +51,12 @@ if [ "${first%$'\r'}" != "agent-bridge-serve/1" ]; then
   exit 78
 fi
 
-op=""; project=""; root=""; session=""; incoming=""; ids=""; refused=""; since=0; ended=""
+op=""; project=""; root=""; session=""; incoming=""; ids=""; refused=""; since=0; wait=0; ended=""
 while IFS=' ' read -r k v; do
   v="${v%$'\r'}"
   case ${k%$'\r'} in
     OP) op="$v" ;; PROJECT) project="$v" ;; ROOT) root="$v" ;; SESSION) session="$v" ;; INCOMING) incoming="$v" ;;
-    IDS) ids="$v" ;; REFUSED) refused="$v" ;; SINCE) since="$v" ;; END) ended=1; break ;;
+    IDS) ids="$v" ;; REFUSED) refused="$v" ;; SINCE) since="$v" ;; WAIT) wait="$v" ;; END) ended=1; break ;;
   esac
 done < <(tail -n +2 "$tmpd/req")
 [ -n "$ended" ] || fail "the request is cut short (no END)"
@@ -64,6 +65,7 @@ case $op in ping|exchange|confirm|activity) ;; *) fail "'$op' isn't offered to a
 [[ $root =~ ^([0-9a-f]{40,64})?$ ]] || fail "ROOT is a commit id"
 [[ $session =~ ^[A-Za-z0-9._/-]{0,64}$ ]] || session=""
 [[ $since =~ ^[0-9]{1,12}$ ]] || since=0
+[[ $wait =~ ^[0-9]{1,2}$ ]] || wait=0
 [[ $ids =~ ^[A-Za-z0-9\ -]*$ ]] || fail "IDS holds message ids"
 [[ $refused =~ ^[A-Za-z0-9\ -]*$ ]] || fail "REFUSED holds message ids"
 [[ $incoming =~ ^[A-Za-z0-9+/=]*$ ]] || fail "INCOMING is base64"
@@ -71,7 +73,7 @@ case $op in ping|exchange|confirm|activity) ;; *) fail "'$op' isn't offered to a
 # One operation of this machine's own peer side, with the variables given here and nothing from the request but data
 peer_side() { # <operation> [<VAR> <value>]...
   local o=$1 f="$tmpd/run.sh"; shift
-  { printf 'AB_ORIGIN=%s\nAB_PEER=%s\nAB_SESSION=%s\nAB_PROJECT=%s\nAB_NAME=\nAB_SHELL=\nAB_BACK_SSH=\nAB_BACK_RECV=\nAB_FORCE=\n' \
+  { printf 'AB_ORIGIN=%s\nAB_PEER=%s\nAB_SESSION=%s\nAB_PROJECT=%s\nAB_NAME=\nAB_SHELL=\nAB_FORCE=\n' \
       "$(q_sh "$peer")" "$(q_sh "$self")" "$(q_sh "$session")" "$(q_sh "$project")"
     while (( $# >= 2 )); do printf '%s=%s\n' "$1" "$(q_sh "$2")"; shift 2; done
     tr -d '\r' < "$plugin/lib/activity/journal.sh"; echo
@@ -103,7 +105,7 @@ case $op in
   ping) peer_side ping AB_REPO "$repo" ;;
   exchange)
     if [ -z "$repo" ]; then echo NOREPO; exit 0; fi   # (no clone of this project here: no mailbox, and none is made)
-    peer_side exchange AB_REPO "$repo" AB_INCOMING "$incoming" AB_MSG_DEFS "$(tr -d '\r' < "$plugin/lib/msg/check.jq")" ;;
+    peer_side exchange AB_REPO "$repo" AB_INCOMING "$incoming" AB_WAIT "$wait" AB_MSG_DEFS "$(tr -d '\r' < "$plugin/lib/msg/check.jq")" ;;
   confirm)
     [ -n "$repo" ] || exit 0
     peer_side confirm AB_REPO "$repo" AB_IDS "$ids" AB_REFUSED "$refused" ;;

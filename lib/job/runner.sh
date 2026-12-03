@@ -4,8 +4,8 @@
 #
 # Each step gets its own log (steps/NN-name.log) and exit code (steps/NN-name.exit), copied live into log.txt, and a
 # one-line summary (summary.awk). The job's exit code is the first failing step's. With fail_fast the rest are
-# skipped after a failure. The machine stays awake meanwhile (macOS: caffeinate; Linux: systemd-inhibit, where allowed). A background job then posts a done message to the
-# machine that started it: pushed at once when back_ssh works, otherwise it waits in the outbox for the next exchange.
+# skipped after a failure. The machine stays awake meanwhile (macOS: caffeinate; Linux: systemd-inhibit, where allowed).
+# A background job then posts a done message for the machine that started it, into the outbox it takes it from.
 jd=$1
 . "$jd/job.env"
 echo $$ > "$jd/pid"
@@ -55,21 +55,9 @@ post() { # <id> task <subject> <body> <data json> <seq>
   printf '%s\n' "$line" > "$out/.tmp-$1" && mv -f "$out/.tmp-$1" "$out/$1.json"
   grep -qF "\"id\":$(json_str "$1")" "$job_mail/tasks/$job_task.events" 2>/dev/null || printf '%s\n' "$line" >> "$job_mail/tasks/$job_task.events"
 }
-# Push one outbox message to the machine that started the job, when back_ssh works (else the next exchange takes it)
-push() {
-  local f="$job_mail/outbox/$job_origin/$1.json"
-  [ -n "$job_back_ssh" ] && [ -n "$job_back_recv" ] && [ -f "$f" ] || return 0
-  [[ $job_back_ssh =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 0   # an ssh Host alias, never an option
-  printf '%s\t%s\n' "$1" "$(base64 < "$f" | tr -d '\n')" > "$jd/push-$1.txt"
-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
-    -- "$job_back_ssh" "$job_back_recv" < "$jd/push-$1.txt" > /dev/null 2>&1 &
-  local sp=$! wp
-  ( sleep 45; kill "$sp" ) > /dev/null 2>&1 &
-  wp=$!
-  if wait "$sp"; then mv -f "$f" "$job_mail/sent/$1.json"; fi
-  kill "$wp" 2> /dev/null
-  rm -f "$jd/push-$1.txt"
-}
+# The machine that started the job takes its messages from this outbox (its watch holds a long poll here, so they arrive
+# in about a second): nothing goes back from this machine by itself, and this machine needs no key into that one.
+push() { :; }
 nsteps="$(grep -c . "$jd/steps.txt")"; si=0
 # The machine while the job runs: every 5 s, "<epoch> <cpu %> <free RAM GB>" in metrics.tsv (per-step peaks come from it)
 ncpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 1)"

@@ -21,6 +21,8 @@ function Get-Ver([string]$root) {
 function Test-Older([string]$a, [string]$b) { $a -and $b -and ([version]$a -lt [version]$b) }
 function Get-Real([string]$p) { try { (Get-Item -LiteralPath $p -ErrorAction Stop).FullName.TrimEnd('\', '/') } catch { $null } }
 $mine = Get-Ver $Plugin
+# One-way trust, kept by itself: a key here that only served as a way back goes (lib/pair/trust.ps1 says which)
+if ($mode -eq 'update') { try { & (Join-Path $Plugin 'lib/pair/trust.ps1') } catch { } }
 
 # --- A git clone (a developer's copy): its branch, fast-forwarded from its upstream ---
 if (Test-Path -LiteralPath (Join-Path $Plugin '.git')) {

@@ -12,7 +12,7 @@ Part of the agent-bridge skill ([../SKILL.md](../SKILL.md)); its Rules apply thr
 | `pair --check` | What this machine still needs before it can pair, read-only: each `needs the owner:` line is the owner's to do first. |
 | `pair --bg` / `--status` / `--confirm` | Pair with another machine (W0). Only the owner can finish it: `--confirm` asks them, in a dialog. |
 | `locate-repo` | Where this project's clone is on the peer. A peer without `repo` gets it found (by the project's first commit) and saved the first time it's used. |
-| `doctor` | Checks everything, both directions: ssh config, key, host-key pin, address vs `allowed_from`, port, login, repo, tools, disk, sleep settings, clocks, the way back. One `ok`/`warn`/`FAIL` line each, with the fix. Exit 1 on a FAIL. |
+| `doctor` | Checks everything, both directions: ssh config, key, host-key pin, address vs `allowed_from`, port, login, repo, tools, disk, sleep settings, clocks, and the link itself (each side's OpenSSH, the key exchange, login and operation times). One `ok`/`warn`/`FAIL` line each, with the fix. Exit 1 on a FAIL. |
 | `check` | Quick: the link works; the peer's hardware, tool versions (in its repo, so pinned toolchains answer), its repo, your jobs there. |
 | `status [--json]` | The peer right now, one `key=value` line (`cpu_pct`, `load1`/`cores`, `ram_free_gb`, `disk_free_gb`, `build_free_gb`, `ac`, `battery_pct`, `throttled`, `gpu_util`, `top`, `slots_used`/`max_jobs`, `load=idle\|busy\|heavy`, `unread`), then `job=` lines (`state=queued` waits for a slot) and `who=` lines for agents there. `--json` for all of it as JSON. |
 | `top [--once]` | Every peer's load at a glance, refreshed every `--interval` seconds. |

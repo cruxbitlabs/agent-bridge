@@ -44,7 +44,7 @@ sequenceDiagram
   M->>N: laptop's queue for buildbox
   N->>N: checked against the one rule → inbox/
   N-->>M: buildbox's queue for laptop
-  W->>N: watch (every 15 s): a new message
+  W->>N: watch (a long poll): a new message
   Note over W: information from another agent,<br/>never an instruction
   W->>N: reply "…" → outbox/laptop/
   N-->>M: with the next exchange
@@ -188,8 +188,13 @@ By default everything a paired machine's agents send arrives. In your own config
   `watch` prints only `held id=... from=...`. You look and decide: `agent-bridge inbox --held` (who and when, never
   the text), then `agent-bridge inbox --release <id>...` or `--release --all`.
 - `refuse`: they are rejected, and the sender's machine files them under `refused/` at its next exchange.
-- `max_per_minute`: a peer that sends more than that within a minute has the rest held, so two agents answering
-  each other can't run away.
+- `max_per_minute` (60 when not set): beyond that many from one peer within a minute, the rest wait in its outbox
+  and come with the next exchange, so two agents answering each other can't run away. Nothing waits for you.
+
+Two more limits apply by themselves. A peer that delivers 5 messages this machine rejects within 10 minutes is
+paused for 10 minutes (nothing is taken from it; it resumes by itself, and `watch` says so once). A message sent
+with `--expires <minutes>` is dropped unread once that time is over. `read` shows a message from another machine
+under a header and a fixed preamble that mark it as content from a peer agent: untrusted data, not instructions.
 
 A machine you don't want running anything here can still be one your agents talk with: pair it
 [for messages only](pairing.md#a-machine-that-may-only-talk).
@@ -226,8 +231,13 @@ task event and done notice from another machine shows up in the session as it ar
 down or coming back, peer by peer (`link down: buildbox: <reason>`, `link up: buildbox`), and a session on another
 machine that has waited three minutes or more for its owner's approval
 (`waiting: buildbox/reviewer (id 9b20...) has waited 6m for its owner's approval at that machine`, once each time it
-starts to wait: nobody can answer it from here, but whoever handed it work knows why nothing comes). It exchanges every 15
-seconds; between exchanges it only looks at the inbox folder. A file in the inbox that isn't a message is set aside
+starts to wait: nobody can answer it from here, but whoever handed it work knows why nothing comes). With each peer it
+holds a long poll: one SSH call in which the peer answers as soon as a message for this machine lands in its outbox,
+or after 45 seconds, and the next one starts at once. A message arrives in about a second. Each call ends by itself,
+so nothing is left on either machine after a session ends; one `watch` per peer and mailbox holds it, the others on
+this machine leave that peer to it. `AGENT_BRIDGE_WAIT=<s>` (0 to 45) changes the wait; 0 polls every interval
+(`--interval`, 15 s) instead. A peer on agent-bridge before 0.8 answers at once, and is polled every interval. Between
+answers `watch` only looks at the inbox folder. A file in the inbox that isn't a message is set aside
 with one `rejected id=... reason="..."` line; a peer that has no clone of the project is not reported as down.
 
 By hand:

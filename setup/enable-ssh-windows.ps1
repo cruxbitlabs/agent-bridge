@@ -46,6 +46,13 @@ param(
     [int]$Port = 22,
     [switch]$Add,
     [ValidatePattern('^(agent-bridge [a-z0-9-]+ to [a-z0-9-]+)?$')][string]$Remove = '',
+    # A messages-only key (agent-bridge pair --messages-only): the command its line runs, whatever the other side asks
+    # for. Only the one agent-bridge pair builds is taken: this machine's own serve.ps1, through the folder that
+    # install-cli keeps in current.txt.
+    [ValidatePattern('^(& \(\(Get-Content -LiteralPath ''[^''"`$;|&<>]+\\agent-bridge\\current\.txt'' -TotalCount 1\)\.Trim\(\) \+ ''\\lib\\peer\\serve\.ps1''\) --peer [a-z0-9][a-z0-9-]{0,30}; exit \$LASTEXITCODE)?$')][string]$Command = '',
+    # -Limit 'agent-bridge <peer> to <this>' (agent-bridge pair <peer> --limit): that peer's key lines get -Command
+    # (messages only), or lose their command (with no -Command: a full key again). Nothing else changes.
+    [ValidatePattern('^(agent-bridge [a-z0-9-]+ to [a-z0-9-]+)?$')][string]$Limit = '',
     [string]$Log = ''   # agent-bridge pair passes one: an elevated window closes, so its output would be lost
 )
 $ErrorActionPreference = 'Stop'
@@ -118,6 +125,25 @@ if ($Remove) {
     if (-not $gone) { Write-Host "KEY: no line tagged '$Remove' here" }
     exit 0
 }
+if ($Limit) {
+    $n = 0
+    foreach ($kf in @($adminKeys, "$userHome\.ssh\authorized_keys") | Select-Object -Unique) {
+        if (-not (Test-Path -LiteralPath $kf)) { continue }
+        $changed = $false
+        $out = @(foreach ($l in @(Get-Content -LiteralPath $kf)) {
+            if ($l.EndsWith(" $Limit") -and $l -cmatch '\A(from="[^"]*"),(no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty)(,command="[^"]*")? (ssh-ed25519 [A-Za-z0-9+/=]+ .*)\z') {
+                $changed = $true; $n++
+                "$($Matches[1]),$($Matches[2])$(if ($Command) { ',command="' + $Command + '"' }) $($Matches[4])"
+            } else { $l }
+        })
+        if (-not $changed) { continue }
+        Set-Content -LiteralPath $kf -Value $out -Encoding ascii
+        if ($kf -eq $adminKeys) { Protect-AdminKeys }
+        Write-Host "KEY: the line tagged '$Limit' in $kf $(if ($Command) { 'runs only serve now (messages only)' } else { 'is a full one again' })"
+    }
+    if (-not $n) { throw "no line tagged '$Limit' that agent-bridge wrote: pair with that machine first" }
+    exit 0
+}
 # "a,b" arrives as one string through pwsh -File (agent-bridge pair passes it so): split it
 $SourceIPs = @($SourceIPs | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($ip in $SourceIPs) {
@@ -180,6 +206,8 @@ X11Forwarding no
 AllowAgentForwarding no
 MaxAuthTries 3
 LoginGraceTime 30
+ClientAliveInterval 15
+ClientAliveCountMax 3
 $end
 
 "@
@@ -203,6 +231,7 @@ if ($LASTEXITCODE) {
 #    replaced, so a re-run never leaves an old from= behind.
 if ($PubKey) {
 $opts = 'from="' + ($SourceIPs -join ',') + '",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty'
+if ($Command) { $opts += ',command="' + $Command + '"' }
 $line = "$opts $PubKey"
 if (-not $isAdmin) { New-Item -ItemType Directory -Force "$userHome\.ssh" | Out-Null }   # ($keys: above)
 $existing = @(if (Test-Path $keys) { Get-Content $keys } else { @() })

@@ -91,6 +91,20 @@ check "pair.ps1 starts the pairing worker and the mDNS browser with Start-Detach
 check "help lists update (bash)" sh -c "'$AB' help | grep -q 'update \[--check | --auto\]'"
 [ -z "$have_pwsh" ] || check "help lists update (PowerShell)" sh -c "pwsh -NoProfile -File '$root/bin/agent-bridge.ps1' help | grep -q 'update \[--check | --auto\]'"
 check "update --check on this clone says something and changes nothing" sh -c "h=\$(git -C '$root' rev-parse HEAD); '$AB' update --check >/dev/null 2>&1; [ \"\$(git -C '$root' rev-parse HEAD)\" = \"\$h\" ]"
+# 0.8: one-way trust (nothing goes back from a peer by itself) and the long poll's hold (lib/peer/posix.sh ab_hold)
+check "no way back: the job runners and peer sides never ssh to the machine that started a job" sh -c "! grep -lE 'back_ssh|BACK_SSH|back_recv|BACK_RECV' '$root/lib/job/runner.sh' '$root/lib/job/runner.ps1' '$root/lib/peer/posix.sh' '$root/lib/peer/windows.ps1' '$root/bin/agent-bridge'"
+hold_t="$(mktemp -d "${TMPDIR:-/tmp}/ab-hold.XXXXXX")"
+hold() { # <wait> [<seconds until a message lands>]: how long ab_hold held
+  rm -f "$hold_t"/*.json
+  [ -z "${2:-}" ] || ( sleep "$2"; echo '{}' > "$hold_t/.m"; mv "$hold_t/.m" "$hold_t/m.json" ) &
+  AB_WAIT=$1 bash -c 'shopt -s nullglob; eval "$(sed -n "/^ab_hold()/,/^}/p" "$1")"; SECONDS=0; ab_hold "$2"; echo $SECONDS' _ "$root/lib/peer/posix.sh" "$hold_t"
+  wait
+}
+x="$(hold 3)"; if [ "$x" -ge 3 ] && [ "$x" -le 4 ]; then ok "a long poll with nothing to hand over holds until its deadline (${x}s of 3)"; else bad "a long poll held ${x}s, not 3"; fi
+x="$(hold 6 1)"; if [ "$x" -ge 1 ] && [ "$x" -le 3 ]; then ok "a long poll answers as soon as a message lands (${x}s, of 6)"; else bad "a long poll answered after ${x}s with a message there from 1s"; fi
+x="$(hold 0)"; if [ "$x" = 0 ]; then ok "no wait asked: no hold (an older client)"; else bad "held ${x}s with no wait asked"; fi
+x="$(hold 99999)"; if [ "$x" = 0 ]; then ok "a wait that isn't 1 to 3 digits is ignored"; else bad "held ${x}s for an out-of-range wait"; fi
+rm -rf "$hold_t"
 check "help: pair --confirm takes no code (bash)" sh -c "! '$AB' help | grep -q 'confirm <code>'"
 [ -z "$have_pwsh" ] || check "help: pair --confirm takes no code (PowerShell)" sh -c "! pwsh -NoProfile -File '$root/bin/agent-bridge.ps1' help | grep -q 'confirm <code>'"
 if command -v claude >/dev/null 2>&1; then check "claude plugin validate" claude plugin validate "$root"; fi
@@ -588,7 +602,7 @@ pair_flow() { # <label> <client a> <client b> [wrong]
   check "$L: beta lets alpha's key in from alpha's address" grep -q "^from=\"192.0.2.10\",.* $(awk '{ print $2 }' "$A/ssh/agent_bridge_beta_ed25519.pub") agent-bridge alpha to beta\$" "$B/ssh/authorized_keys"
   check "$L: the Host block is above the existing Host, global options stay first" test "$(grep -n '^Host ' "$A/ssh/config" | head -1 | cut -d: -f2-)" = "Host bridge-beta" -a "$(head -1 "$A/ssh/config")" = "ForwardAgent no"
   check "$L: it pins under the alias, strictly" grep -q 'StrictHostKeyChecking yes' "$A/ssh/config"
-  check "$L: peers.json has beta, both ways, and kept the other peer" test "$(jq -c '[.peers.beta.ssh, .peers.beta.back_ssh, .peers.beta.allowed_from[0], .peers.beta.addresses[0], (.peers.keep | type)]' "$A/peers.json")" = '["bridge-beta","bridge-alpha","192.0.2.10","192.0.2.20","object"]'
+  check "$L: peers.json has beta (no way back: done messages come by long poll), and kept the other peer" test "$(jq -c '[.peers.beta.ssh, .peers.beta.back_ssh, .peers.beta.allowed_from[0], .peers.beta.addresses[0], (.peers.keep | type)]' "$A/peers.json")" = '["bridge-beta",null,"192.0.2.10","192.0.2.20","object"]'
   check "$L: beta's view of alpha matches" test "$(jq -c '[.peers.alpha.ssh, .peers.alpha.name, .peers.alpha.os]' "$B/peers.json")" = "[\"bridge-alpha\",\"alpha.local\",\"$os\"]"
   expect_out "$L: discover from beta sees alpha's advertisement as paired" "paired=yes" \
     sh -c "mkdir -p '$T/pair-$L/net/_agent-bridge._tcp'; printf 'alpha\talpha.local\t22\tv=1 name=alpha os=macos ip=192.0.2.10 hk=%s\n' '$(awk '{ print $2 }' "$A/hostkey.pub")' > '$T/pair-$L/net/_agent-bridge._tcp/alpha'; . '$B/env'; $( [ "$3" = sh ] && echo "bash '$root/lib/pair/pair.sh'" || echo "pwsh -NoProfile -File '$root/lib/pair/pair.ps1'") discover --seconds 2"

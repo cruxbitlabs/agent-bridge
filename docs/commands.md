@@ -82,6 +82,7 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `integrate <codex\|antigravity\|gemini\|grok> [--dry-run\|--uninstall]`, `integrate --status` | Set agent-bridge up for another agent CLI ([Other agent CLIs](other-clis.md)). |
 | `hook <event> [--agent <cli>]` | Run by the agent CLIs' hooks: a session's activity into this machine's journal. |
 | `install-cli [--dry-run\|--uninstall\|--status]` | Put `agent-bridge` in your terminal (on your shell's PATH), following the plugin across updates; each Claude Code session does it by itself while it's missing, until `--uninstall` ([Install](install.md#2-agent-bridge-in-your-terminal)). |
+| `link id\|listen\|status` | The off-LAN path, experimental and opt-in: this machine's endpoint id; letting in, through ab-link, the peers whose entry has `"via"`; what's set up ([The link's design](protocol.md#off-the-lan-a-spike-toolsab-link)). |
 | `config [--json]` | The configuration in effect, the files it came from, and the plugin's folder. |
 | `is-job <path>` | Exit 0 when `<path>` is an agent-bridge job worktree (for other cleanup tools). |
 | `version`, `help` | |

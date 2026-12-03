@@ -145,9 +145,10 @@ still prints every event.
   won't take moves to `refused/` instead, with a line in `refused.log`, and the command exits 2.
 - **Pull:** the same call returns the peer's `outbox/<this machine>/` messages, which land in this inbox; a second call
   confirms them so the peer moves them to its `sent/`.
-- **Done messages** from background jobs are pushed by the peer straight away when it can reach this machine
-  (`back_ssh` in the config); otherwise they wait in its outbox until this machine's next exchange, `watch` or
-  `wait-reply` pulls them.
+- **Done messages** from background jobs wait in the peer's outbox until this machine takes them: `watch` holds a
+  long poll with each peer (the peer answers as soon as one lands, else after 45 s), so they arrive in a second or two
+  while a session watches; otherwise the next exchange, `wait-reply` or `task wait` pulls them. Nothing is pushed:
+  the peer needs no key into this machine.
 - **Duplicates** are dropped by id at every step, so a retry after a dropped link never doubles a message.
 - **Over a messages-only link** (the peer's `"link"` is `"messages"`) no script is sent. The peer's sshd runs its own
   `agent-bridge serve --peer <this machine>` for this machine's key, which reads one request on stdin

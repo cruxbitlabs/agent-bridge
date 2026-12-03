@@ -5,8 +5,8 @@
 #
 # Each step gets its own log (steps/NN-name.log) and exit code (steps/NN-name.exit), copied live into log.txt, and a
 # one-line summary (summary.ps1, case-sensitive). The job's exit code is the first failing step's. With fail_fast the
-# rest are skipped after a failure. This machine stays awake meanwhile. A background job then posts a done message to the
-# machine that started it: pushed at once when back_ssh works, otherwise it waits in the outbox for the next exchange.
+# rest are skipped after a failure. This machine stays awake meanwhile. A background job then posts a done message for
+# the machine that started it, into the outbox it takes it from.
 $ErrorActionPreference = 'Continue'
 $jd = $PSScriptRoot
 $job = [IO.File]::ReadAllText("$jd/job.json") | ConvertFrom-Json
@@ -65,21 +65,9 @@ function Write-TaskEvent([string]$Id, [string]$Subject, [string]$Body, $Data, [i
     $tl = "$jobMail/tasks/$($job.task).events"; [void](New-Item -ItemType Directory -Force "$jobMail/tasks")
     if (-not ((Test-Path -LiteralPath $tl) -and ([IO.File]::ReadAllText($tl)).Contains("`"id`":`"$Id`""))) { [IO.File]::AppendAllText($tl, "$line`n") }
 }
-# Push one outbox message to the machine that started the job, when back_ssh works (else the next exchange takes it)
-function Send-Back([string]$Id) {
-    $file = "$outDir/$Id.json"
-    $ssh = (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-    if (-not ($ssh -and $job.back_ssh -and $job.back_recv -and (Test-Path -LiteralPath $file))) { return }
-    if ($job.back_ssh -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { return }   # an ssh Host alias, never an option
-    $si = [Diagnostics.ProcessStartInfo]::new($ssh)
-    foreach ($a in '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '--', $job.back_ssh, $job.back_recv) { $si.ArgumentList.Add($a) }
-    $si.UseShellExecute = $false; $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.RedirectStandardError = $true; $si.CreateNoWindow = $true
-    try {
-        $sp = [Diagnostics.Process]::Start($si)
-        $sp.StandardInput.Write("$Id`t" + [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) + "`n"); $sp.StandardInput.Close()
-        if ($sp.WaitForExit(45000) -and $sp.ExitCode -eq 0) { [IO.File]::Move($file, "$jobMail/sent/$Id.json", $true) } else { try { $sp.Kill($true) } catch { } }
-    } catch { }
-}
+# The machine that started the job takes its messages from this outbox (its watch holds a long poll here, so they arrive
+# in about a second): nothing goes back from this machine by itself, and this machine needs no key into that one.
+function Send-Back([string]$Id) { }
 
 # The machine while the job runs: "<epoch> <cpu %> <free RAM GB>" in metrics.tsv every 5 s (per-step peaks come from it)
 $metrics = "$jd/metrics.tsv"; [IO.File]::WriteAllText($metrics, '')

@@ -16,8 +16,6 @@ if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
 $global:LASTEXITCODE = 0
 $Inv = [Globalization.CultureInfo]::InvariantCulture
-# The way back is an ssh Host alias, never an option: anything else is dropped (done messages then wait in the outbox)
-if ($AB_BACK_SSH -and $AB_BACK_SSH -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { $AB_BACK_SSH = ''; $AB_BACK_RECV = '' }
 if ($AB_REPO -match '^~[/\\]') { $AB_REPO = $HOME + $AB_REPO.Substring(1) }
 if ($AB_BUILD_ROOT -match '^~[/\\]') { $AB_BUILD_ROOT = $HOME + $AB_BUILD_ROOT.Substring(1) }
 $Repo = ($AB_REPO -replace '\\', '/').TrimEnd('/')
@@ -293,7 +291,7 @@ function Op-JobStart {
     foreach ($kv in ((Get-Unb64 $AB_ENV_B64) -split "`n")) { if ($kv -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { $envMap[$Matches[1]] = $Matches[2] } }
     $job = [ordered]@{ name = $Name; origin = $Pfx; peer = $AB_PEER; wt = $wt; build = (Get-BuildDir $Name); bridge = $Bridge; mail = $Mail
         bg = ($AB_BG -eq '1'); session = $AB_SESSION; reply_to = $AB_REPLY_TO; fail_fast = ($AB_FAIL_FAST -eq '1'); task = $AB_TASK; task_floor = $(if (Get-Variable AB_TASK_FLOOR -ErrorAction SilentlyContinue) { [string]$AB_TASK_FLOOR } else { '0' }); max_jobs = $AB_MAX_JOBS
-        back_ssh = $AB_BACK_SSH; back_recv = $AB_BACK_RECV; steps = @($steps | ForEach-Object Id); env = $envMap
+        steps = @($steps | ForEach-Object Id); env = $envMap
         cargo_target = ($AB_CARGO_TARGET -ne '0'); jobs = $AB_JOBS; started = (Get-Date -Format o); project = $ProjName
         expect = @((Get-Unb64 $AB_EXPECT_B64) -split "`n" | Where-Object { $_ })
         local_appdata = $env:LOCALAPPDATA }   # (the runner starts through WMI, with the account's default environment)
@@ -371,29 +369,8 @@ function Op-Doctor {
         if ($n) { Say warn "$n message(s) wait in $AB_PEER's outbox (agent-bridge $AB_PEER exchange)" } else { Say ok 'outbox empty' }
     }
     "OUTBOXES=" + $(if ($noRepo) { '' } else { (@(Get-ChildItem -LiteralPath "$Mail/outbox" -Directory -ErrorAction SilentlyContinue) | ForEach-Object Name) -join ' ' })
-    if ($AB_BACK_SSH) {
-        # From a process outside this SSH session: Windows ssh.exe hangs inside one
-        $tmp = Join-Path $env:TEMP "agent-bridge-doctor-$PID"
-        $script = @'
-try {
-    $si = [Diagnostics.ProcessStartInfo]::new('ssh')
-    foreach ($a in '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-E', '__TMP__.log', '--', '__ALIAS__', 'exit 0') { $si.ArgumentList.Add($a) }
-    $si.UseShellExecute = $false; $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
-    $p = [Diagnostics.Process]::Start($si); $p.StandardInput.Close()
-    $rc = if (-not $p.WaitForExit(25000)) { $p.Kill($true); 'timeout' } else { $p.ExitCode }
-} catch { $rc = "error: $($_.Exception.Message)" }
-Set-Content -LiteralPath '__TMP__.rc' -Value $rc
-'@
-        $script = $script.Replace('__TMP__', $tmp.Replace("'", "''")).Replace('__ALIAS__', $AB_BACK_SSH.Replace("'", "''"))
-        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
-        [void](Start-Detached "`"$Pwsh`" -NoProfile -NonInteractive -EncodedCommand $enc" $env:TEMP)
-        $deadline = (Get-Date).AddSeconds(35)
-        while (-not (Test-Path -LiteralPath "$tmp.rc") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-        $rc = Read-Text "$tmp.rc"
-        if ($rc -eq '0') { Say ok "$AB_PEER -> $Pfx ($AB_BACK_SSH): the way back works (done messages arrive at once)" }
-        else { Say warn "$AB_PEER -> $Pfx ($AB_BACK_SSH) failed ($(if ($rc) { $rc } else { 'no answer' })): $((Get-Content -LiteralPath "$tmp.log" -ErrorAction SilentlyContinue | Select-Object -Last 1)). Done messages wait in the outbox until the next exchange." }
-        Remove-Item -LiteralPath "$tmp.rc", "$tmp.log", "$tmp.out" -ErrorAction SilentlyContinue
-    } else { Say ok "no back_ssh set: done messages wait in $AB_PEER's outbox until the next exchange, watch or wait-reply" }
+    # (nothing goes back from here by itself: the asking machine's watch takes done messages from this outbox)
+    Say ok "done messages for $Pfx wait in this outbox until its watch (a long poll), exchange or wait-reply takes them"
     "EPOCH=$([DateTimeOffset]::Now.ToUnixTimeSeconds())"; "AB_VER=$(Get-AbInstalledVersion)"
     $global:LASTEXITCODE = 0
 }
@@ -681,6 +658,26 @@ function Save-Rejected([string]$File, [string]$Id, [string]$From, [string]$Why) 
     $rd = "$Mail/rejected"; if (-not (Test-Path -LiteralPath $rd)) { [void](New-Item -ItemType Directory -Force $rd) }
     [IO.File]::Move($File, "$rd/$Id.json", $true)
     [IO.File]::AppendAllText("$Mail/rejected.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$Id`t$From`t$Why`n")
+    Register-AbBad $From
+}
+# The circuit breaker (the same as the clients'): a machine that delivered 5 messages this one rejected within 10
+# minutes is paused for 10 (paused\<machine> in this machine's state folder); while it is, what it brings isn't taken
+# (no ACK: it stays in its outbox, and comes again by itself once it resumes)
+function Get-AbPausedDir { Join-Path $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }) 'paused' }
+function Test-AbPaused([string]$p) {
+    $f = Join-Path (Get-AbPausedDir) $p
+    if (-not (Test-Path -LiteralPath $f)) { return $false }
+    $u = (try { [IO.File]::ReadAllLines($f) } catch { @('') })[0]
+    $u -cmatch '\A[0-9]{1,18}\z' -and [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt [long]$u
+}
+function Register-AbBad([string]$p) {
+    if (Test-AbPaused $p) { return }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $rl = @(try { [IO.File]::ReadAllLines("$Mail/rejected.log") } catch { @() })
+    $n = @($rl | Where-Object { $f = $_ -split "`t", 4; $f.Count -eq 4 -and $f[2] -ceq $p -and $f[0] -cmatch '\A[0-9]{1,18}\z' -and [long]$f[0] -ge $now - 600 }).Count
+    if ($n -lt 5) { return }
+    try { [void](New-Item -ItemType Directory -Force (Get-AbPausedDir)); [IO.File]::WriteAllText((Join-Path (Get-AbPausedDir) $p), "$($now + 600)`n") } catch { }
+    [IO.File]::AppendAllText("$Mail/rejected.log", "$now`t-`t$p`t$n rejected messages from $p in 10 minutes: nothing is taken from it for 10 minutes (it resumes by itself)`n")
 }
 # LIVELIST, then "LIVE <name> <id>" for each agent session that is live here in this project (the activity journal's:
 # not ended, seen in the last day), so a sender learns at once when nobody by the name it wrote to is there
@@ -697,14 +694,35 @@ function Get-LiveLines {
         if ($s.state -ceq 'waiting' -and ($now - $u) -ge 180) { "WAITS $n $($s.session) $u $($now - $u)" }
     }
 }
+# A long poll (as posix.sh's ab_hold): when the asking machine brought nothing and nothing waits for it here, hold the
+# answer up to AB_WAIT seconds (45 at most) until a message for it lands in <outbox> (writers move whole files into
+# place). Bounded: it ends at the deadline whatever happens, and sooner when the asker is gone.
+function Wait-Outbox([string]$Out) {
+    $w = [string](Get-Variable AB_WAIT -ValueOnly -ErrorAction SilentlyContinue)
+    if ($w -notmatch '^\d{1,3}$' -or [int]$w -le 0) { return }
+    $end = [DateTime]::UtcNow.AddSeconds([Math]::Min([int]$w, 45)); $beat = [DateTime]::UtcNow.AddSeconds(5)
+    $parent = try { (Get-Process -Id $PID).Parent } catch { $null }
+    while ($true) {
+        if (@(Get-ChildItem -LiteralPath $Out -Filter '*.json' -File -ErrorAction SilentlyContinue).Count) { return }
+        if ([DateTime]::UtcNow -ge $end) { return }
+        # It ends itself as soon as the asker is gone, without relying on sshd: its parent ended, or an empty line
+        # (which every client skips) can't be written any more
+        if ($parent -and $parent.HasExited) { exit 0 }
+        if ([DateTime]::UtcNow -ge $beat) { try { [Console]::Out.WriteLine(''); [Console]::Out.Flush() } catch { exit 0 }; $beat = [DateTime]::UtcNow.AddSeconds(5) }
+        Start-Sleep -Milliseconds 1000
+    }
+}
 function Op-Exchange {
     # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
     if (-not $AB_MACHINE -and -not (Test-Repo)) { 'NOREPO'; return }
     Initialize-Bridge
     Get-LiveLines
+    $brought = 0; $paused = Test-AbPaused $Pfx
     foreach ($line in ((Get-Unb64 $AB_INCOMING) -split "`n")) {
         $parts = $line.Trim() -split "`t", 2
         if ($parts[0] -notmatch '^[A-Za-z0-9-]+$') { continue }
+        $brought++
+        if ($paused) { continue }   # (not taken, not acknowledged: it comes again once the pause is over)
         $id = $parts[0]; $dst = "$Mail/inbox/$id.json"; $b = if ($parts.Count -eq 2) { $parts[1] } else { '' }
         if (Test-Path -LiteralPath "$Mail/rejected/$id.json") { "REJECTED $id it was rejected before (see rejected.log there)" }
         elseif (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Mail/archive/$id.json")) {
@@ -717,6 +735,7 @@ function Op-Exchange {
         }
         "ACK $id"
     }
+    if (-not $brought) { Wait-Outbox "$Mail/outbox/$Pfx" }
     foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/outbox/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
         "MSG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
     }
@@ -848,6 +867,14 @@ function Invoke-AbOp([string]$Op) {
         rm_bundles = 'Op-RmBundles'; remove = 'Op-Remove'; locate = 'Op-Locate'; result = 'Op-Result'; clean_scan = 'Op-CleanScan'; sweep = 'Op-Sweep'; run = 'Op-Run'
         exchange = 'Op-Exchange'; confirm = 'Op-Confirm'; ping = 'Op-Ping'; locate_repo = 'Op-LocateRepo'; activity = 'Op-Activity' }
     if (-not $map.ContainsKey($Op)) { Fail "unknown operation '$Op' (client and peer versions differ?)" }
+    # The machines that start work here (used-by\<machine>): with what this machine starts elsewhere (started-on\), it
+    # tells which way trust goes, so that a key kept only as a way back can go by itself (lib/pair/trust.ps1)
+    if ($Op -cin 'job_start', 'sync', 'run', 'checkout_update' -and $Pfx -cne $AB_PEER) {
+        try {
+            $u = Join-Path $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }) 'used-by'
+            [void](New-Item -ItemType Directory -Force $u); [IO.File]::WriteAllText((Join-Path $u $Pfx), "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n")
+        } catch { }
+    }
     if ($Op -notin 'ping', 'locate_repo', 'activity', 'doctor' -and -not $AB_MACHINE -and (Test-Tracked)) { Fail $TrackedMsg }   # (doctor says it as a FAIL line)
     $journal = [bool](Get-Command Add-AbjEvent -ErrorAction SilentlyContinue) -and $Pfx -ne $AB_PEER   # (a machine's own monitor reading itself: nothing)
     $quiet = $Op -in 'ping', 'exchange', 'confirm', 'status', 'activity', 'logs', 'wait', 'ls', 'result', 'locate', 'clean_scan', 'rm_bundles', 'sync_prep', 'checkout_prep', 'fetch_prep', 'check', 'doctor', 'locate_repo'

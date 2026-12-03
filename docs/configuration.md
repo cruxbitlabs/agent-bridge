@@ -44,7 +44,6 @@ merged JSON.
       "build_dir": "D:/builds",
       "jobs": 8,
       "max_jobs": 2,
-      "back_ssh": "bridge-laptop",
       "allowed_from": ["192.0.2.0/24"]
     },
     "linuxbox": {
@@ -89,7 +88,7 @@ More in `examples/peers.example.json` and `examples/agent-bridge.example.json`.
 | `presets` | Named commands for `job --preset`: a string (one step) or a list (one step each), written in the peer's shell. |
 | `activity.level` | (user file) What the [activity journal](monitor.md) keeps of agent sessions: `off`, `sessions` (state only), `tools` (and each tool call: its name and a short, redacted detail), `prompts` (and the first line of each prompt, redacted). Default: `prompts` once this machine has a peer, `sessions` before. |
 | `inbox.from` | (your own files) What this machine does with each peer's messages: `{"buildbox": "hold"}`. `accept` (the default), `hold` (they wait for you: `agent-bridge inbox --held`, `inbox --release <id>`), or `refuse` (rejected, and the sender is told). |
-| `inbox.max_per_minute` | (your own files) Beyond this many messages from one peer within a minute, the rest are held for you. Not set: no limit. |
+| `inbox.max_per_minute` | (your own files) How many messages a minute are taken from one peer. Beyond that the rest wait in its outbox and come with the next exchange, so two agents answering each other can't run away. Not set: 60. |
 | `watch.auto` | (your own files) `false`: the plugin's monitor (`watch --quiet`) stays silent in this project. The shared `.agent-bridge.json` can't set it. |
 | `watch.channel` | (your own files) `true`: delivery goes through the [Claude Code channel](messages-and-tasks.md#as-a-claude-code-channel-preview) and the monitors stay silent. Set it only where Claude Code is started with that channel. |
 | `fleet.accept` | (user file) `true`: while `advertise` runs, answer a fleet member's `pair --fleet` by itself. Set with `agent-bridge fleet accept on\|off`. |
@@ -114,7 +113,9 @@ More in `examples/peers.example.json` and `examples/agent-bridge.example.json`.
 | `shell` | macOS/Linux: the shell for job steps and `run`. Default: the user's login shell if it's bash, zsh or sh, else bash. |
 | `env` | Environment variables for jobs on this peer (winning over the top-level ones). |
 | `presets` | Presets for this peer (winning over the top-level ones of the same name). |
-| `back_ssh` | The peer's own alias for this machine, so its background jobs push their done message at once, and `doctor` checks the way back. Without it, done messages wait until your next exchange. Pairing sets it. |
+| `via` | Experimental and opt-in, the off-LAN path: `{"ab_link": "<the peer's endpoint id>", "relay": "none" \| "n0", "addr": "<ip:udp port>"}`. SSH reaches the peer through `ab-link dial` as its `ProxyCommand` (the host-key pin and key login stay the same), and `agent-bridge link listen` on that peer lets this machine in by the same id. `relay` `none` (the default) uses no outside service and needs `addr`; `n0` uses n0's public relays and lookup (a third party: they see ids, addresses and timing, never content). ab-link is `AGENT_BRIDGE_AB_LINK`, or on PATH ([The link's design](protocol.md#off-the-lan-a-spike-toolsab-link)). |
+| `require_pq` | `true`: use only a post-quantum key exchange with this peer (ML-KEM or sntrup761 hybrids, of the ones this machine's OpenSSH has), and refuse to connect otherwise. Given on ssh's command line, never written to `~/.ssh/config` (every OpenSSH on the machine reads that file, and a name one of them doesn't know breaks them all). `doctor` shows which key exchange the link uses either way. |
+| `back_ssh` | No longer used (0.7 and earlier: a way back for done messages). Done messages come by `watch`'s long poll, so the peer needs no key into this machine; pairing removes the key from the entry. |
 | `allowed_from` | The addresses or networks the peer accepts this machine from (its `from=` and firewall rule), for `doctor`'s check. Pairing sets it. |
 | `link` | `"messages"`: this peer takes only messages from this machine (it paired with `--messages-only`). `ping` notes it by itself. Messages, tasks, `sessions`, `wait-idle` and `ping` work; jobs, `sync`, `run` and the rest say why they don't. `repo` isn't needed: the peer finds its own clone. |
 

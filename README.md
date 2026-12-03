@@ -87,6 +87,7 @@ PowerShell 7.4+ on Windows. `agent-bridge pair --check` tells you what's missing
 | [Security](docs/security.md) | What protects the link, and what agents can and can't do |
 | [Troubleshooting](docs/troubleshooting.md) | Messages you may see, and what to do |
 | [How it works](docs/how-it-works.md) | The architecture; compared with Claude Code's Remote Control |
+| [The link's design](docs/protocol.md) | Why SSH, what was weighed against it, and the off-LAN path |
 | [Development](docs/development.md) | The two implementations, tests, releasing |
 
 ## Security in short

@@ -106,6 +106,8 @@ if [ "$what" = install-cli ]; then
       if [ ! -e "$no_cli" ]; then did "write $no_cli (Claude Code sessions leave the command out from now on; agent-bridge install-cli brings it back)"; run mkdir -p "$(dirname "$no_cli")"; run touch "$no_cli"; fi
       echo "(other agent CLIs set up with integrate use them too: run integrate <cli> --uninstall for those)" ;;
     auto)   # from the plugin's session hook: quiet, and never in the owner's way
+      # (one-way trust, kept by itself: a key here that only served as a way back goes; lib/pair/trust.sh, logged)
+      bash "$(cd "$(dirname "${BASH_SOURCE[0]}")/../pair" && pwd)/trust.sh" --quiet > /dev/null 2>&1 || true
       [ ! -e "$no_cli" ] || exit 0
       [ ! -e "$wrapper" ] || [ -L "$wrapper" ] || is_ours "$wrapper" || exit 0
       cli_install > /dev/null 2>&1 || true ;;

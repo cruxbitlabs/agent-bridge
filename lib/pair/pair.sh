@@ -326,15 +326,15 @@ do_limit() {
 }
 ak_rm() { local f t; f="$(ak_file)"; [ -f "$f" ] || return 0; t=" $(ak_tag "$1")"; awk -v t="$t" 'substr($0, length($0) - length(t) + 1) != t' "$f" | write_atomic "$f" 600; }
 
-cfg_set_peer() { # <peer> <os> <host> <ips> <back_ssh or ""> <allowed_from or "">
+cfg_set_peer() { # <peer> <os> <host> <ips> <unused> <allowed_from or "">
   mkdir -p "$(dirname "$user_cfg")"
   [ ! -f "$user_cfg" ] || CFG="$(cat "$user_cfg")"   # what's there now (another command may have changed it meanwhile)
   [ -f "$user_cfg" ] && backup_once "$user_cfg"
   "$jq" --arg self "$self" --arg p "$1" --arg os "$2" --arg host "$3" --arg ips "$4" --arg back "$5" --arg af "$6" '
     .self //= $self
     | .peers[$p] = ((.peers[$p] // {}) * ({ssh: ("bridge-" + $p), os: $os, name: $host, addresses: ($ips | split(","))}
-        + (if $back != "" then {back_ssh: $back} else {} end)
-        + (if $af != "" then {allowed_from: ($af | split(","))} else {} end)))' <<< "$CFG" | write_json "$user_cfg" 600
+        + (if $af != "" then {allowed_from: ($af | split(","))} else {} end)))
+    | del(.peers[$p].back_ssh)' <<< "$CFG" | write_json "$user_cfg" 600   # (0.7 and earlier: a way back for done messages; they come by long poll now)
   CFG="$(cat "$user_cfg")"
 }
 cfg_rm_peer() {

@@ -55,6 +55,7 @@ function Get-AbMsgReason([string]$Text, [string]$Id = '', [string]$From = '', [s
         $e = G $r 'seq'; if ($null -ne $e -and -not (Whole $e 0 9999999999)) { return 'seq is not a whole number' }
         $e = G $r 'priority'; if ($null -ne $e -and -not ((IsStr $e) -and $e.GetString() -cin 'low', 'normal', 'high', 'urgent')) { return 'priority is not low, normal, high or urgent' }
         $e = G $r 'due_at'; if ($null -ne $e -and -not (Line $e 64)) { return 'due_at is not a short line' }
+        $e = G $r 'expires_epoch'; if ($null -ne $e -and -not (Whole $e 0 9999999999)) { return 'expires_epoch is not a whole number of seconds' }
         if ($null -ne $data -and $data.ValueKind -ne 'Object') { return 'data is not an object' }
         $e = G $r 'refs'; if ($null -ne $e -and $e.ValueKind -ne 'Object') { return 'refs is not an object' }
         $e = G $r 'attachments'

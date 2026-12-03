@@ -22,6 +22,8 @@ ver_of() { sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/
 ver_lt() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | head -1)" = "$1" ]; }
 real() { local p=$1; command -v cygpath >/dev/null 2>&1 && p="$(cygpath -u "$p")"; (cd "$p" 2>/dev/null && pwd -P); }
 mine="$(ver_of "$plugin")"
+# One-way trust, kept by itself: a key here that only served as a way back goes (lib/pair/trust.sh says which)
+[ "$mode" != update ] || bash "$plugin/lib/pair/trust.sh" || true
 
 # --- A git clone (a developer's copy): its branch, fast-forwarded from its upstream ---
 if [ -e "$plugin/.git" ]; then

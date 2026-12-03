@@ -56,12 +56,13 @@ copy or send a private key. Peer name: `$ARGUMENTS` (ask if empty: short, lowerc
    the plugin's `examples/peers.example.json`): `self`, and under `peers.<name>`: `ssh` (the alias), `os`,
    `repo` (or `repos` per project), `allowed_from` (this machine's IPs or network), and optionally `addresses` (the
    peer's addresses, tried when its name doesn't resolve), `build_dir`, `jobs` (a cap on parallel build jobs, for a
-   Windows machine that runs out of commit memory), `back_ssh` (the peer's alias for this machine, once the reverse link
-   exists). Project-wide presets can go in the repo's `.agent-bridge.json`.
+   Windows machine that runs out of commit memory), `require_pq` (only a post-quantum key exchange with it).
+   Project-wide presets can go in the repo's `.agent-bridge.json`.
 7. **Check.** `agent-bridge <peer> doctor`, and fix what it reports. If the peer's repo doesn't ignore
    `.claude/worktrees/`, suggest adding it to that repo's `.gitignore` (or its `.git/info/exclude`).
-8. **The other direction (optional).** For done messages to arrive at once and for the peer's agent to use this
-   machine, repeat steps 2 to 7 from the peer, with the roles swapped, then set `back_ssh` on both sides.
+8. **The other direction (optional).** Only if the peer's agent should use this machine too: repeat steps 2 to 7
+   from the peer, with the roles swapped. Done messages don't need it: this machine's `watch` takes them from the
+   peer (a long poll), so the peer needs no key into this one.
 
 Ask before installing anything, and never widen the link (more addresses, a wider network, forwarding, a password
 login, a port open to everyone) without the user's explicit OK. The user runs the peer-side scripts; never change a
