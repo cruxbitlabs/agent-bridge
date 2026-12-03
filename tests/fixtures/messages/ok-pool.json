@@ -1,0 +1,1 @@
+{"id":"ID","from":"beta/x","to":"alpha/any","subject":"s","body":"b","created_epoch":5,"kind":"task","task":"t1","data":{"event":"created","title":"t","pool":true,"pool_peers":["alpha","gamma"],"lease_s":1800}}

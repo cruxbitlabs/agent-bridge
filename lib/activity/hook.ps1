@@ -59,7 +59,8 @@ try {
         }
         $mtop = "$(git -C $mcwd rev-parse --show-toplevel 2>$null)"
         if ($mtop) {
-            $br = ("$(git -C $mcwd symbolic-ref --short -q HEAD 2>$null)" -replace '[^A-Za-z0-9._/-]', ''); if ($br.Length -gt 80) { $br = $br.Substring(0, 80) }
+            $br = if ($env:AGENT_BRIDGE_SESSION) { $env:AGENT_BRIDGE_SESSION } else { "$(git -C $mcwd symbolic-ref --short -q HEAD 2>$null)" }   # (the session's name, as the client has it)
+            if (-not $br) { $br = Split-Path -Leaf $mtop }; $br = $br -replace '[^A-Za-z0-9._/-]', '-'; if ($br.Length -gt 200) { $br = $br.Substring(0, 200) }
             $mg = "$(git -C $mtop rev-parse --git-common-dir 2>$null)" -replace '\\', '/'; if (-not [IO.Path]::IsPathRooted($mg)) { $mg = "$mtop/$mg" }
             $mb = ([IO.Path]::GetFullPath($mg).TrimEnd('\', '/')) + '/agent-bridge-mail'   # the mailbox: in the clone's own git folder
             # (a mailbox a repository brought isn't one)

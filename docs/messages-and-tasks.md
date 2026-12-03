@@ -134,6 +134,20 @@ Only the assignee's machine can accept, start, report progress, block, finish or
 cancel it or reassign it to another session (`task reassign <task> --to <session>`); either can add a `task note`.
 Both machines check every event, so a mix-up can't move someone else's task.
 
+**A pool: the first machine to claim it gets it.** `agent-bridge task new "Run the Linux matrix" --pool` offers a
+task to every peer (`--to @<role>` for sessions with that role there; `--lease 2h`, 30 minutes by default).
+- **Claiming:** an agent on any of those machines runs `task claim <task>`. The claim goes to the creator's machine,
+  which gives the task to the earliest claim (by its stamp, then its name) and tells every machine it was offered
+  to (`assigned`). Until then the claimer can't start it; a claim that came later is simply not chosen.
+- **The lease:** the assignee's events (accepted, started, progress, blocked, and a job's step reports) renew it.
+  One that sends nothing for the lease gives the task back: the creator's machine reopens it (`reopened`), and any
+  of them can claim it again. Nobody is asked: the creator's watch does it, and says `pool task=... assigned to=...`
+  or `... reopened`.
+- **Seeing it:** `task ls` shows `to=pool` and the machines it was offered to; the digest on those machines says
+  `open in the pool (agent-bridge task claim <task>)`. The MCP tools: `submit_task` with `pool: true`, and
+  `task_update` with `action: claim`.
+- **Limits:** a pool task can't use `--after` yet, and a peer older than 0.12 isn't offered one.
+
 **Order and subtasks.** A task can name the tasks it comes after (`--after <task>,...`, tasks this machine knows)
 and its parent (`--parent <task>`).
 - **The order is kept by itself.** A task whose `--after` tasks aren't all done yet stays here, `waiting` in

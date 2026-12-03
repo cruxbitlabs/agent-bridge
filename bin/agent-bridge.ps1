@@ -130,7 +130,7 @@ function Test-Ver([string]$v) { $v -match '^\d{1,4}(\.\d{1,4}){1,3}$' }
 # (AB_VER), kept per mailbox in .ver-<peer>: a version, "-" (no plugin there) or "old" (an exchange that didn't say:
 # a peer from before 0.12). A feature needs that version or later. Not known yet (no exchange so far): it still goes
 # (each row is the release that ships the feature: if log and role ship after subscribe, their rows move with them)
-function Get-FeatureMin([string]$F) { switch -CaseSensitive ($F) { 'subscribe' { '0.12.0' } 'log' { '0.12.0' } 'role' { '0.12.0' } default { '0.0.0' } } }
+function Get-FeatureMin([string]$F) { switch -CaseSensitive ($F) { 'subscribe' { '0.12.0' } 'log' { '0.12.0' } 'role' { '0.12.0' } 'pool' { '0.12.0' } default { '0.0.0' } } }
 function Test-VerWord([string]$V) { (Test-Ver $V) -or $V -ceq '-' -or $V -ceq 'old' }
 function Get-PeerVer([string]$Name) {
     $files = @("$MBox/.ver-$Name"); if ($Mail) { $files = @("$Mail/.ver-$Name") + $files }
@@ -771,7 +771,7 @@ function Test-LoopGuard([string]$Path, [string]$Id) {
             [void](New-Item -ItemType Directory -Force "$Mail/repeats"); try { [IO.File]::Move($Path, "$Mail/repeats/$Id.json", $true) } catch { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
             [IO.File]::AppendAllText("$Mail/repeats.log", "$now`t$Id`t$from`n"); return $false } }
     if (-not @($lines | Where-Object { $_.EndsWith(" $Id") }).Count) { [IO.File]::AppendAllText($r, "$now $key $Id`n") }
-    if ((Get-Random -Maximum 32) -eq 0) { [IO.File]::WriteAllLines($r, [string[]]@($lines | Where-Object { [long](($_ -split ' ')[0]) -ge $now - 600 })) }
+    if ((Get-Random -Maximum 32) -eq 0) { [IO.File]::WriteAllLines($r, [string[]]@([IO.File]::ReadAllLines($r) | Where-Object { [long](($_ -split ' ')[0]) -ge $now - 600 })) }
     $max = Get-MaxChain; if ($max -le 0) { return $true }
     $cf = "$cd/$th"; $cl = if (Test-Path -LiteralPath $cf) { @([IO.File]::ReadAllLines($cf)) } else { @() }
     if (@($cl | Where-Object { $_.EndsWith(" $Id") }).Count) { return $true }   # (counted already: this file was looked at before)
@@ -846,7 +846,11 @@ function Assert-MsgId([string]$Id) { if ($Id -cnotmatch '\A[A-Za-z0-9-]{1,128}\z
 function Get-VettedMsg([string]$Id) {
     $f = Find-Msg $Id; if (-not $f) { Stop-Usage "no message $Id on this machine (agent-bridge inbox)" }
     if ($f -like "$Mail/inbox/*" -and -not (Test-InboxFile ([IO.FileInfo]::new($f)))) {
-        Stop-Usage "$Id isn't a message agent-bridge reads ($((([IO.File]::ReadAllLines("$Mail/rejected.log") | Select-Object -Last 1) -split "`t", 4)[3])): it is in $Mail/rejected/ now"
+        if (Test-Path -LiteralPath "$Mail/deferred/$Id.json") { Stop-Usage "$Id is paused by the loop guard (deferred/): it comes back at the owner's next prompt or in 30 minutes" }
+        if (Test-Path -LiteralPath "$Mail/repeats/$Id.json") { Stop-Usage "$Id repeats a message taken in the last 10 minutes: it is in repeats/, not shown" }
+        if (Test-Path -LiteralPath "$Mail/held/$Id.json") { Stop-Usage "$Id is held for the owner by this machine's inbox rules (agent-bridge inbox --held)" }
+        $why = if (Test-Path -LiteralPath "$Mail/rejected.log") { ((@([IO.File]::ReadAllLines("$Mail/rejected.log")) | Select-Object -Last 1) -split "`t", 4)[3] } else { '' }
+        Stop-Usage "$Id isn't a message agent-bridge reads ($why): it is in $Mail/rejected/ now"
     }
     $f
 }
@@ -1047,7 +1051,7 @@ function Test-ChannelFlag {
     $false
 }
 function Test-ChannelOn {
-    if ($Cfg.watch -is [Collections.IDictionary] -and $Cfg.watch.Contains('channel')) { return $Cfg.watch.channel -eq $true }
+    if ($Cfg.watch -is [Collections.IDictionary] -and $Cfg.watch.channel -is [bool]) { return $Cfg.watch.channel }
     Test-ChannelFlag
 }
 function Format-Event($m) {
@@ -1436,6 +1440,7 @@ function Get-OverlapChanges([bool]$Own) {
     $ef = @(Get-ChildItem -LiteralPath $Mail -Force -File -Filter '.edits-*' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '\.tmp-' -and $_.Length })
     if (-not $ef.Count) { return }
     $mine = @(Get-LocalEdits); if (-not $mine.Count) { return }
+    $myBr = "$(git -C $(if ($Here) { $Here } else { '.' }) symbolic-ref --short -q HEAD 2>$null)"
     foreach ($f in $ef) {
         $p = $f.Name.Substring(7); if (-not $Peers.Contains($p)) { continue }
         foreach ($l in @(try { [IO.File]::ReadAllLines($f.FullName) } catch { @() })) {
@@ -1443,7 +1448,7 @@ function Get-OverlapChanges([bool]$Own) {
             $b = $Matches[1]; $ts = [long]$Matches[2]; $path = $Matches[3]
             if ($path.StartsWith('/') -or "/$path/" -like '*/../*') { continue }
             $k = "$p/$b $path"; if ($script:Overlaps.ContainsKey($k)) { continue }
-            $hit = @($mine | Where-Object { $_.path -ceq $path -and (-not $Own -or $_.branch -ceq $Session) })[0]
+            $hit = @($mine | Where-Object { $_.path -ceq $path -and (-not $Own -or $_.branch -ceq $myBr) })[0]
             if (-not $hit) { continue }
             $script:Overlaps[$k] = $true
             "overlap: $p/$b also edited $path $([Math]::Floor(($now - $ts) / 60))m ago, by $p's own report ($($hit.branch) here edited it $([Math]::Floor(($now - [long]$hit.ts) / 60))m ago): agree who changes it (agent-bridge msg $b ...)"
@@ -1506,7 +1511,9 @@ function Import-Received {
     if (-not $got) { return }
     try { Import-ReceivedLocked; $script:Ingested = $true } finally { Remove-Item -LiteralPath $ld -Recurse -Force -ErrorAction SilentlyContinue }
     if ($script:Subscribed) { Send-IdleNow }
+    if (Test-Path -LiteralPath "$Mail/deferred") { Invoke-ReleaseDeferred }
     if (Test-Path -LiteralPath "$Mail/waiting") { Invoke-ReleaseWaiting }
+    if (Test-Path -LiteralPath "$Mail/pool") { Invoke-PoolTick }
 }
 function Import-ReceivedLocked {
     foreach ($f in Get-InboxFiles) {
@@ -1630,7 +1637,8 @@ function Send-IdleNow {   # the subscriptions just taken in, for sessions that a
 $TaskFrom = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (exact names: "Done" is not "done", as in the bash client's fold)
 foreach ($kv in @{ accepted = @('proposed'); declined = @('proposed'); started = @('proposed', 'accepted', 'blocked'); progress = @('proposed', 'accepted', 'running', 'blocked')
         blocked = @('accepted', 'running'); done = @('proposed', 'accepted', 'running', 'blocked'); failed = @('proposed', 'accepted', 'running', 'blocked')
-        cancelled = @('proposed', 'accepted', 'running', 'blocked'); reassigned = @('proposed', 'accepted', 'blocked', 'declined') }.GetEnumerator()) { $TaskFrom[$kv.Key] = $kv.Value }
+        cancelled = @('proposed', 'open', 'accepted', 'running', 'blocked'); reassigned = @('proposed', 'accepted', 'blocked', 'declined')
+        claimed = @('open'); assigned = @('open'); reopened = @('accepted', 'running', 'blocked') }.GetEnumerator()) { $TaskFrom[$kv.Key] = $kv.Value }
 $TaskTerminal = @('done', 'failed', 'declined', 'cancelled')
 # key=value lines (the peer's status) as {machine, jobs, who}: "quoted" values are JSON strings, numbers become numbers
 function ConvertFrom-KvLine([string]$Line) {
@@ -1738,8 +1746,10 @@ function Get-TaskFold([object[]]$Events) {
         if ($ev -ceq 'created') {
             if ($t.Contains('id')) { $okEv = $false }
             else {
-                foreach ($kv in ([ordered]@{ id = $e.task; title = $(if ($e.data.title) { $e.data.title } else { $e.subject }); details = $e.body; creator = $e.from; assignee = $e.to
-                        state = 'proposed'; pct = 0; parent = $e.data.parent; after = @(if ($e.data.after) { $e.data.after }); priority = $(if ($e.priority) { $e.priority } else { 'normal' })
+                $pool = $e.data.pool -eq $true
+                foreach ($kv in ([ordered]@{ id = $e.task; title = $(if ($e.data.title) { $e.data.title } else { $e.subject }); details = $e.body; creator = $e.from; assignee = $(if ($pool) { '' } else { $e.to })
+                        state = $(if ($pool) { 'open' } else { 'proposed' }); pool = $pool; pool_peers = @(if ($e.data.pool_peers) { $e.data.pool_peers })
+                        lease_s = $(if ($null -ne $e.data.lease_s) { [long]$e.data.lease_s } else { 1800L }); claims = @(); lease_until = $null; round = 0; pct = 0; parent = $e.data.parent; after = @(if ($e.data.after) { $e.data.after }); priority = $(if ($e.priority) { $e.priority } else { 'normal' })
                         due_at = $e.due_at; job = $e.data.job; branch = $e.data.branch; exit = $null; created_at = $e.created_at; created_epoch = $e.created_epoch
                         updated_at = $e.created_at; updated_epoch = $e.created_epoch }).GetEnumerator()) { $t[$kv.Key] = $kv.Value }
             }
@@ -1748,6 +1758,9 @@ function Get-TaskFold([object[]]$Events) {
             $cm = ([string]$t.creator -split '/')[0]; $am = ([string]$t.assignee -split '/')[0]
             $allowed = if ($ev -cin 'accepted', 'declined', 'started', 'progress', 'blocked', 'done', 'failed') { $who -ceq $am } elseif ($ev -ceq 'cancelled') { $who -ceq $cm }
                 elseif ($ev -ceq 'reassigned') { $who -ceq $cm -and (([string]$e.data.assignee -split '/')[0]) -ceq $am }   # (to a session on the same machine)
+                elseif ($ev -ceq 'claimed') { $t.pool -and $who -cne $cm }   # (a pool task: any machine it was offered to may claim it,
+                elseif ($ev -ceq 'assigned') { $t.pool -and $who -ceq $cm -and @($t.claims | Where-Object { $_.from -ceq [string]$e.data.assignee }).Count -gt 0 }
+                elseif ($ev -ceq 'reopened') { $t.pool -and $who -ceq $cm }   #  and only its creator gives it to one of the claims, or takes it back)
                 elseif ($ev -ceq 'note') { $who -ceq $am -or $who -ceq $cm } else { $false }
             if ($allowed -and ($ev -ceq 'note' -or ($TaskFrom.ContainsKey($ev) -and $t.state -cin $TaskFrom[$ev]))) {
                 $t.updated_at = $e.created_at; $t.updated_epoch = $e.created_epoch; $t.last = ([string]$e.body -split "`n")[0]
@@ -1757,7 +1770,11 @@ function Get-TaskFold([object[]]$Events) {
                     'blocked' { $t.state = 'blocked' } 'done' { $t.state = 'done'; $t.pct = 100; $t.exit = $e.data.exit }
                     'failed' { $t.state = 'failed'; $t.exit = $e.data.exit } 'cancelled' { $t.state = 'cancelled' }
                     'reassigned' { $t.assignee = $e.data.assignee; $t.state = 'proposed' }
+                    'claimed' { if (-not @($t.claims | Where-Object { $_.from -ceq [string]$e.from }).Count) { $t.claims = @($t.claims) + [ordered]@{ from = [string]$e.from; epoch = $e.created_epoch } } }
+                    'assigned' { $t.assignee = $e.data.assignee; $t.state = 'accepted'; $t.lease_until = [long]$e.created_epoch + [long]$t.lease_s }
+                    'reopened' { $t.assignee = ''; $t.state = 'open'; $t.claims = @(); $t.lease_until = $null; $t.round = [int]$t.round + 1 }
                 }
+                if ($t.pool -and $who -ceq $am -and $ev -cin 'accepted', 'started', 'progress', 'blocked') { $t.lease_until = [long]$e.created_epoch + [long]$t.lease_s }
             } else { $okEv = $false }
         }
         if (-not $okEv) { $t.rejected += [string]$e.id }
@@ -1819,6 +1836,9 @@ function Get-DigestBox([string]$Box, [string]$Where) {
         $waitsOn = @(@($t.after) | Where-Object { $_ -and $st.ContainsKey([string]$_) -and $st[[string]$_] -ne 'done' })
         $due = if ($t.due_at) { ConvertTo-IsoEpoch ([string]$t.due_at) } else { $null }
         if ($t.state -eq 'blocked') { @{ epoch = $up; line = "${Where}: task $($t.id) blocked $title to=$($t.assignee) by=$($t.creator) updated=$(& $ago $up)$(if ($t.last) { " last=$(& $j (& $cut $t.last 80))" })" } }
+        $cmach = ([string]$t.creator -split '/')[0]
+        if ($t.pool -and $t.state -eq 'open' -and $cmach -cne $Self) { @{ epoch = $up; line = "${Where}: task $($t.id) open in the pool $title by=$($t.creator) (agent-bridge task claim $($t.id))" } }
+        if ($t.pool -and $t.state -eq 'open' -and $cmach -ceq $Self -and ($now - $up) -gt 3600) { @{ epoch = $up; line = "${Where}: task $($t.id) still unclaimed in the pool $title" } }
         if ($t.state -eq 'proposed' -and $am -ceq $Self) { @{ epoch = $up; line = "${Where}: task $($t.id) to accept $title by=$($t.creator) (agent-bridge task accept|decline $($t.id))" } }
         if ($waitsOn.Count) { @{ epoch = $up; line = "${Where}: task $($t.id) waits on=$($waitsOn -join ',') $title" } }
         if ($null -ne $due -and $due -lt $now) { @{ epoch = $due; line = "${Where}: task $($t.id) overdue due=$($t.due_at) $($t.state) $title to=$($t.assignee)" } }
@@ -1892,6 +1912,46 @@ function Invoke-ReleaseWaiting {
         }
     }
 }
+# Pool tasks this machine created: the bash client's pool_tick and pool_emit (read them)
+function ConvertFrom-Dur([string]$S) {
+    if ($S -cmatch '\A(\d{1,9})([mhd])\z') { return [long]$Matches[1] * @{ m = 60; h = 3600; d = 86400 }[$Matches[2]] }
+    if ($S -cmatch '\A\d{1,9}\z') { return [long]$S }
+    $null
+}
+function Send-PoolEvent([string]$Task, $St, [string]$Ev, [string]$Text, [hashtable]$Extra, [string]$Assignee) {
+    $id = New-MsgId; $data = [ordered]@{ event = $Ev }; foreach ($k in $Extra.Keys) { $data[$k] = $Extra[$k] }
+    $x = @{ Id = $id; Task = $Task; Thread = $Task; Data = $data; Subject = "[task] $($St.title): $Text"; Epoch = (Get-TaskStamp $St) }
+    $saved = $script:Peer; $kept = $false
+    foreach ($tg in @($St.pool_peers | ForEach-Object { [string]$_ })) {
+        if (-not $Peers.Contains($tg)) { continue }
+        $script:Peer = $tg; $to = if ($Assignee -and ($Assignee -split '/')[0] -ceq $tg) { $Assignee } else { "$tg/any" }
+        $oldAtt = $script:MsgAtt; $script:MsgAtt = @(); $j = New-MsgJson $id 'task' $to $Text $Task $x; $script:MsgAtt = $oldAtt
+        if (-not $kept) { Add-TaskEvent $Task $j; $kept = $true }
+        $ob = "$Mail/outbox/$tg"; [void](New-Item -ItemType Directory -Force $ob); Write-Atomic "$ob/$id.json" $j
+    }
+    $script:Peer = $saved; $kept
+}
+function Invoke-PoolTick {
+    $lk = "$Mail/.pool.lock"
+    try { [void](New-Item -ItemType Directory -Path $lk -ErrorAction Stop) }
+    catch { if ((Test-Path -LiteralPath $lk) -and ((Get-Date) - (Get-Item -LiteralPath $lk -Force).LastWriteTime).TotalMinutes -gt 2) { Remove-Item -LiteralPath $lk -Recurse -Force -ErrorAction SilentlyContinue }; return }
+    try {
+        $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+        foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/pool" -File -ErrorAction SilentlyContinue)) {
+            $t = $f.Name; if ($t -cnotmatch '\A[A-Za-z0-9-]{1,128}\z') { Remove-Item -LiteralPath $f.FullName -Force; continue }
+            $st = Get-TaskState $t; if (-not $st) { Remove-Item -LiteralPath $f.FullName -Force; continue }
+            if ($st.state -in 'done', 'failed', 'cancelled', 'declined') { Remove-Item -LiteralPath $f.FullName -Force; continue }
+            if ($st.state -eq 'open' -and @($st.claims).Count) {
+                $w = [string](@($st.claims) | Sort-Object @{ e = { [long]$_.epoch } }, @{ e = { [string]$_.from } } | Select-Object -First 1).from
+                if (Send-PoolEvent $t $st 'assigned' "assigned to $w (the first claim)" @{ assignee = $w } $w) { [IO.File]::AppendAllText("$Mail/pool.log", "$now`t$t`tassigned`t$w`n") }
+            }
+            elseif ($st.state -in 'accepted', 'running', 'blocked' -and $null -ne $st.lease_until -and $now -gt [long]$st.lease_until) {
+                $w = [string]$st.assignee
+                if (Send-PoolEvent $t $st 'reopened' "back in the pool: $w sent nothing for its lease" @{} '') { [IO.File]::AppendAllText("$Mail/pool.log", "$now`t$t`treopened`t$w`n") }
+            }
+        }
+    } finally { Remove-Item -LiteralPath $lk -Recurse -Force -ErrorAction SilentlyContinue }
+}
 function Get-WaitingFile([string]$Task) { @(Get-ChildItem -LiteralPath "$Mail/waiting" -Filter "$Task.json" -File -Recurse -Depth 1 -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -ceq $Task })[0] }
 function Get-WaitingIds { @(Get-ChildItem -LiteralPath "$Mail/waiting" -Filter '*.json' -File -Recurse -Depth 1 -ErrorAction SilentlyContinue | ForEach-Object { $_.BaseName }) }
 function Get-TaskState([string]$Task) { if (-not (Test-Path -LiteralPath "$Mail/tasks/$Task.events")) { return $null }; Get-TaskFold @(Read-TaskEvents $Task) }
@@ -1909,40 +1969,62 @@ function Resolve-Task([string]$Part) {
 }
 function Format-Task($t) {
     $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
-    "$($t.id)  $($t.state)$(if ($t.state -eq 'running') { " $($t.pct)%" })  $(ConvertTo-Json -Compress ([string]$t.title))  to=$($t.assignee) by=$($t.creator)" +
+    "$($t.id)  $($t.state)$(if ($t.state -eq 'running') { " $($t.pct)%" })  $(ConvertTo-Json -Compress ([string]$t.title))  to=$(if ($t.assignee) { $t.assignee } else { 'pool' }) by=$($t.creator)" +
+    $(if ($t.pool) { " pool=$(@($t.pool_peers) -join ',')" + $(if (@($t.claims).Count -and $t.state -eq 'open') { " claims=$(@($t.claims).Count)" }) +
+            $(if ($null -ne $t.lease_until -and $t.state -in 'accepted', 'running', 'blocked') { " lease_left=$([Math]::Floor(([long]$t.lease_until - $now) / 60))m" }) }) +
     $(if ($t.priority -ne 'normal') { " priority=$($t.priority)" }) + $(if ($t.due_at) { " due=$($t.due_at)" }) + $(if ($t.parent) { " parent=$($t.parent)" }) +
     $(if (@($t.after).Count) { " after=$(@($t.after) -join ',')" }) + $(if ($null -ne $t.exit) { " exit=$($t.exit)" }) + " updated=$([Math]::Max(0, [Math]::Floor(($now - [long]$t.updated_epoch) / 60)))m" +
     $(if (@($t.rejected).Count) { " rejected_events=$(@($t.rejected).Count)" })
 }
 # One task event from this machine, checked against the fold first (the rules the other side applies)
+# Who hears of an event, and its address there: the bash client's task_targets and task_to (read them)
+function Get-TaskTargets($St) {
+    $cm = ([string]$St.creator -split '/')[0]; $am = ([string]$St.assignee -split '/')[0]
+    if ($St.pool) { if ($cm -ceq $Self) { @($St.pool_peers | ForEach-Object { [string]$_ }) } else { $cm } }
+    elseif ($am -ceq $Self) { $cm } else { $am }
+}
+function Get-TaskTo([string]$M, $St) {
+    if ($M -ceq ([string]$St.creator -split '/')[0]) { [string]$St.creator }
+    elseif ($St.assignee -and $M -ceq ([string]$St.assignee -split '/')[0]) { [string]$St.assignee } else { "$M/any" }
+}
 function Send-TaskEvent([string]$Task, [string]$Ev, [string]$Text, [hashtable]$Extra = @{}) {
     $st = Get-TaskState $Task; if (-not $st) { Stop-Usage "no task $Task here (agent-bridge task ls --all)" }
-    $other = if ((([string]$st.assignee -split '/')[0]) -eq $Self) { [string]$st.creator } else { [string]$st.assignee }
-    $script:Peer = ($other -split '/')[0]
-    if (-not $Peers.Contains($script:Peer)) { Stop-Usage "the task's other side ($($script:Peer)) isn't a peer in the config" }
+    $targets = @(Get-TaskTargets $st | Where-Object { $_ }); if (-not $targets.Count) { Stop-Usage "nobody to tell of task $Task" }
+    foreach ($tg in $targets) { if (-not $Peers.Contains($tg)) { Stop-Usage "the task's other side ($tg) isn't a peer in the config" } }
+    $script:Peer = $targets[0]
     $script:P = Get-PeerMap $script:Peer; if (-not $P.Repo) { Find-PeerRepo }
     $data = [ordered]@{ event = $Ev }; foreach ($k in $Extra.Keys) { $data[$k] = $Extra[$k] }
     $id = New-MsgId; $x = @{ Id = $id; Task = $Task; Thread = $Task; Data = $data; Subject = "[task] $($st.title): $Ev"; Epoch = (Get-TaskStamp $st) }
     $oldAtt = $script:MsgAtt; $script:MsgAtt = @()
-    $json = New-MsgJson $id 'task' $other $Text $Task $x
+    $json = New-MsgJson $id 'task' (Get-TaskTo $targets[0] $st) $Text $Task $x
     $script:MsgAtt = $oldAtt
     $why = Get-AbMsgReason $json $id $Self ''; if ($why -ne 'ok') { Stop-Usage "this task event can't be sent: $why" }
     $try = Get-TaskFold (@(Read-TaskEvents $Task) + @(ConvertFrom-JsonText $json))
     if ($try.rejected -contains $id) {
+        if ($st.pool -and -not $st.assignee -and $Ev -in 'accepted', 'declined', 'started', 'progress', 'blocked', 'done', 'failed') { Stop-Usage "task $Task is in the pool: claim it (agent-bridge task claim $Task), and it is yours once its creator's machine gives it to you" }
         if ($Ev -in 'accepted', 'declined', 'started', 'progress', 'blocked', 'done', 'failed' -and (([string]$st.assignee -split '/')[0]) -ne $Self) { Stop-Usage "only the assignee's machine ($(([string]$st.assignee -split '/')[0])) can mark it $Ev" }
         if ($Ev -in 'cancelled', 'reassigned' -and (([string]$st.creator -split '/')[0]) -ne $Self) { Stop-Usage "only the creator's machine ($(([string]$st.creator -split '/')[0])) can mark it $Ev" }
+        if ($Ev -ceq 'claimed' -and (([string]$st.creator -split '/')[0]) -ceq $Self) { Stop-Usage "the creator's machine doesn't claim its own pool task" }
         Stop-Usage "a task that is $($st.state) can't be marked $Ev"
     }
     Add-TaskEvent $Task $json
-    $ob = "$Mail/outbox/$Peer"; [void](New-Item -ItemType Directory -Force $ob)
-    Write-Atomic "$ob/$id.json" $json
-    $r = Invoke-Exchange -Quiet
-    if ($r.Code -eq 0) {
-        if ($script:ExRefused -contains $id) { Say "${Task}: $Ev was NOT taken by ${Peer}: $($script:ExRefusedWhy). This machine's copy of the task has it; $Peer's doesn't."; return 2 }
-        Import-Received; Say "${Task}: $Ev (sent to $other)"; return 0
+    $rc = 0; $sent = @()
+    foreach ($tg in $targets) {
+        $script:Peer = $tg; $script:P = Get-PeerMap $tg; if (-not $P.Repo) { Find-PeerRepo }
+        $j = if ($tg -ceq $targets[0]) { $json } else {   # (the same event, addressed to that machine)
+            $oldAtt = $script:MsgAtt; $script:MsgAtt = @(); $o = New-MsgJson $id 'task' (Get-TaskTo $tg $st) $Text $Task $x; $script:MsgAtt = $oldAtt; $o }
+        $ob = "$Mail/outbox/$tg"; [void](New-Item -ItemType Directory -Force $ob)
+        Write-Atomic "$ob/$id.json" $j
+        $r = Invoke-Exchange -Quiet
+        if ($r.Code -eq 0) {
+            if ($script:ExRefused -contains $id) { Say "${Task}: $Ev was NOT taken by ${tg}: $($script:ExRefusedWhy). This machine's copy of the task has it; $tg's doesn't."; $rc = 2; continue }
+            $sent += (Get-TaskTo $tg $st)
+        }
+        elseif ($r.Code -eq 3) { Say "${Task}: $Ev (queued: $tg has no clone of '$Project' yet)"; if ($rc -ne 2) { $rc = 75 } }
+        else { Say "${Task}: $Ev (queued for ${tg}: $(if ($r.Reason) { $r.Reason } else { "exit $($r.Code)" }))"; if ($rc -ne 2) { $rc = 75 } }
     }
-    if ($r.Code -eq 3) { Say "${Task}: $Ev (queued: $Peer has no clone of '$Project' yet)"; return 75 }
-    Say "${Task}: $Ev (queued for ${Peer}: $(if ($r.Reason) { $r.Reason } else { "exit $($r.Code)" }))"; 75
+    Import-Received; if ($sent.Count) { Say "${Task}: $Ev (sent to $($sent -join ' '))" }
+    $rc
 }
 
 # --- monitor: every machine's activity journal (lib/activity) as one picture ---
@@ -2034,15 +2116,15 @@ $Opt = @{ c = @(); preset = @(); expect = @(); f = $null; failfast = $false; ste
     to = ''; pull = $false; once = $false; new = $false; interval = 15; all = $false; set = $null; clear = $false; dryrun = $false; staledays = 7
     value = ''; lcov = ''; maxdrop = '2'; peer = ''; save = ''; priority = ''; due = ''; data = ''; attach = @(); thread = ''; bodyfile = ''; out = ''; task = ''
     exit = ''; parent = ''; after = ''; state = ''; details = ''; mine = $false; theirs = $false; os = ''; needram = '0'; needdisk = '0'
-    allowbattery = $false; agent = $false; events = $false; since = '0' }
+    allowbattery = $false; agent = $false; events = $false; since = '0'; pool = $false; lease = '' }
 $Pos = @()
 $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' = 'step'; '-f' = 'f'; '-n' = 'n'; '--timeout' = 'timeout'; '--kind' = 'kind'
     '--subject' = 'subject'; '--reply-to' = 'replyto'; '--job' = 'job'; '--branch' = 'branch'; '--to' = 'to'; '--interval' = 'interval'; '--set' = 'set'
     '--stale-days' = 'staledays'; '--value' = 'value'; '--lcov' = 'lcov'; '--max-drop' = 'maxdrop'; '--peer' = 'peer'; '--save' = 'save'
     '--priority' = 'priority'; '--due' = 'due'; '--expires' = 'expires'; '--op' = 'op'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--body-file' = 'bodyfile'; '--prune' = 'prune'; '--out' = 'out'; '--task' = 'task'
     '--exit' = 'exit'; '--parent' = 'parent'; '--after' = 'after'; '--state' = 'state'; '-d' = 'details'; '--details' = 'details'
-    '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since' }
-$flags = @{ '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
+    '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since'; '--lease' = 'lease' }
+$flags = @{ '--pool' = 'pool'; '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
     '--machine' = 'machine'; '--unread' = 'unread'; '--held' = 'held'; '--release' = 'release'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun'; '--quick' = 'quick'; '--events' = 'events'; '--quiet' = 'quiet' }
 $rc = 0
 try {
@@ -2713,7 +2795,7 @@ try {
                     $all = @(foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/log" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
                             $m = try { Read-Msg $f.FullName } catch { $null }
                             if ($m -and $m.kind -ceq 'log' -and [long]$m.created_epoch -ge $since) { $m } })
-                    $sel = @($all | Sort-Object @{ e = { [long]$_.created_epoch } }, @{ e = { [string]$_.id } } | Select-Object -Last $n)
+                    $sel = @($all | Sort-Object @{ e = { [long]$_.created_epoch } }, @{ e = { [string]$_.id } }); if ($n -gt 0) { $sel = @($sel | Select-Object -Last $n) }
                     if ($Opt.json) { ConvertTo-Json -Compress -Depth 4 -InputObject @($sel | ForEach-Object { [ordered]@{ id = $_.id; from = $_.from; at = $_.created_at; epoch = $_.created_epoch; type = $_.data.type; text = $_.body } }) }
                     elseif (-not (Test-Path -LiteralPath "$Mail/log") -or -not @(Get-ChildItem -LiteralPath "$Mail/log" -Filter '*.json' -File).Count) { 'The project log is empty (agent-bridge log add "<what was decided or found>").' }
                     elseif (-not $sel.Count) { "No log entries$(if ($since) { ' since then' })." }
@@ -2878,6 +2960,7 @@ try {
             $heldLog = "$Mail/held.log"; $heldAt = if (Test-Path -LiteralPath $heldLog) { @([IO.File]::ReadAllLines($heldLog)).Count } else { 0 }   # held for the owner by this machine's "inbox" rules
             $defLog = "$Mail/deferred.log"; $defAt = if (Test-Path -LiteralPath $defLog) { @([IO.File]::ReadAllLines($defLog)).Count } else { 0 }   # threads the loop guard paused
             $waitLog = "$Mail/waiting.log"; $waitAt = if (Test-Path -LiteralPath $waitLog) { @([IO.File]::ReadAllLines($waitLog)).Count } else { 0 }   # tasks that waited for others
+            $poolLog = "$Mail/pool.log"; $poolAt = if (Test-Path -LiteralPath $poolLog) { @([IO.File]::ReadAllLines($poolLog)).Count } else { 0 }   # pool tasks given out or taken back
             $nobox = ''
             if (-not $Opt.quiet) { Say "watching $Mail/inbox (and $(if ($Peer) { $Peer } else { 'every peer' })'s outbox$(if ($script:PollWait -gt 0) { ', as it fills' } else { " every $($Opt.interval)s" })); one line per event" }
             $only = $Peer; $throttle = [Math]::Max(1, [int]$Opt.interval - 1)
@@ -2960,6 +3043,15 @@ try {
                     }
                     $waitAt = $rl.Count
                 }
+                if (Test-Path -LiteralPath $poolLog) {   # (pool tasks this machine gave out, or took back)
+                    $rl = @([IO.File]::ReadAllLines($poolLog))
+                    for ($i = $poolAt; $i -lt $rl.Count; $i++) {
+                        $f = $rl[$i] -split "`t", 4; if ($f.Count -ne 4) { continue }
+                        if ($f[2] -ceq 'assigned') { Remove-Ctl "pool task=$($f[1]) assigned to=$($f[3]) (the first claim)"; $found = $true }
+                        elseif ($f[2] -ceq 'reopened') { Remove-Ctl "pool task=$($f[1]) reopened: $($f[3]) sent nothing for its lease, so it is open to claims again"; $found = $true }
+                    }
+                    $poolAt = $rl.Count
+                }
                 if ($Opt.once -and $found) { break }
                 if ($Opt.timeout -gt 0 -and ((Get-Date) - $start).TotalSeconds -ge $Opt.timeout) { $rc = 124; break }
                 Wait-Polls 2000
@@ -2972,6 +3064,30 @@ try {
             switch ($sub) {
                 'new' {
                     if (-not $arg) { Stop-Usage 'task new "<title>" [--to <session>] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B] [--priority P] [--due ISO]' }
+                    if ($Opt.pool) {   # offered to every peer that can take a pool task: the first claim gets it
+                        if ($Opt.after) { Stop-Usage "a pool task can't wait for others yet: give it once they are done" }
+                        $to = if ($Opt.to) { $Opt.to } else { 'any' }; if ($to -cnotmatch '\A(@[A-Za-z0-9._-]{1,40}|[A-Za-z0-9._/-]+)\z') { Stop-Usage "a session name is letters, digits and . _ / - (or @<role>): '$to'" }
+                        $lease = ConvertFrom-Dur $(if ($Opt.lease) { [string]$Opt.lease } else { '30m' })
+                        if ($null -eq $lease -or $lease -lt 60 -or $lease -gt 86400) { Stop-Usage '--lease is 1 minute to 1 day (30m, 2h, or seconds)' }
+                        $pp = @(foreach ($n in @($Peers.Keys)) {
+                                if (Test-PeerLacks $n 'pool') { Say "not offered to ${n}: $(Get-LacksNote $n 'pool' 'a pool task')"; continue }
+                                if ($to.StartsWith('@') -and (Test-PeerLacks $n 'role')) { Say "not offered to ${n}: $(Get-LacksNote $n 'role' 'a task for a role')"; continue }
+                                $n })
+                        if (-not $pp.Count) { Stop-Usage 'no peer here can take a pool task' }
+                        Initialize-Extras
+                        $id = New-MsgId
+                        $data = [ordered]@{ event = 'created'; title = $arg; after = @(); pool = $true; pool_peers = $pp; lease_s = $lease }
+                        if ($Opt.parent) { $data.parent = $Opt.parent }; if ($Opt.job) { $data.job = $Opt.job }; if ($Opt.branch) { $data.branch = $Opt.branch }
+                        [void](New-Item -ItemType Directory -Force "$Mail/pool"); [IO.File]::WriteAllText("$Mail/pool/$id", '')
+                        $rc = 0
+                        foreach ($n in $pp) {
+                            $script:Peer = $n; $script:P = Get-PeerMap $n; if (-not $P.Repo) { Find-PeerRepo }
+                            $out = @(Send-Msg 'task' "$n/$to" $(if ($Opt.details) { $Opt.details } else { $arg }) '' @{ Id = $id; Task = $id; Thread = $id; Data = $data; LocalCopy = $true; Subject = "[task] $arg" })
+                            if ($out[-1] -and $out[-1] -ne 75) { $rc = $out[-1] }
+                        }
+                        $id; Say "$id is in the pool for: $($pp -join ' ') (the first claim gets it; a watch here gives it out)"
+                        break
+                    }
                     if ($Peer -eq 'auto') { $Opt.agent = $true }   # an agent must be there to take it: prefer peers where one is at work
                     Select-Peer; Initialize-Extras
                     $to = if ($Opt.to) { $Opt.to } else { 'any' }; if ($to -cnotmatch '\A(@[A-Za-z0-9._-]{1,40}|[A-Za-z0-9._/-]+)\z') { Stop-Usage "a session name is letters, digits and . _ / - (or @<role>): '$to'" }
@@ -2989,10 +3105,10 @@ try {
                     $out = @(Send-Msg 'task' "$Peer/$to" $(if ($Opt.details) { $Opt.details } else { $arg }) '' @{ Id = $id; Task = $id; Thread = $id; Data = $data; LocalCopy = $true; Subject = "[task] $arg"; Wait = ($pend -join ',') })
                     $id; $rc = $out[-1]
                 }
-                { $_ -in 'accept', 'decline', 'start', 'block', 'done', 'fail', 'cancel', 'note', 'progress', 'reassign' } {
+                { $_ -in 'accept', 'decline', 'start', 'block', 'done', 'fail', 'cancel', 'note', 'progress', 'reassign', 'claim' } {
                     if (-not $arg) { Stop-Usage "task $sub <task> [`"<text>`"]" }
                     $t = Resolve-Task $arg; $extra = @{}
-                    $ev = @{ accept = 'accepted'; decline = 'declined'; start = 'started'; block = 'blocked'; done = 'done'; fail = 'failed'; cancel = 'cancelled'; note = 'note'; progress = 'progress'; reassign = 'reassigned' }[$sub]
+                    $ev = @{ accept = 'accepted'; decline = 'declined'; start = 'started'; block = 'blocked'; done = 'done'; fail = 'failed'; cancel = 'cancelled'; note = 'note'; progress = 'progress'; reassign = 'reassigned'; claim = 'claimed' }[$sub]
                     if ($sub -eq 'progress') {
                         if ($text -notmatch '^\d+$' -or [int]$text -gt 100) { Stop-Usage 'task progress <task> <0-100> ["<text>"]' }
                         $extra.pct = [int]$text; $text = if ($Pos.Count -gt 3) { [string]$Pos[3] } else { '' }
@@ -3074,7 +3190,7 @@ try {
                         Start-Sleep -Seconds 2
                     }
                 }
-                default { Stop-Usage 'task new | accept | decline | start | progress | block | done | fail | cancel | note | reassign | ls | show | wait' }
+                default { Stop-Usage 'task new | claim | accept | decline | start | progress | block | done | fail | cancel | note | reassign | ls | show | wait' }
             }
         }
         'channel' {

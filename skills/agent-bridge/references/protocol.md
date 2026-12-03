@@ -26,6 +26,7 @@ job logs, bundles and build folders):
 | `refused/`, `refused.log` | This machine's messages another machine wouldn't take, and why. Never in `sent/`. |
 | `held/`, `held.log`, `released/` | Messages this machine's `inbox` rules hold for its owner (shown to no session, folded into no task), and the ids the owner let in. |
 | `subscriptions/` | `subscribe` messages: sessions on other machines waiting for one notice when a session here goes idle or ends. |
+| `pool/`, `pool.log` | Pool tasks this machine created (a marker each), and what it gave out or took back: `<epoch>\t<task>\tassigned\|reopened\t<who>`. |
 | `log/`, `log/.seen-<session>` | The project log (up to 5000 entries), and when each session last read it. |
 | `waiting/<peer>/`, `waiting.log`, `.ver-<peer>` | Tasks made with `--after` that wait here until those are done (then they move to the outbox; `waiting.log` says `ready` or `blocked`), and what each peer's last exchange said its agent-bridge version is. |
 | `deferred/`, `deferred.log`, `repeats/`, `repeats.log`, `chains/` | The loop guard: a thread past its budget waits in `deferred/` (back by itself at the owner's next prompt or in 30 minutes); a repeat goes to `repeats/`; `chains/` holds the counts. |
@@ -132,14 +133,25 @@ same way.
 | `progress` (`data.pct`) | the assignee | proposed, accepted, running, blocked |
 | `blocked` | the assignee | accepted, running |
 | `done`, `failed` (`data.exit`) | the assignee | proposed, accepted, running, blocked |
-| `cancelled` | the creator | proposed, accepted, running, blocked |
+| `cancelled` | the creator | proposed, open, accepted, running, blocked |
 | `reassigned` (`data.assignee`, same machine) | the creator | proposed, accepted, blocked, declined |
+| `claimed` (a pool task) | any machine but the creator | open |
+| `assigned` (`data.assignee`: one of the claims) | the creator | open |
+| `reopened` | the creator | accepted, running, blocked |
 | `note` | either | any |
 
 An event that breaks these rules is kept in the timeline, marked rejected, and changes nothing; the CLI refuses to
 send one. `created` carries `data.title`, and optionally `parent`, `after` (task ids it waits for), `job`, `branch`.
 A job started with `job --task <id>` posts `started`, `progress` after each step and `done`/`failed` with its exit
 code, from `<peer>/job-<name>` (the assignee's machine); a job that is stopped fails its task with exit 143.
+
+**A pool task** (`created` with `data.pool: true`, `data.pool_peers`: the machines it is offered to, `data.lease_s`:
+60 to 86400, 1800 by default) starts `open` with no assignee. Its creator's machine sends each event of its own to
+every machine in `pool_peers`; the others send theirs to the creator. The creator's client gives it to the earliest
+claim (`claims` sorted by stamp, then name) with `assigned`, and reopens it when `lease_until` (the assignee's last
+accepted, started, progress or blocked event, plus `lease_s`; `assigned` starts it) has passed. Reopening clears
+the claims and counts `round`. Assignee events are checked against the assignee of the moment, so a late event from
+one that lost the task is rejected.
 
 Task events and receipts are filed in `archive/` as they are folded (one ingest at a time, under a lock), and their
 ids appended to `folded.log`, which `watch` follows: so `inbox` holds what a person or agent should read, and `watch`

@@ -86,6 +86,13 @@ function Get-AbMsgReason([string]$Text, [string]$Id = '', [string]$From = '', [s
                 if ($e.ValueKind -ne 'Array') { return 'data.after is not a list of ids' }
                 foreach ($a in $e.EnumerateArray()) { if (-not (IsId $a)) { return 'data.after is not a list of ids' } }
             }
+            $e = G $data 'pool'; if ($null -ne $e -and $e.ValueKind -ne 'True' -and $e.ValueKind -ne 'False') { return 'data.pool is not true or false' }
+            $e = G $data 'pool_peers'
+            if ($null -ne $e) {
+                if ($e.ValueKind -ne 'Array' -or $e.GetArrayLength() -gt 50) { return 'data.pool_peers is not a list of machine names' }
+                foreach ($a in $e.EnumerateArray()) { $s = S $a; if ($null -eq $s -or $s -cnotmatch '\A[a-z0-9][a-z0-9-]{0,23}\z') { return 'data.pool_peers is not a list of machine names' } }
+            }
+            $e = G $data 'lease_s'; if ($null -ne $e -and -not (Whole $e 60 86400)) { return 'data.lease_s is not 60 to 86400 seconds' }
             $e = G $data 'job'; if ($null -ne $e -and -not (Word $e 64)) { return 'data.job is not one word' }
             $e = G $data 'branch'; if ($null -ne $e -and -not (Word $e 200)) { return 'data.branch is not one word' }
         }

@@ -55,7 +55,8 @@ if [ "$ev" = mail ]; then   # what waits in this project's mailbox: a count for 
   }
   br=""
   if top="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)"; then
-    br="$(git -C "$cwd" symbolic-ref --short -q HEAD 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9._/-' | cut -c1-80)"
+    br="${AGENT_BRIDGE_SESSION:-$(git -C "$cwd" symbolic-ref --short -q HEAD 2>/dev/null)}"; br="${br:-${top##*/}}"   # (the session's name, as the client has it)
+    br="$(printf '%s' "$br" | LC_ALL=C tr -c 'A-Za-z0-9._/-' '-' | cut -c1-200)"
     gcd="$(git -C "$top" rev-parse --git-common-dir 2>/dev/null)"; case $gcd in /*) ;; *) gcd="$top/$gcd" ;; esac
     b="${gcd%/}/agent-bridge-mail"   # the mailbox: in the clone's own git folder
     # (a mailbox a repository brought isn't one)

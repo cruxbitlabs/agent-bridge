@@ -59,6 +59,8 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `msg <to> [--request] ("<text>" \| - \| --body-file <file>)` | A message to session `<to>` on the peer (or `any`, or `@<role>`: every session there started with `AGENT_BRIDGE_ROLE=<role>`); prints its id. `-` takes the text from stdin. Options: `--kind note\|request\|reply\|status\|done`, `--reply-to <id>`, `--priority low\|normal\|high\|urgent`, `--due <ISO>`, `--data '<JSON>'`, `--attach <file>`, `--thread <id>`, `--subject`, `--job`, `--branch`, `--all` (every peer). Exit 2 when the peer won't take it (it goes to `refused/`). |
 | `reply <id> ("<text>" \| - \| --body-file <file>) [--kind status\|done]` | Answer a message. |
 | `wait-reply <id> [--timeout S] [--kind done\|any]` | Wait for the answer. |
+| `task new "<title>" --pool [--lease 30m\|2h\|<s>] [--to <session>\|@<role>]` | Offered to every peer: the first claim gets it (the creator's machine decides); an assignee that sends nothing for its lease gives it back to the pool by itself. |
+| `task claim <task>` | Claim a pool task; it is yours once the creator's machine says `assigned`. |
 | `log add [--kind decision\|finding\|warning\|note] ("<text>" \| -)` | An entry in the project log, kept here and sent to every peer: what was decided or found, written once for every agent on the project. |
 | `log [ls] [--since 2h\|3d\|<epoch>] [-n N] [--json]` | The project log, oldest first; marks it seen for this session. |
 | `digest [--json]` | What needs someone, one line each, newest first: unread and urgent messages, tasks blocked, to accept, waiting on others, overdue or stale, paused threads, held, rejected and refused mail, sessions waiting for their owner. Read-only; works anywhere. |
