@@ -22,14 +22,18 @@ ab_expand() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s/%s' "$HOM
 ab_b64d() { base64 --decode 2>/dev/null; }
 ab_unb64() { printf '%s' "$1" | ab_b64d; }
 
-repo="$(ab_expand "$AB_REPO")"
-bridge="$repo/.claude/agent-bridge"   # job logs, bundles in transit, build folders
-# The mailbox is in the clone's own git folder, where no repository can put a file (without a clone: a folder that
-# isn't there, so nothing is read or made)
-mail="$(git -C "$repo" rev-parse --git-common-dir 2>/dev/null)"
-case $mail in "") mail="$repo/.git/agent-bridge-mail" ;; /*) mail="${mail%/}/agent-bridge-mail" ;; *) mail="$repo/${mail%/}/agent-bridge-mail" ;; esac
-# Mail that isn't about a project (the client's --machine): this machine's own mailbox, in the user's state folder
-[ -z "${AB_MACHINE:-}" ] || mail="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/mail"
+# ab_box: the mailbox (and the clone) an operation is about, from AB_REPO and AB_MACHINE (also once per mailbox by hold)
+ab_box() {
+  repo="$(ab_expand "${AB_REPO:-}")"
+  bridge="$repo/.claude/agent-bridge"   # job logs, bundles in transit, build folders
+  # The mailbox is in the clone's own git folder, where no repository can put a file (without a clone: a folder that
+  # isn't there, so nothing is read or made)
+  mail="$( [ -z "$repo" ] || git -C "$repo" rev-parse --git-common-dir 2>/dev/null)"
+  case $mail in "") mail="$repo/.git/agent-bridge-mail" ;; /*) mail="${mail%/}/agent-bridge-mail" ;; *) mail="$repo/${mail%/}/agent-bridge-mail" ;; esac
+  # Mail that isn't about a project (the client's --machine): this machine's own mailbox, in the user's state folder
+  [ -z "${AB_MACHINE:-}" ] || mail="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/mail"
+}
+ab_box
 pfx="$AB_ORIGIN"
 name="${AB_NAME:-}"
 os="$(uname -s)"
@@ -899,6 +903,46 @@ ab_hold() { # <outbox>
     sleep 1
   done
 }
+# One long poll for every mailbox the asking machine shares with this one (D1): AB_BOXES lists them, one a line,
+# "<index> <clone here, or - for the machine's own mailbox> <1 when it asks for the files edited lately>" (tab-separated,
+# 64 at most). Each one's exchange is answered at once, every line of it after its index; when none has a message for
+# the asker, the answer is held up to AB_WAIT seconds (45 at most) until one does, and that mailbox's exchange follows.
+# It brings nothing in (a client hands its messages over with an ordinary exchange), so it is a pull and nothing more.
+hold_box() { # <index> <clone|-> <edits>: that mailbox's exchange, in a process of its own
+  ( if [ "$2" = - ]; then AB_MACHINE=1 AB_REPO=""; else AB_MACHINE="" AB_REPO="$2"; fi
+    AB_EDITS="$( [ "$3" = 1 ] && echo 1)" AB_INCOMING="" AB_WAIT=0
+    ab_box
+    if [ -z "$AB_MACHINE" ] && ab_tracked; then echo "FAILED $AB_TRACKED"; exit 0; fi
+    op_exchange ) 2>/dev/null | sed "s/^/$1 /"
+}
+hold_mail() { ( if [ "$1" = - ]; then AB_MACHINE=1 AB_REPO=""; else AB_MACHINE="" AB_REPO="$1"; fi; ab_box; printf '%s' "$mail" ); }
+op_hold() {
+  local i r e n=0 out w="${AB_WAIT:-0}" end beat k a
+  local -a idx=() rep=() edt=() box=()
+  while IFS="$(printf '\t')" read -r i r e; do
+    case $i in ''|*[!0-9]*) continue ;; esac
+    [ "${#i}" -le 2 ] && [ -n "$r" ] || continue
+    (( n < 64 )) || break
+    idx+=("$i"); rep+=("$r"); edt+=("${e:-0}"); box+=("$(hold_mail "$r")"); n=$((n + 1))
+  done <<EOF
+$(ab_unb64 "${AB_BOXES:-}")
+EOF
+  out=""
+  for (( k = 0; k < n; k++ )); do out+="$(hold_box "${idx[k]}" "${rep[k]}" "${edt[k]}")"$'\n'; done
+  printf '%s' "$out"
+  case $out in *" MSG "*) return 0 ;; esac
+  case $w in ''|*[!0-9]*) return 0 ;; esac
+  [ "${#w}" -le 3 ] && (( w > 0 )) || return 0; (( w <= 45 )) || w=45
+  end=$((SECONDS + w)); beat=$((SECONDS + 5))
+  while (( SECONDS < end )); do
+    for (( k = 0; k < n; k++ )); do
+      a=( "${box[k]}/outbox/$pfx"/*.json )
+      if (( ${#a[@]} )); then hold_box "${idx[k]}" "${rep[k]}" "${edt[k]}"; return 0; fi
+    done
+    if (( SECONDS >= beat )); then printf '\n' 2>/dev/null || exit 0; beat=$((SECONDS + 5)); fi
+    sleep 1
+  done
+}
 # What the client took goes to sent/; what it wouldn't take (AB_REFUSED) goes to refused/, with a line in refused.log
 # for this machine's watch
 op_confirm() {
@@ -1030,14 +1074,14 @@ ab_op_end() {
 }
 ab_op() {
   case $1 in
-    check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm|ping|locate_repo|activity|artifact_prep|artifact_take|artifact_cut) ;;
+    check|doctor|status|sync_prep|sync|checkout_prep|checkout_update|job_start|logs|wait|stop|ls|fetch_prep|rm_bundles|remove|locate|result|clean_scan|sweep|run|exchange|confirm|ping|locate_repo|activity|artifact_prep|artifact_take|artifact_cut|hold) ;;
     *) ab_fail "unknown operation '$1' (client and peer versions differ?)" ;;
   esac
   case $1 in ping|locate_repo|activity|doctor) ;; *) [ -n "${AB_MACHINE:-}" ] || ! ab_tracked || ab_fail "$AB_TRACKED" ;; esac   # (doctor says it as a FAIL line)
   if declare -F abj_add >/dev/null && [ "$pfx" != "${AB_PEER:-}" ]; then   # (a machine's own monitor reading itself: nothing)
     abj_presence "$pfx" "${AB_SESSION:-}" "$1" "${repo##*/}"
     case $1 in
-      ping|exchange|confirm|status|activity|logs|wait|ls|result|locate|clean_scan|rm_bundles|sync_prep|checkout_prep|fetch_prep|check|doctor|locate_repo) ;;
+      ping|exchange|hold|confirm|status|activity|logs|wait|ls|result|locate|clean_scan|rm_bundles|sync_prep|checkout_prep|fetch_prep|check|doctor|locate_repo) ;;
       *) AB_OP=$1; AB_OP_T0=$(date +%s); trap 'ab_op_end $?' EXIT ;;
     esac
   fi

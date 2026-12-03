@@ -18,18 +18,22 @@ $global:LASTEXITCODE = 0
 $Inv = [Globalization.CultureInfo]::InvariantCulture
 if ($AB_REPO -match '^~[/\\]') { $AB_REPO = $HOME + $AB_REPO.Substring(1) }
 if ($AB_BUILD_ROOT -match '^~[/\\]') { $AB_BUILD_ROOT = $HOME + $AB_BUILD_ROOT.Substring(1) }
-$Repo = ($AB_REPO -replace '\\', '/').TrimEnd('/')
-$Bridge = "$Repo/.claude/agent-bridge"   # job logs, bundles in transit, build folders
-# The mailbox is in the clone's own git folder, where no repository can put a file (without a clone: a folder that
-# isn't there, so nothing is read or made)
-$Mail = "$Repo/.git/agent-bridge-mail"
-if ($AB_REPO) { $gd = "$(git -C $Repo rev-parse --git-common-dir 2>$null)" -replace '\\', '/'; if ($gd) { if (-not [IO.Path]::IsPathRooted($gd)) { $gd = "$Repo/$gd" }; $Mail = ([IO.Path]::GetFullPath($gd).TrimEnd('\', '/') -replace '\\', '/') + '/agent-bridge-mail' } }
-# Mail that isn't about a project (the client's --machine): this machine's own mailbox, in the user's state folder
-if ($AB_MACHINE) { $Mail = ((Join-Path $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }) 'mail') -replace '\\', '/') }
+# Set-Box: the mailbox (and the clone) an operation is about, from AB_REPO and AB_MACHINE (also once per mailbox by hold)
+function Set-Box {
+    $script:Repo = ($AB_REPO -replace '\\', '/').TrimEnd('/')
+    $script:Bridge = "$Repo/.claude/agent-bridge"   # job logs, bundles in transit, build folders
+    # The mailbox is in the clone's own git folder, where no repository can put a file (without a clone: a folder that
+    # isn't there, so nothing is read or made)
+    $script:Mail = "$Repo/.git/agent-bridge-mail"
+    if ($AB_REPO) { $gd = "$(git -C $Repo rev-parse --git-common-dir 2>$null)" -replace '\\', '/'; if ($gd) { if (-not [IO.Path]::IsPathRooted($gd)) { $gd = "$Repo/$gd" }; $script:Mail = ([IO.Path]::GetFullPath($gd).TrimEnd('\', '/') -replace '\\', '/') + '/agent-bridge-mail' } }
+    # Mail that isn't about a project (the client's --machine): this machine's own mailbox, in the user's state folder
+    if ($AB_MACHINE) { $script:Mail = ((Join-Path $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }) 'mail') -replace '\\', '/') }
+    $script:ProjName = if ($Repo) { Split-Path -Leaf $Repo } else { '' }
+}
+Set-Box
 $Pfx = $AB_ORIGIN
 $Name = $AB_NAME
 $script:AbjMachine = $AB_PEER   # this machine, in its activity journal (lib/activity/journal.ps1 comes ahead of this file)
-$ProjName = if ($Repo) { Split-Path -Leaf $Repo } else { '' }
 $Pwsh = (Get-Process -Id $PID).Path
 $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
 
@@ -868,6 +872,44 @@ function Op-Exchange {
         "MSG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) + $sig
     }
 }
+# One long poll for every mailbox the asking machine shares with this one (D1): AB_BOXES lists them, one a line,
+# "<index> <clone here, or - for the machine's own mailbox> <1 when it asks for the files edited lately>" (tab-separated,
+# 64 at most). Each one's exchange is answered at once, every line of it after its index; when none has a message for
+# the asker, the answer is held up to AB_WAIT seconds (45 at most) until one does, and that mailbox's exchange follows.
+# It brings nothing in (a client hands its messages over with an ordinary exchange), so it is a pull and nothing more.
+function Invoke-HoldBox([string]$I, [string]$R, [string]$E) {
+    $script:AB_MACHINE = $(if ($R -ceq '-') { '1' } else { '' }); $script:AB_REPO = $(if ($R -ceq '-') { '' } else { $R })
+    $script:AB_EDITS = $(if ($E -ceq '1') { '1' } else { '' }); $script:AB_INCOMING = ''; $script:AB_WAIT = '0'
+    Set-Box
+    if (-not $AB_MACHINE -and (Test-Tracked)) { "$I FAILED $TrackedMsg"; return }
+    foreach ($l in @(Op-Exchange)) { "$I $l" }
+}
+function Op-Hold {
+    $w = [string](Get-Variable AB_WAIT -ValueOnly -ErrorAction SilentlyContinue)
+    $boxes = @(foreach ($l in ((Get-Unb64 ([string](Get-Variable AB_BOXES -ValueOnly -ErrorAction SilentlyContinue))) -split "`n")) {
+        $p = $l.TrimEnd("`r") -split "`t", 3
+        if ($p.Count -ge 2 -and $p[0] -cmatch '\A[0-9]{1,2}\z' -and $p[1]) { [pscustomobject]@{ I = $p[0]; R = $p[1]; E = $(if ($p.Count -ge 3) { $p[2] } else { '0' }); Mail = '' } }
+    }) | Select-Object -First 64
+    $any = $false
+    foreach ($b in $boxes) {
+        foreach ($l in @(Invoke-HoldBox $b.I $b.R $b.E)) { if ($l -cmatch '\A[0-9]{1,2} MSG ') { $any = $true }; $l }
+        $b.Mail = $Mail
+    }
+    if ($any -or $w -notmatch '^\d{1,3}$' -or [int]$w -le 0) { $global:LASTEXITCODE = 0; return }
+    $end = [DateTime]::UtcNow.AddSeconds([Math]::Min([int]$w, 45)); $beat = [DateTime]::UtcNow.AddSeconds(5)
+    $parent = try { (Get-Process -Id $PID).Parent } catch { $null }
+    while ([DateTime]::UtcNow -lt $end) {
+        foreach ($b in $boxes) {
+            if (@(Get-ChildItem -LiteralPath "$($b.Mail)/outbox/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count) { Invoke-HoldBox $b.I $b.R $b.E; $global:LASTEXITCODE = 0; return }
+        }
+        # It ends itself as soon as the asker is gone, without relying on sshd: its parent ended, or an empty line
+        # (which every client skips) can't be written any more
+        if ($parent -and $parent.HasExited) { exit 0 }
+        if ([DateTime]::UtcNow -ge $beat) { try { [Console]::Out.WriteLine(''); [Console]::Out.Flush() } catch { exit 0 }; $beat = [DateTime]::UtcNow.AddSeconds(5) }
+        Start-Sleep -Milliseconds 1000
+    }
+    $global:LASTEXITCODE = 0
+}
 # What the client took goes to sent/; what it wouldn't take (AB_REFUSED) goes to refused/, with a line in refused.log
 # for this machine's watch
 function Op-Confirm {
@@ -995,7 +1037,7 @@ function Invoke-AbOp([string]$Op) {
         job_start = 'Op-JobStart'; logs = 'Op-Logs'; wait = 'Op-Wait'; stop = 'Op-Stop'; ls = 'Op-Ls'; fetch_prep = 'Op-FetchPrep'
         rm_bundles = 'Op-RmBundles'; remove = 'Op-Remove'; locate = 'Op-Locate'; result = 'Op-Result'; clean_scan = 'Op-CleanScan'; sweep = 'Op-Sweep'; run = 'Op-Run'
         exchange = 'Op-Exchange'; confirm = 'Op-Confirm'; ping = 'Op-Ping'; locate_repo = 'Op-LocateRepo'; activity = 'Op-Activity'
-        artifact_prep = 'Op-ArtifactPrep'; artifact_take = 'Op-ArtifactTake'; artifact_cut = 'Op-ArtifactCut' }
+        artifact_prep = 'Op-ArtifactPrep'; artifact_take = 'Op-ArtifactTake'; artifact_cut = 'Op-ArtifactCut'; hold = 'Op-Hold' }
     if (-not $map.ContainsKey($Op)) { Fail "unknown operation '$Op' (client and peer versions differ?)" }
     # The machines that start work here (used-by\<machine>): with what this machine starts elsewhere (started-on\), it
     # tells which way trust goes, so that a key kept only as a way back can go by itself (lib/pair/trust.ps1)
@@ -1007,7 +1049,7 @@ function Invoke-AbOp([string]$Op) {
     }
     if ($Op -notin 'ping', 'locate_repo', 'activity', 'doctor' -and -not $AB_MACHINE -and (Test-Tracked)) { Fail $TrackedMsg }   # (doctor says it as a FAIL line)
     $journal = [bool](Get-Command Add-AbjEvent -ErrorAction SilentlyContinue) -and $Pfx -ne $AB_PEER   # (a machine's own monitor reading itself: nothing)
-    $quiet = $Op -in 'ping', 'exchange', 'confirm', 'status', 'activity', 'logs', 'wait', 'ls', 'result', 'locate', 'clean_scan', 'rm_bundles', 'sync_prep', 'checkout_prep', 'fetch_prep', 'check', 'doctor', 'locate_repo'
+    $quiet = $Op -in 'ping', 'exchange', 'hold', 'confirm', 'status', 'activity', 'logs', 'wait', 'ls', 'result', 'locate', 'clean_scan', 'rm_bundles', 'sync_prep', 'checkout_prep', 'fetch_prep', 'check', 'doctor', 'locate_repo'
     if ($journal) { Set-AbjPresence $Pfx $AB_SESSION $Op $ProjName }
     $t0 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $script:AbExit = $null
     try { & $map[$Op]; $script:AbExit = [int]$LASTEXITCODE }
