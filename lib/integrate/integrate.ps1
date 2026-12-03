@@ -65,21 +65,39 @@ function Get-ShWrapper {
         "#!/bin/sh`n# agent-bridge on your PATH ($WrapperMark; agent-bridge install-cli --uninstall removes it). It runs`n# the plugin wherever Claude Code keeps it now: the plugin's session hook keeps the link below pointing there.`nc='$($Cur.Replace("'", "'\''"))'/bin/agent-bridge`n[ -x `"`$c`" ] || { echo `"agent-bridge: no plugin at `$c: start a Claude Code session once (its hook finds the plugin again), or run install-cli from the plugin`" >&2; exit 2; }`nexec `"`$c`" `"`$@`"`n"
     }
 }
-# The user PATH, edited in the registry as it is, so entries like %USERPROFILE%\bin stay unexpanded
-function Add-UserPath([string]$Dir) {
+# The user PATH, edited in the registry as it is, so entries like %USERPROFILE%\bin stay unexpanded. Tests set
+# AGENT_BRIDGE_PATH_TARGET=file:<path>, and then that file stands in for it: a test never writes this user's registry.
+function Get-UserPathRaw {
+    if ($env:AGENT_BRIDGE_PATH_TARGET -like 'file:*') { $f = $env:AGENT_BRIDGE_PATH_TARGET.Substring(5); return $(if (Test-Path -LiteralPath $f) { [IO.File]::ReadAllText($f).Trim() } else { '' }) }
+    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+    try { [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { if ($k) { $k.Close() } }
+}
+function Set-UserPathRaw([string]$Raw) {
+    if ($env:AGENT_BRIDGE_PATH_TARGET -like 'file:*') { [IO.File]::WriteAllText($env:AGENT_BRIDGE_PATH_TARGET.Substring(5), $Raw); return }
     $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-    try {
-        $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        if (@($raw -split ';') -contains $Dir) { return $false }
-        if ($dry) { return $true }
-        $k.SetValue('Path', ($(if ($raw) { "$($raw.TrimEnd(';'));" } else { '' }) + $Dir), [Microsoft.Win32.RegistryValueKind]::ExpandString)
-    } finally { $k.Close() }
+    try { $k.SetValue('Path', $Raw, [Microsoft.Win32.RegistryValueKind]::ExpandString) } finally { $k.Close() }
     [Environment]::SetEnvironmentVariable('AGENT_BRIDGE_PATH_CHANGED', '1', 'User'); [Environment]::SetEnvironmentVariable('AGENT_BRIDGE_PATH_CHANGED', $null, 'User')   # (tells open programs)
+}
+# (the same folder however it is written: case, a trailing \, %VARIABLES% expanded)
+function Test-SameDir([string]$A, [string]$B) { $n = { param($x) [Environment]::ExpandEnvironmentVariables($x).TrimEnd('\', '/').Replace('/', '\') }; [string]::Equals((& $n $A), (& $n $B), [StringComparison]::OrdinalIgnoreCase) }
+function Add-UserPath([string]$Dir) {
+    $raw = Get-UserPathRaw
+    if (@($raw -split ';' | Where-Object { $_ -and (Test-SameDir $_ $Dir) }).Count) { return $false }
+    $new = $(if ($raw) { "$($raw.TrimEnd(';'));" } else { '' }) + $Dir
+    if ($new.Length -gt 2047) { Stop-Usage "your user PATH would be $($new.Length) characters, past what Windows takes (2047): add $Dir to it yourself, or make room" }
+    if ($dry) { return $true }
+    Set-UserPathRaw $new
+    $true
+}
+function Remove-UserPath([string]$Dir) {   # only that folder, the rest as it was
+    $raw = Get-UserPathRaw
+    $keep = @($raw -split ';' | Where-Object { $_ -and -not (Test-SameDir $_ $Dir) })
+    if ($keep.Count -eq @($raw -split ';' | Where-Object { $_ }).Count) { return $false }
+    if (-not $dry) { Set-UserPathRaw ($keep -join ';') }
     $true
 }
 function Test-UserPathHas([string]$Dir) {   # in the user PATH in the registry: new terminals have it
-    $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
-    try { @(([string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)) -split ';') -contains $Dir } finally { if ($k) { $k.Close() } }
+    @((Get-UserPathRaw) -split ';' | Where-Object { $_ -and (Test-SameDir $_ $Dir) }).Count -gt 0
 }
 function Install-Cli {
     if (Test-Path -LiteralPath $NoCli) { Say-Did "remove $NoCli (the plugin's session hook keeps the command up to date again)"; if (-not $dry) { Remove-Item -LiteralPath $NoCli -Force } }
@@ -119,7 +137,10 @@ if ($what -eq 'install-cli') {
         }
         'uninstall' {
             foreach ($w in @($Wrapper) + $(if ($OnWindows) { @($ShWrapper) } else { @() })) { if (Test-Ours $w) { Say-Did "remove $w"; if (-not $dry) { Remove-Item -LiteralPath $w -Force } } }
-            if ($OnWindows) { if (Test-Path -LiteralPath $CurFile) { Say-Did "remove $CurFile"; if (-not $dry) { Remove-Item -LiteralPath $CurFile -Force } } }
+            if ($OnWindows) {
+                if (Test-Path -LiteralPath $CurFile) { Say-Did "remove $CurFile"; if (-not $dry) { Remove-Item -LiteralPath $CurFile -Force } }
+                if (Test-UserPathHas $CliBin) { Say-Did "remove $CliBin from your user PATH"; [void](Remove-UserPath $CliBin) }
+            }
             elseif (Test-Path -LiteralPath $Cur) { Say-Did "remove $Cur"; if (-not $dry) { Remove-Item -LiteralPath $Cur -Force } }
             if (-not $OnWindows) {
                 foreach ($p in @(Get-ProfilesWithLine)) {

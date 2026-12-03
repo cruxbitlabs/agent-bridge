@@ -36,7 +36,8 @@ if ($mode -eq 'self') {
     # (at most once a day, and never in the way: a quiet run whose output goes to the state folder's update.log)
     $st = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }
     [void](New-Item -ItemType Directory -Force $st)
-    if ((Test-Path -LiteralPath (Join-Path $Plugin '.git')) -or -not $HasPinned) { exit 0 }
+    $relInstall = $Plugin -match '[\\/]agent-bridge[\\/]releases[\\/]\d'   # (a release install.ps1 put there updates itself; a developer's clone doesn't)
+    if (((Test-Path -LiteralPath (Join-Path $Plugin '.git')) -and -not $relInstall) -or -not $HasPinned) { exit 0 }
     $stamp = Join-Path $st 'update-checked'
     $last = try { [long]([IO.File]::ReadAllLines($stamp)[0]) } catch { 0 }
     if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $last -lt 86400) { exit 0 }
@@ -48,6 +49,24 @@ if ($mode -eq 'self') {
 if ($selfRun) { "--- $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') update --self" }
 # One-way trust, kept by itself: a key here that only served as a way back goes (lib/pair/trust.ps1 says which)
 if ($mode -eq 'update') { try { & (Join-Path $Plugin 'lib/pair/trust.ps1') } catch { } }
+
+# --- A release install.ps1 put in releases\<version>: the newest signed release, through this copy's own installer (so
+# the release key is the one installed now, never the new release's word) ---
+if ($Plugin -match '[\\/]agent-bridge[\\/]releases[\\/]\d') {
+    $inst = Join-Path $Plugin 'install/install.ps1'
+    if (-not (Test-Path -LiteralPath $inst)) { Stop-Usage "$Plugin came from install.ps1 but has no install/install.ps1: run the installer again" }
+    $repo = "$(git -C $Plugin remote get-url origin 2>$null)"; if (-not $repo) { $repo = 'https://github.com/cruxbitlabs/agent-bridge.git' }
+    if ($mode -eq 'auto') { "agent-bridge $mine was installed by install.ps1: it updates itself (agent-bridge update, and once a day by itself from a session's start)"; exit 0 }
+    if ($mode -eq 'check') {
+        $tags = @(git ls-remote --tags --refs $repo 'v*' 2>$null | ForEach-Object { if ($_ -match 'refs/tags/v(\d+(\.\d+){1,3})$') { [version]$Matches[1] } })
+        if (-not $tags) { Stop-Usage "couldn't read the releases (offline?)" }
+        $latest = $tags | Sort-Object | Select-Object -Last 1
+        if ([version]$mine -lt $latest) { "agent-bridge $mine (install.ps1): $latest is out: agent-bridge update" } else { "agent-bridge $mine (install.ps1): up to date" }
+        exit 0
+    }
+    $env:AGENT_BRIDGE_REPO = $repo
+    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $inst -Update; exit $LASTEXITCODE
+}
 
 # --- A git clone (a developer's copy): its branch, fast-forwarded from its upstream ---
 if (Test-Path -LiteralPath (Join-Path $Plugin '.git')) {
