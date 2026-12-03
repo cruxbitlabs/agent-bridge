@@ -200,7 +200,8 @@ deny_check() { # <script>: prints why, when a rule matches
 }
 
 case $op in
-  ping) if [ -n "$safe" ]; then peer_side ping AB_REPO "$repo" AB_CAPS safe; else peer_side ping AB_REPO "$repo"; fi ;;   # (what it can build with: a safe peer only, from this tier, never from the request)
+  ping) if [ -n "$safe" ]; then peer_side ping AB_REPO "$repo" AB_CAPS safe; else peer_side ping AB_REPO "$repo"; fi
+    echo "TIER=$tier" ;;   # (what this link is now: a client that noted another one notes this)   # (what it can build with: a safe peer only, from this tier, never from the request)
   exchange)
     if [ -z "$repo" ]; then echo NOREPO; exit 0; fi   # (no clone of this project here: no mailbox, and none is made)
     peer_side exchange AB_REPO "$repo" AB_INCOMING "$incoming" AB_WAIT "$wait" AB_MSG_DEFS "$(tr -d '\r' < "$plugin/lib/msg/check.jq")" ;;

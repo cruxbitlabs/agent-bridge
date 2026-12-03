@@ -918,10 +918,19 @@ save_link() { # [messages|safe]: this peer's "link" into the user config (ping f
   else rm -f "$t"; say "$peer takes only $( [ "$l" = safe ] && echo "messages and safe jobs" || echo messages) from this machine (set \"link\": \"$l\" for it in your config: $user_cfg couldn't be changed)"; fi
   CFG="$("$jq" --arg p "$peer" --arg l "$l" '.peers[$p].link = $l' <<< "$CFG")"; p_link=$l
 }
+drop_link() { # this peer's key there is a full one again (its owner ran pair --limit full): "link" leaves the config
+  local c t="$user_cfg.tmp-$$"
+  [ -f "$user_cfg" ] && c="$(cat "$user_cfg")" || c='{}'
+  if "$jq" --arg p "$peer" 'del(.peers[$p].link)' <<< "$c" > "$t" 2>/dev/null && chmod 600 "$t" && mv -f "$t" "$user_cfg"; then
+    say "$peer takes everything from this machine again: \"link\" removed from its entry in $user_cfg"
+  else rm -f "$t"; say "$peer takes everything from this machine again (remove \"link\" from its entry in $user_cfg)"; fi
+  CFG="$("$jq" --arg p "$peer" 'del(.peers[$p].link)' <<< "$CFG")"; p_link=""
+}
 peer_op() {
   local t=$1 op=$2 pre="" lib
   shift 2
-  if [ -n "${p_link:-}" ]; then serve_op "$t" "$op" "$@"; return; fi   # (messages or safe: that peer's own serve)
+  # (messages or safe: that peer's own serve, with the job's name and --force; it takes each only where it fits)
+  if [ -n "${p_link:-}" ]; then serve_op "$t" "$op" AB_NAME "${name:-}" AB_FORCE "${opt_force:+1}" "$@"; return; fi
   set -- AB_REPO "$p_repo" AB_ORIGIN "$self" AB_PEER "$peer" AB_NAME "${name:-}" AB_SESSION "$session" AB_SHELL "$p_shell" \
     AB_BUILD_ROOT "$p_build" AB_JOBS "$p_jobs" AB_MAX_JOBS "$(peer_cfg '$x.max_jobs')" AB_CARGO_TARGET "$p_cargo_target" AB_FETCH "$p_fetch" \
     AB_ENV_B64 "$(printf '%s' "$p_env" | b64)" \
@@ -2125,6 +2134,12 @@ ping_line() {
     save_link "$( [ "$(kv_of TIER "$tmpd/ping")" = safe ] && echo safe || echo messages)"; rc=0; t0="$(now_ms)"
     peer_op 25 ping $(caps_ask) > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
     [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
+  # A link noted as messages or safe whose key there no longer runs serve (a shell got the request: no such command,
+  # or serve without its --peer): the key is a full one again, so the link is dropped and the peer asked as a full one
+  elif [ -n "${p_link:-}" ] && (( rc == 127 || rc == 2 )) && { (( rc == 127 )) || grep -q 'sshd runs this, as the command of a key' "$tmpd/ping.err"; }; then
+    drop_link; rc=0; t0="$(now_ms)"
+    peer_op 25 ping $(caps_ask) > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
+    [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
   fi
   t1="$(now_ms)"
   if (( rc )) || [ "$(kv_of PONG "$tmpd/ping")" != 1 ]; then
@@ -2134,6 +2149,9 @@ ping_line() {
   e="$(kv_of EPOCH "$tmpd/ping")"; up="$(kv_of UPTIME_S "$tmpd/ping")"
   if ! is_num "${e:-0}" || ! is_num "${up:-0}"; then echo "$peer down its answer isn't one agent-bridge asks for (EPOCH and UPTIME_S must be numbers)"; return 1; fi
   skew=$(( $(date +%s) - 10#${e:-$(date +%s)} )); skew=${skew#-}
+  # (its serve says what the link is now: a peer whose owner changed it, messages to safe or back, is noted again)
+  local tr; tr="$(kv_word TIER "$tmpd/ping")"
+  if [ -n "${p_link:-}" ] && { [ "$tr" = messages ] || [ "$tr" = safe ]; } && [ "$tr" != "$p_link" ]; then save_link "$tr"; fi
   local abv cps; abv="$(kv_word AB_VER "$tmpd/ping")"; ver_ok "$abv" || abv=-
   cps="$(kv_word CAPS "$tmpd/ping")"; [ -z "$cps" ] || keep_caps "$peer" "$cps"
   echo "$peer up rtt_ms=$(( t1 - t0 )) os=$(kv_word OS "$tmpd/ping") host=$(kv_word HOST "$tmpd/ping") load1=$(kv_word LOAD1 "$tmpd/ping") cores=$(kv_word CORES "$tmpd/ping") uptime_h=$(( 10#${up:-0} / 3600 )) clock_skew_s=$skew ab=$abv$( [ -z "$cps" ] || printf ' caps=%s' "$cps")"

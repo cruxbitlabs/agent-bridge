@@ -901,6 +901,8 @@ function Get-ServeCall([string]$Op, [System.Collections.IDictionary]$Vars) {
     $ids = (([string]$Vars['AB_IDS']) -replace ' +', ' ').Trim(); $ref = (([string]$Vars['AB_REFUSED']) -replace ' +', ' ').Trim()
     $since = if ($Vars.Contains('AB_SINCE') -and [string]$Vars['AB_SINCE']) { [string]$Vars['AB_SINCE'] } else { '0' }
     $wait = if ($Vars.Contains('AB_WAIT') -and [string]$Vars['AB_WAIT'] -match '^\d{1,2}$') { [string]$Vars['AB_WAIT'] } else { '0' }
+    # (the job's name and --force go along, as the full link's do: that serve takes each only where it fits)
+    $all = [ordered]@{ AB_NAME = [string]$script:Name; AB_FORCE = $(if ($Opt.force) { '1' } else { '' }) }; foreach ($k in $Vars.Keys) { $all[$k] = $Vars[$k] }; $Vars = $all
     $varl = -join @(foreach ($k in $Vars.Keys) { if ($k -cnotin 'AB_INCOMING', 'AB_IDS', 'AB_REFUSED', 'AB_SINCE', 'AB_WAIT' -and -not $k.StartsWith('AB_F_')) { "VAR $k $(B64 ([string]$Vars[$k]))`n" } })
     $req = "agent-bridge-serve/1`nOP $Op`nPROJECT $Project`nROOT $(if ($Here) { Get-RootCommit })`nSESSION $Session`nSINCE $since`nWAIT $wait`n$varl" + "IDS $ids`nREFUSED $ref`nINCOMING $([string]$Vars['AB_INCOMING'])`nEND`n"
     @{ Cmd = 'agent-bridge serve'; In = $req }
@@ -915,6 +917,20 @@ function Invoke-ServeFile([string]$Op, [System.Collections.Specialized.OrderedDi
         if ($InFile) { $in = [IO.File]::OpenRead($InFile); try { $in.CopyTo($fs) } finally { $in.Close() } }
     } finally { $fs.Close() }
     try { Invoke-Ssh $c.Cmd '' $Timeout -InFile $f -OutFile $OutFile } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+}
+function Remove-PeerLink {   # this peer's key there is a full one again (its owner ran pair --limit full): "link" leaves the config
+    $done = $false
+    try {
+        $c = if (Test-Path -LiteralPath $UserCfg) { Read-Json $UserCfg } else { $null }
+        if ($c -and $c.peers -and $c.peers.Contains($Peer) -and $c.peers[$Peer] -is [Collections.IDictionary]) {
+            $c.peers[$Peer].Remove('link')
+            $t = "$UserCfg.tmp-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+            [IO.File]::WriteAllText($t, ($c | ConvertTo-Json -Depth 20)); Move-Item -Force $t $UserCfg; $done = $true
+        }
+    } catch { }
+    if ($done) { Say "$Peer takes everything from this machine again: `"link`" removed from its entry in $UserCfg" }
+    else { Say "$Peer takes everything from this machine again (remove `"link`" from its entry in $UserCfg)" }
+    $script:P.Link = ''; if ($Peers.Contains($Peer) -and $Peers[$Peer] -is [Collections.IDictionary]) { $Peers[$Peer].Remove('link') }
 }
 function Save-PeerLink([string]$L = 'messages') {   # this peer's "link" into the user config (ping found that its key there runs serve)
     $done = $false; $what = if ($L -ceq 'safe') { 'messages and safe jobs' } else { 'messages' }
@@ -2229,12 +2245,17 @@ try {
         # Its key there is a messages-only one (it answered a script with SERVE_ONLY=1): noted, and asked again its way
         $tierSaid = if ((Get-KV TIER $r.Out) -ceq 'safe') { 'safe' } else { 'messages' }
         if ($r.Code -eq 78 -and $P.Link -cne $tierSaid -and (Get-KV SERVE_ONLY $r.Out) -eq '1') { Save-PeerLink $tierSaid; $t0 = Get-NowMs; $r = Invoke-PeerOp ping (Get-CapsAsk) -Timeout 25 -Capture -Quiet }
+        # A link noted as messages or safe whose key there no longer runs serve (a shell got the request: no such
+        # command, or serve without its --peer): the key is a full one again, so the link is dropped and the peer asked as a full one
+        elseif ($P.Link -and ($r.Code -eq 127 -or ($r.Code -eq 2 -and "$($r.Err)$($r.Reason)" -match 'sshd runs this, as the command of a key'))) { Remove-PeerLink; $t0 = Get-NowMs; $r = Invoke-PeerOp ping (Get-CapsAsk) -Timeout 25 -Capture -Quiet }
         $t1 = Get-NowMs
         if ($r.Code -or (Get-KV PONG $r.Out) -ne '1') { $why = if ($r.Reason) { $r.Reason -replace '^ssh [^ ]+ failed: ', '' } else { "the peer side failed (exit $($r.Code))" }; return "$Peer down $why" }
         # The answer is data: its numbers are checked before they're used as numbers, its words before they're printed
         $e = Get-KV EPOCH $r.Out; $up = Get-KV UPTIME_S $r.Out
         if (($e -and -not (Test-Num $e)) -or ($up -and -not (Test-Num $up))) { return "$Peer down its answer isn't one agent-bridge asks for (EPOCH and UPTIME_S must be numbers)" }
         $skew = if ($e) { [Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$e) } else { 0 }
+        # (its serve says what the link is now: a peer whose owner changed it, messages to safe or back, is noted again)
+        $tr = Get-KVWord TIER $r.Out; if ($P.Link -and $tr -cin 'messages', 'safe' -and $tr -cne $P.Link) { Save-PeerLink $tr }
         $abv = Get-KVWord AB_VER $r.Out; if (-not (Test-Ver $abv)) { $abv = '-' }
         $cps = Get-KVWord CAPS $r.Out; if ($cps) { Save-Caps $Peer $cps }
         "$Peer up rtt_ms=$($t1 - $t0) os=$(Get-KVWord OS $r.Out) host=$(Get-KVWord HOST $r.Out) load1=$(Get-KVWord LOAD1 $r.Out) cores=$(Get-KVWord CORES $r.Out) uptime_h=$(if ($up) { [long][Math]::Floor([long]$up / 3600) } else { 0 }) clock_skew_s=$skew ab=$abv$(if ($cps) { " caps=$cps" })"

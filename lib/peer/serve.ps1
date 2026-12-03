@@ -119,7 +119,7 @@ try {
         }
     }
     switch ($op) {
-        'ping' { $r = Invoke-PeerSide ping @{ AB_REPO = $repo }; Write-Lines $r.Lines; $rc = $r.Code }
+        'ping' { $r = Invoke-PeerSide ping @{ AB_REPO = $repo }; Write-Lines (@($r.Lines) + "TIER=$tier"); $rc = $r.Code }   # (what this link is now: a client that noted another one notes this)
         'exchange' {
             if (-not $repo) { Write-Lines 'NOREPO'; break }   # (no clone of this project here: no mailbox, and none is made)
             $r = Invoke-PeerSide exchange @{ AB_REPO = $repo; AB_INCOMING = $q.INCOMING; AB_WAIT = $q.WAIT; AB_MSG_DEFS = ([IO.File]::ReadAllText("$Plugin/lib/msg/check.jq") -replace "`r", '') }

@@ -1350,6 +1350,45 @@ FAKE
 link_flow link-bash sh sh
 if [ -n "$have_pwsh" ]; then link_flow link-mixed sh ps; link_flow link-pwsh ps sh; fi
 
+# The safe tier: beta's sshd runs `agent-bridge serve --peer alpha --safe` for alpha's key. Ping notes it; a job is
+# synced and run in beta's sandbox (where this machine has one); the deny rules refuse a script that reads
+# credentials; and once beta's owner makes the key a full one again, ping drops the "link" by itself.
+safe_flow() { # <label> <client a: sh|ps>
+  local L=$1 CA=$2 D="$T/sf-$1" x
+  mkdir -p "$D/bin" "$D/home/src" "$D/cache"
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+  ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m "one $L" && git push -q origin HEAD:main ); git clone -q -b main "$D/o.git" "$D/home/src/peer" 2>/dev/null
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s"}}}' "$os" > "$D/a.json"
+  printf '{"self":"beta","peers":{"alpha":{"ssh":"down","os":"%s"}}}' "$os" > "$D/b.json"
+  cat > "$D/bin/ssh" <<FAKE
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = -G ] && { echo "hostname 192.0.2.66"; echo "user smoke"; exit 0; }; done
+n=\$#; host="\${@:n-1:1}"
+case \$host in
+  b) if [ -e "$D/full" ]; then cat > /dev/null; echo "zsh:1: command not found: agent-bridge" >&2; exit 127; fi   # (a full key: a shell gets the command)
+     cd "$D/home" && HOME="$D/home" AGENT_BRIDGE_CONFIG="$D/b.json" exec '$AB' serve --peer alpha --safe ;;
+  *) cat > /dev/null; echo "ssh: connect to host \$host port 22: Connection refused" >&2; exit 255 ;;
+esac
+FAKE
+  chmod +x "$D/bin/ssh"
+  sA() { ( cd "$D/here" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$D/bin:$PATH" XDG_CACHE_HOME="$D/cache" AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead
+           if [ "$CA" = ps ]; then pwsh -NoProfile -File "$root/bin/agent-bridge.ps1" "$@"; else "$AB" "$@"; fi < /dev/null ) 2>&1; }
+  x="$(sA beta ping)"
+  case $x in *"beta up "*) ok "$L: ping answers over a safe link" ;; *) bad "$L: ping"; printf '%s\n' "$x" | sed 's/^/      /' | tail -4 ;; esac
+  check "$L: \"link\": \"safe\" is noted in the config" jq -e '.peers.beta.link == "safe"' "$D/a.json"
+  case $x in *docker*) bad "$L: a safe link says it has docker (its sandbox has none)" ;; *) ok "$L: and never says docker (its sandbox has none)" ;; esac
+  expect_out "$L: sync works over it" "worktree" sA beta sync s1
+  if [ "$(uname -s)" = Darwin ] || unshare -U -r -m true 2>/dev/null; then
+    expect_out "$L: a job runs in the sandbox, with a home of its own" "/jobs/alpha-s1/home" sA beta job s1 -c 'echo "HOME=$HOME"'
+  else echo "skip  $L: a job in the sandbox (no sandbox-exec, and no user namespaces here)"; fi
+  expect_out "$L: the deny rules refuse a script that reads credentials" "reads the owner's credentials" sA beta job s1 -c 'cat ~/.aws/credentials'
+  touch "$D/full"
+  expect_out "$L: once the key is a full one again, ping drops the link by itself" "takes everything from this machine again" sA beta ping
+  check "$L: and \"link\" is gone from the config" jq -e '.peers.beta | has("link") | not' "$D/a.json"
+}
+safe_flow safe-bash sh
+[ -z "$have_pwsh" ] || safe_flow safe-pwsh ps
+
 echo "== 9e. the machine's own mailbox: mail that isn't about a project"
 # Each machine has its state folder here, and a stand-in ssh that runs what is sent with the other machine's.
 mach_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
