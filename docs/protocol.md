@@ -184,6 +184,44 @@ between machines allows.
   presence only (nothing is run but `xcode-select -p`). The client keeps it in `.caps-<peer>` for `pick --has` and
   `task new --pool --needs`.
 
+## 0.13: the mesh (one long poll per peer, replicated logs, relaying)
+
+- **One long poll per peer (D1, built).** A peer that has `hold` (0.13) over a full link is held by one call for every
+  mailbox this machine shares with it: the projects and the machine's own. Each `watch` registers its mailbox
+  (`polls/<peer>/<key>.box` in the state folder: its clone there, the mailbox here); one of them holds the machine's
+  lock (`polls/<peer>.lock`) and asks with `hold`, whose answer is each mailbox's exchange after its index. The holder
+  leaves each part in its mailbox (`.held-<peer>-*`), where that mailbox's own watch takes it in, as an exchange's
+  answer, in its own context; no process ever handles another project's mail. Something to hand over still goes by
+  an ordinary exchange, and a messages or safe link, or an older peer, keeps one long poll per mailbox. Four projects
+  and three peers hold three connections, not twelve.
+- **Replicated logs (D2, designed).** The task event logs (`tasks/<task>.events`) and the project log (`log/`) are
+  grow-only sets of signed events with a fold that doesn't depend on the order they came in. Two machines that share
+  one compare digests at each exchange and send each other only what the other lacks, so after a partition heals
+  every machine folds the same state. Subscriptions aren't replicated: each is addressed to one machine and lapses
+  in 12 hours.
+  - **Keys:** `task:<id>` for each task the two share (the peer created it, an event came from or went to it, or it
+    is in its pool), and `log:<yyyymm>` for the project log, a month per key.
+  - **Digest:** `<key> <count> <hash>`, the hash being the first 16 hex digits of the SHA-256 of the sorted ids.
+  - **The exchange:** the client sends its digests (`AB_SYNC`). The peer answers `HAVE <key> <ids>` for each key it
+    holds differently, and for each shared key the client didn't name. The client asks for what it lacks with its
+    next exchange (`AB_WANT`), answered by `EVENT <id> <message> <signature>`, and hands over what the peer lacks
+    (`AB_EVENTS`), at most 500 events each way per exchange.
+  - **What makes an event taken:** its author's signature, checked against the author machine's key on record here
+    (`allowed_signers`), never the word of the machine that relayed it. An event whose author's key isn't on record
+    here, or whose signature fails, is set aside (`relay-rejected/`), not folded. A relayed event never goes into
+    the inbox and is never shown to a session as new mail: it only brings a task's state or the log up to date.
+- **Relaying through a paired machine (D3, designed).** A reaches B and B reaches C, but A can't reach C (a sleeping
+  Mac, a VPN, one-way trust).
+  - **Who relays:** each exchange's answer lists the peers its machine reached in the last 10 minutes (`LINKS`). When
+    A's exchange with C fails and B said it reaches C, A hands C's messages to B instead, each still A's, signed by
+    A, with `route: ["B"]` added to the envelope (hops listed in order) and a hop limit of 2.
+  - **What B does:** it keeps them apart from its own mail (`forward/<C>/`), never shows them to a session, and
+    hands them over in its next exchange with C. It can read them, being the owner's own machine, but can't change
+    or forge one: C checks A's signature.
+  - **What C takes:** a message whose `from` isn't the delivering machine only when `route` ends with that machine,
+    the hop limit holds, and A's signature checks out against A's key on record at C. Otherwise it is rejected, as
+    today. Ids are kept, so a message that comes both ways is taken once.
+
 ## Considered, and decided
 
 | Idea | Decision |
