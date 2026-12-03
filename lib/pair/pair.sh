@@ -49,6 +49,8 @@ export LC_ALL=C   # byte order for comparisons and sorting: the code must be com
 shopt -s nullglob
 
 src="${BASH_SOURCE[0]}"
+# This copy's version: announced with the commitment (not part of the code), to name a version mismatch
+my_ab="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$(dirname "$src")/../../.claude-plugin/plugin.json" 2>/dev/null | head -1)"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
 plugin="$(cd "$(dirname "$src")/../.." && pwd -P)"
 . "$plugin/lib/discovery/dnssd.sh"
@@ -816,6 +818,13 @@ fail() { st failed "reason=$*"; say "pairing stopped: $*"; exit 1; }
 check_cancel() { [ ! -e "$state_dir/cancel" ] || fail "cancelled"; }
 latest() { ds_list "$RAW" | awk -F'\t' -v i="$1" '$1 == i' | tail -1; }   # the latest record of one instance
 
+# For a code that doesn't match: whether the two machines run different agent-bridge versions (a newer one may compute
+# the code differently), from the commitment the peer announced. Empty when they match
+ver_hint() {
+  local v; v="$(ds_get "$1" ab)"
+  if [ -z "$v" ]; then [ -z "$my_ab" ] || printf ' (%s runs an agent-bridge older than this one, %s: run agent-bridge update there, then pair again)' "$peer" "$my_ab"
+  elif [[ $v =~ ^[0-9]{1,4}(\.[0-9]{1,4}){1,3}$ ]] && [ "$v" != "$my_ab" ]; then printf ' (%s runs agent-bridge %s, this machine %s: run agent-bridge update on the older one, then pair again)' "$peer" "$v" "${my_ab:-?}"; fi
+}
 pair_run() {
   local peer=$1 network=$2 accept=$3 timeout=$4 fleet_only=${5:-} deadline line c n fk="" fl=""
   trap pair_cleanup EXIT
@@ -889,7 +898,7 @@ pair_run() {
   local nonce; nonce="$(rand_hex 16)"
   local mine; mine="$(side_str "$self" "$my_os" "$my_user" "$my_host" "$ips" "$hk" "$ck" "$nonce")"
   local my_c; my_c="$(commit_of "$mine")"
-  PUBS+=("$(ds_publish "${self}_c" "$PT" 22 v=1 "name=$self" "to=$peer" "os=$my_os" "user=$my_user" "host=$my_host" "ip=$ips" "hk=$hk" "ck=$ck" "c=$my_c" ${fl:+"fl=$fl"})")
+  PUBS+=("$(ds_publish "${self}_c" "$PT" 22 v=1 "name=$self" "to=$peer" "os=$my_os" "user=$my_user" "host=$my_host" "ip=$ips" "hk=$hk" "ck=$ck" "c=$my_c" ${my_ab:+"ab=$my_ab"} ${fl:+"fl=$fl"})")
   [ -n "${PUBS[${#PUBS[@]}-1]}" ] || fail "couldn't announce this machine on the LAN (the line above says why)"
 
   local pc_line p_os p_user p_host p_ip p_hk p_ck p_c
@@ -999,7 +1008,7 @@ pair_run() {
       if [ -s "$state_dir/confirm" ]; then
         local got shown want wide; got="$(head -1 "$state_dir/confirm" | tr -dc 0-9)"; shown="$(sed -n 's/^shown=//p' "$state_dir/confirm" | head -1)"
         wide="$(sed -n 's/^wide=//p' "$state_dir/confirm" | head -1)"; rm -f "$state_dir/confirm"
-        [ "$got" = "$code" ] || fail "the code entered isn't this machine's: the two sides don't see the same thing. Nothing was written"
+        [ "$got" = "$code" ] || fail "the code entered isn't this machine's: the two sides don't see the same thing. Nothing was written$(ver_hint "$pc_line")"
         want="$( [ "$hk" = - ] && echo - || echo "$from")"
         [ "$shown" = "$want" ] || fail "the owner was shown that $peer would be let in from '$shown', but this pairing lets it in from '$want' (the state file changed under the dialog). Nothing was written"
         if [ "$wide" = 1 ]; then   # the owner chose the peer's whole network: computed here again, from what it announced

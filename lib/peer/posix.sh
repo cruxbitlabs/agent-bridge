@@ -409,7 +409,7 @@ op_doctor() {
   else
     say ok "no back_ssh set: done messages wait in $AB_PEER's outbox until the next exchange, watch or wait-reply"
   fi
-  echo "EPOCH=$(date +%s)"
+  echo "EPOCH=$(date +%s)"; echo "AB_VER=$(ab_installed_version)"
 }
 
 op_status() { need_repo; ab_machine_line; local n; for n in $(ab_job_names); do ab_job_line "$n"; done; ab_who_lines; }
@@ -778,9 +778,26 @@ op_ping() {
     up="$(awk '{ printf "%d", $1 }' /proc/uptime 2>/dev/null)"; load="$(awk '{ print $1 }' /proc/loadavg 2>/dev/null)"
     cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
   fi
-  printf 'PONG=1\nEPOCH=%s\nOS=%s\nHOST=%s\nUSER=%s\nUPTIME_S=%s\nLOAD1=%s\nCORES=%s\nREPO_OK=%s\n' "$(date +%s)" \
+  printf 'PONG=1\nEPOCH=%s\nOS=%s\nHOST=%s\nUSER=%s\nUPTIME_S=%s\nLOAD1=%s\nCORES=%s\nREPO_OK=%s\nAB_VER=%s\n' "$(date +%s)" \
     "$( [ "$os" = Darwin ] && echo macos || echo linux )" "$(hostname -s 2>/dev/null || hostname)" "$USER" "${up:-0}" "${load:-?}" "${cores:-?}" \
-    "$( [ -n "${AB_REPO:-}" ] && { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; } && echo 1 || echo 0)"
+    "$( [ -n "${AB_REPO:-}" ] && { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; } && echo 1 || echo 0)" "$(ab_installed_version)"
+}
+
+# The agent-bridge installed on this machine (what its pairing, mail and terminal command run; this script comes from
+# the client): the plugin install-cli points at, else the newest one in Claude Code's plugin cache; "-" when none
+ab_installed_version() {
+  local f v best=""
+  f="${XDG_DATA_HOME:-$HOME/.local/share}/agent-bridge/current/.claude-plugin/plugin.json"
+  if [ -f "$f" ]; then best="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$f" | head -1)"
+  else
+    for f in "$HOME"/.claude/plugins/cache/*/agent-bridge/*/.claude-plugin/plugin.json; do
+      [ -f "$f" ] || continue
+      v="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$f" | head -1)"
+      [ -n "$v" ] || continue
+      if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best" "$v" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" = "$v" ]; then best="$v"; fi
+    done
+  fi
+  echo "${best:--}"
 }
 
 # Folders this machine's own setup says hold projects, whatever their name or volume, searched before the usual ones:

@@ -70,6 +70,9 @@
     monitor [<peer>] [--once] [--json] [--events] [--interval S]   every machine at once: machines, agent sessions,
                                               who is connected where, jobs, the latest events (works outside a repo)
     install-cli [--dry-run|--uninstall|--status]   put agent-bridge on your PATH, kept on the plugin's current folder
+    update [--check | --auto]                 this machine's agent-bridge, up to date from its marketplace (Claude
+                                              Code's commands) or its git clone; --check only says; --auto says whether
+                                              Claude Code updates it by itself. A peer updates itself
     integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status   another agent CLI here;
                                               hook <event> [--agent <cli>] is what its hooks run; watch ... --quiet
   Other: config [--json]; locate-repo [--save <path>] (find this project's clone on the peer; a peer without "repo"
@@ -90,7 +93,7 @@
 $ErrorActionPreference = 'Stop'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
-$AbVersion = '0.6.3'
+$AbVersion = '0.7.0'
 $Plugin = Split-Path -Parent $PSScriptRoot
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('agent-bridge-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -118,6 +121,17 @@ function Get-KV([string]$Key, [string]$Text) { foreach ($l in ($Text -split "`n"
 # What another machine answers, or a file holds, is data: only a plain number is ever used as one
 function Test-Num([string]$s) { $s -cmatch '\A[0-9]{1,18}\z' }   # (\z: .NET's $ also matches before a last newline)
 # One word of a peer's answer, for a line of output: letters, digits and . _ : , + - only
+# Versions: "0.6.3" style only (a peer's answer is data). What to do about a peer's version, or nothing when it matches
+# this machine's: jobs work across versions (this machine sends what runs there); pairing, mail and the peer's own
+# terminal command run its copy
+function Test-Ver([string]$v) { $v -match '^\d{1,4}(\.\d{1,4}){1,3}$' }
+function Get-VersionNote([string]$Name, [string]$V) {
+    if ($V -eq '-') { return "$Name has no agent-bridge plugin installed: jobs still work, but pairing and messages there need it (Claude Code: /plugin)" }
+    if (-not (Test-Ver $V)) { return $null }
+    $c = ([version]$V).CompareTo([version]$AbVersion)
+    if ($c -lt 0) { "$Name runs agent-bridge $V, this machine $AbVersion`: run 'agent-bridge update' on $Name (or let Claude Code's auto-update there catch up)" }
+    elseif ($c -gt 0) { "this machine runs agent-bridge $AbVersion, $Name runs $V`: run 'agent-bridge update' here" }
+}
 function Get-KVWord([string]$Key, [string]$Text) { $w = (Get-KV $Key $Text) -replace '[^A-Za-z0-9._:,+-]', ''; if ($w.Length -gt 64) { $w.Substring(0, 64) } else { $w } }
 function Merge-Map($a, $b) {
     if ($a -isnot [Collections.IDictionary] -or $b -isnot [Collections.IDictionary]) { return $b }
@@ -141,6 +155,7 @@ if ($Command -eq 'is-job') {
     ((Get-Content -LiteralPath "$gd/agent-bridge-job") -join ' '); exit 0
 }
 if ($Command -in 'integrate', 'install-cli') { & "$Plugin/lib/integrate/integrate.ps1" @args; exit $LASTEXITCODE }   # PATH, other agent CLIs
+if ($Command -eq 'update') { $ua = @($args | Select-Object -Skip 1); & "$Plugin/lib/integrate/update.ps1" @ua; exit $LASTEXITCODE }   # this machine's agent-bridge, up to date
 if ($Command -eq 'hook') { $hookArgs = @($args | Select-Object -Skip 1); & "$Plugin/lib/activity/hook.ps1" @hookArgs; exit 0 }   # an agent CLI's hook: into the activity journal
 # (what sshd runs for a machine paired messages-only: this machine's own code, never a script that machine sent)
 if ($Command -eq 'serve') { $serveArgs = @($args | Select-Object -Skip 1); & "$Plugin/lib/peer/serve.ps1" @serveArgs; exit $LASTEXITCODE }
@@ -1410,7 +1425,8 @@ try {
         $e = Get-KV EPOCH $r.Out; $up = Get-KV UPTIME_S $r.Out
         if (($e -and -not (Test-Num $e)) -or ($up -and -not (Test-Num $up))) { return "$Peer down its answer isn't one agent-bridge asks for (EPOCH and UPTIME_S must be numbers)" }
         $skew = if ($e) { [Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$e) } else { 0 }
-        "$Peer up rtt_ms=$($t1 - $t0) os=$(Get-KVWord OS $r.Out) host=$(Get-KVWord HOST $r.Out) load1=$(Get-KVWord LOAD1 $r.Out) cores=$(Get-KVWord CORES $r.Out) uptime_h=$(if ($up) { [long][Math]::Floor([long]$up / 3600) } else { 0 }) clock_skew_s=$skew"
+        $abv = Get-KVWord AB_VER $r.Out; if (-not (Test-Ver $abv)) { $abv = '-' }
+        "$Peer up rtt_ms=$($t1 - $t0) os=$(Get-KVWord OS $r.Out) host=$(Get-KVWord HOST $r.Out) load1=$(Get-KVWord LOAD1 $r.Out) cores=$(Get-KVWord CORES $r.Out) uptime_h=$(if ($up) { [long][Math]::Floor([long]$up / 3600) } else { 0 }) clock_skew_s=$skew ab=$abv"
     }
     # A message or task that is in the machine's mailbox and not in this project's: the command is about that one
     if (-not $Machine -and $Mail -and $Command -in 'read', 'reply', 'wait-reply', 'archive', 'task') {
@@ -1559,6 +1575,7 @@ try {
             }
             if (-not $Peers.Count) { 'No peers configured yet (agent-bridge pair).' }
             $lines
+            foreach ($l in $lines) { if ("$l" -match '^(\S+) up .* ab=(\S+)') { $vn = Get-VersionNote $Matches[1] $Matches[2]; if ($vn) { "note: $vn" } } }
             foreach ($m in $seen) { "$($m.name) unpaired $($m.mode) os=$($m.os) host=$($m.host) ip=$(@($m.addresses) -join ',')  (agent-bridge pair $($m.name), on both machines)" }
             $rc = if (@($lines | Where-Object { $_ -notmatch '^\S+ up ' }).Count) { 1 } else { 0 }
         }
@@ -1629,7 +1646,9 @@ try {
                 $r = Invoke-PeerOp doctor ([ordered]@{ AB_ROOT_COMMIT = $root }) 90 -Capture
                 if ($r.Code -eq 0) {
                     $lines = @($r.Out -split "`n" | Where-Object { $_ })
-                    $lines | Where-Object { $_ -notmatch '^(EPOCH|OUTBOXES)=' } | ForEach-Object { Remove-Ctl ([string]$_) }
+                    $lines | Where-Object { $_ -notmatch '^(EPOCH|OUTBOXES|AB_VER)=' } | ForEach-Object { Remove-Ctl ([string]$_) }
+                    $pv = Get-KVWord AB_VER $r.Out
+                    if ((Test-Ver $pv) -or $pv -eq '-') { $vn = Get-VersionNote $Peer $pv; if ($vn) { "warn  $vn" } else { "ok    both machines run agent-bridge $AbVersion" } }
                     $fails += @($lines | Where-Object { $_ -like 'FAIL*' }).Count
                     foreach ($o in ((Get-KV OUTBOXES $r.Out) -split ' ' | Where-Object { $_ })) { if ($o -ne $Self -and -not $Peers.Contains($o)) { "warn  $Peer holds messages for '$o', which isn't this machine's name ('$Self'): use the same names on both sides" } }
                     $ep = Get-KV EPOCH $r.Out

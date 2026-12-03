@@ -111,11 +111,27 @@ Nothing touches the network or another machine until you pair. From the moment i
 
 ## Updating
 
-From `/plugin` in Claude Code (or let it update marketplace plugins by itself). Every machine should run the same
-version: the two
-sides of a pairing, of a job and of the mailbox talk to each other. Nothing compares the versions for you (the peer
-side of a command always comes from the client that sends it), so a difference shows only in the mailbox, as a
-message one side refuses. After an update, start one Claude Code session so the `agent-bridge` command in your terminal follows the new folder.
+Three ways, on each machine:
+
+- **By itself.** Turn on auto-update for the marketplace you installed from: `/plugin` > Marketplaces >
+  `cruxbitlabs` > Enable auto-update (or `"autoUpdate": true` on its `extraKnownMarketplaces` entry in your settings).
+  Claude Code then updates agent-bridge in the background a few minutes into a session. It's off by default for a
+  marketplace that isn't Anthropic's, and a plugin can't turn it on for you: `agent-bridge update --auto` says whether
+  it's on here, and where it's set.
+- **From a terminal:** `agent-bridge update` (`--check` only says whether there is a newer version). It runs Claude
+  Code's own `claude plugin marketplace update` and `claude plugin update`, then points the `agent-bridge` command at
+  the new folder at once. That's the way for a machine where nobody opens Claude Code, such as a build server reached
+  over SSH. For a git clone of agent-bridge it fast-forwards the branch from its upstream instead, and only when the
+  clone has no changes of its own.
+- From `/plugin` in Claude Code.
+
+Sessions open during an update load the new version after `/reload-plugins` (or in their next session).
+
+Every machine should run the same version. A job works across versions (the machine that starts it sends what runs
+on the other), but pairing, the mailbox and the other machine's own terminal command run its own copy. So each peer
+reports the version it has installed: `agent-bridge peers` and `ping` show it (`ab=0.6.3`), `peers` and `doctor` say
+which machine to update, and a pairing whose codes don't match names a version difference as the likely cause.
+`agent-bridge update` never updates another machine: each one updates itself.
 
 ## Uninstalling
 

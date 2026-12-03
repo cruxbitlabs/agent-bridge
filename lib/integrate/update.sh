@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Cruxbit Labs
+# agent-bridge update [--check | --auto]: this machine's agent-bridge, brought up to date from where it came from.
+#
+#   update            a plugin from a marketplace: Claude Code's own `claude plugin marketplace update` and
+#                     `claude plugin update`, then the terminal command pointed at the new folder; a git clone: a
+#                     fast-forward of its branch from its upstream, only when it has no changes of its own
+#   update --check    says whether there is a newer version, and changes nothing
+#   update --auto     says whether Claude Code updates the plugin by itself (its marketplace's auto-update), and where
+#                     that's switched. It doesn't switch it: that is the owner's or the admin's choice, in Claude Code
+#
+# Works from a plain terminal, so a machine where nobody opens Claude Code (a build server) keeps up too. It never
+# updates another machine: a peer updates itself (`agent-bridge update` there, or its own auto-update).
+set -o pipefail
+here_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"; plugin="$(cd "$here_dir/../.." && pwd -P)"
+die() { echo "agent-bridge: $*" >&2; exit 2; }
+mode=update
+while (( $# )); do case $1 in --check) mode=check ;; --auto) mode=auto ;; *) die "update [--check | --auto]" ;; esac; shift; done
+
+ver_of() { sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$1/.claude-plugin/plugin.json" 2>/dev/null | head -1; }
+ver_lt() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | head -1)" = "$1" ]; }
+real() { local p=$1; command -v cygpath >/dev/null 2>&1 && p="$(cygpath -u "$p")"; (cd "$p" 2>/dev/null && pwd -P); }
+mine="$(ver_of "$plugin")"
+
+# --- A git clone (a developer's copy): its branch, fast-forwarded from its upstream ---
+if [ -e "$plugin/.git" ]; then
+  [ "$mode" != auto ] || { echo "agent-bridge $mine runs from a git clone ($plugin): Claude Code's auto-update is for plugins from a marketplace; this one updates with git (agent-bridge update)"; exit 0; }
+  command -v git >/dev/null 2>&1 || die "git isn't on PATH: $plugin is a git clone"
+  br="$(git -C "$plugin" symbolic-ref -q --short HEAD)" || die "the clone at $plugin isn't on a branch (a detached HEAD): update it with git yourself"
+  up="$(git -C "$plugin" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)" || die "branch $br of $plugin has no upstream to update from: update it with git yourself"
+  git -C "$plugin" fetch -q 2>/dev/null || die "couldn't fetch $up for $plugin (offline?)"
+  behind="$(git -C "$plugin" rev-list --count 'HEAD..@{u}')"; ahead="$(git -C "$plugin" rev-list --count '@{u}..HEAD')"
+  latest="$(git -C "$plugin" show '@{u}:.claude-plugin/plugin.json' 2>/dev/null | sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' | head -1)"
+  if [ "$mode" = check ]; then
+    if (( behind )); then echo "agent-bridge $mine (git clone, branch $br): $behind commit(s) behind $up${latest:+, which is $latest}: agent-bridge update"
+    else echo "agent-bridge $mine (git clone, branch $br): up to date with $up"; fi
+    exit 0
+  fi
+  (( behind )) || { echo "agent-bridge $mine is up to date with $up."; exit 0; }
+  [ -z "$(git -C "$plugin" status --porcelain --untracked-files=no)" ] || die "$plugin has changes of its own: nothing updated (commit or stash them, then agent-bridge update)"
+  (( ahead == 0 )) || die "branch $br has $ahead commit(s) $up doesn't: nothing updated (merge or rebase it yourself)"
+  git -C "$plugin" merge -q --ff-only '@{u}' || die "the fast-forward from $up failed: nothing updated"
+  echo "Updated: agent-bridge $mine -> $(ver_of "$plugin") ($behind commit(s) from $up). Claude Code sessions open now load it after /reload-plugins."
+  exit 0
+fi
+
+# --- A plugin from a marketplace: through Claude Code's own commands ---
+# Claude Code's CLI: on PATH, or where its installers put it (~/.local/bin is on PATH only in a login shell's profile
+# on most machines, and `ssh host command` doesn't read that)
+claude="$(command -v claude 2>/dev/null)"
+for c in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" /opt/homebrew/bin/claude /usr/local/bin/claude; do [ -n "$claude" ] || { [ -x "$c" ] && claude="$c"; }; done
+[ -n "$claude" ] || die "agent-bridge at $plugin isn't a git clone, and Claude Code's CLI (claude) isn't here to update it: update it in Claude Code (/plugin), or where it came from"
+claude() { "$claude" "$@"; }
+jq="$(command -v jq)" || die "jq is needed"
+list="$(claude plugin list --json 2>/dev/null)" || die "claude plugin list failed"
+here_real="$(real "$plugin")"
+# The installed agent-bridge this copy is (its folder), else the only one installed
+entry="$("$jq" -c '[.[] | select(.id | startswith("agent-bridge@"))]' <<< "$list" 2>/dev/null)" || die "claude plugin list gave no list"
+pick=""
+while IFS= read -r e; do
+  [ -n "$e" ] || continue
+  [ "$(real "$("$jq" -r .installPath <<< "$e")")" = "$here_real" ] && { pick="$e"; break; }
+done < <("$jq" -c '.[]' <<< "$entry")
+[ -n "$pick" ] || { [ "$("$jq" length <<< "$entry")" = 1 ] && pick="$("$jq" -c '.[0]' <<< "$entry")"; }
+[ -n "$pick" ] || die "this agent-bridge ($plugin) isn't a plugin Claude Code has installed: update it where it came from"
+id="$("$jq" -r .id <<< "$pick")"; scope="$("$jq" -r '.scope // "user"' <<< "$pick")"; mkt="${id#agent-bridge@}"
+[[ $mkt =~ ^[A-Za-z0-9._-]+$ ]] || die "unexpected marketplace name '$mkt'"
+
+if [ "$mode" = auto ]; then
+  # Where Claude Code reads it, first that answers: a settings file's extraKnownMarketplaces entry, then the
+  # /plugin toggle (known_marketplaces.json), then its default (on only for Anthropic's own marketplaces)
+  v="" from=""
+  for f in "$HOME/.claude/settings.json"; do
+    [ -f "$f" ] || continue
+    x="$("$jq" -r --arg m "$mkt" '.extraKnownMarketplaces[$m].autoUpdate // empty' "$f" 2>/dev/null)"; [ -z "$x" ] || { v=$x; from="$f (extraKnownMarketplaces)"; break; }
+  done
+  if [ -z "$v" ] && [ -f "$HOME/.claude/plugins/known_marketplaces.json" ]; then
+    x="$("$jq" -r --arg m "$mkt" '.[$m].autoUpdate // empty' "$HOME/.claude/plugins/known_marketplaces.json" 2>/dev/null)"; [ -z "$x" ] || { v=$x; from="the /plugin toggle"; }
+  fi
+  [ -n "$v" ] || { v=false; from="not set: Claude Code's default is off for a marketplace that isn't Anthropic's, unless it was added from claude.ai"; }
+  if [ "$v" = true ]; then echo "Auto-update is on for $mkt ($from): Claude Code updates agent-bridge by itself, in the background a few minutes into a session."
+  else echo "Auto-update is off for $mkt ($from). To turn it on: /plugin > Marketplaces > $mkt > Enable auto-update (or \"autoUpdate\": true on its extraKnownMarketplaces entry in your settings). Until then: agent-bridge update."; fi
+  [ -z "${DISABLE_AUTOUPDATER:-}${DISABLE_UPDATES:-}" ] || echo "Note: DISABLE_AUTOUPDATER or DISABLE_UPDATES is set here, which turns Claude Code's updates off (FORCE_AUTOUPDATE_PLUGINS=1 keeps plugins updating)."
+  echo "(Settings an admin manages override all of these.)"
+  exit 0
+fi
+
+claude plugin marketplace update "$mkt" > /dev/null 2>&1 || die "couldn't refresh the $mkt marketplace (offline?): claude plugin marketplace update $mkt"
+# The version the marketplace offers now: its catalog's agent-bridge entry, when that is a folder in the marketplace
+loc="$(claude plugin marketplace list --json 2>/dev/null | "$jq" -r --arg m "$mkt" '.[] | select(.name == $m) | .installLocation // empty' 2>/dev/null)"
+latest=""
+if [ -n "$loc" ]; then
+  loc="$(real "$loc")"
+  s="$("$jq" -r '.plugins[]? | select(.name == "agent-bridge") | .source | strings' "$loc/.claude-plugin/marketplace.json" 2>/dev/null | head -1)"
+  [ -z "$s" ] || latest="$(ver_of "$loc/${s#./}")"
+fi
+if [ "$mode" = check ]; then
+  if [ -z "$latest" ]; then echo "agent-bridge $mine ($id): the $mkt marketplace doesn't say its version here: agent-bridge update gets the latest"
+  elif ver_lt "$mine" "$latest"; then echo "agent-bridge $mine ($id): $latest is out: agent-bridge update"
+  else echo "agent-bridge $mine ($id): up to date"; fi
+  exit 0
+fi
+if [ -n "$latest" ] && ! ver_lt "$mine" "$latest"; then echo "agent-bridge $mine is up to date ($id)."; exit 0; fi
+# No -y: a marketplace-declared install command is shown to a person and confirmed, never accepted for them
+out="$(claude plugin update "$id" --scope "$scope" 2>&1)" || die "claude plugin update $id failed: $(grep -v '^$' <<< "$out" | tail -1)"
+new="$(claude plugin list --json 2>/dev/null | "$jq" -r --arg i "$id" --arg s "$scope" '[.[] | select(.id == $i)] | (map(select(.scope == $s)) + .)[0].installPath // empty')"
+[ -n "$new" ] && new="$(real "$new")" && [ -d "$new" ] || die "claude plugin update $id ran, but Claude Code doesn't say where agent-bridge is now: start a Claude Code session once (its hook finds it)"
+# The terminal command, on the new folder (what the session hook does at the next session, now)
+bash "$new/lib/integrate/integrate.sh" install-cli --auto > /dev/null 2>&1 || true
+echo "Updated: agent-bridge $mine -> $(ver_of "$new") ($id). The terminal command runs it now; Claude Code sessions open now load it after /reload-plugins."

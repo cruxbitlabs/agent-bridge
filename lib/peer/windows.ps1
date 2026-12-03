@@ -394,7 +394,7 @@ Set-Content -LiteralPath '__TMP__.rc' -Value $rc
         else { Say warn "$AB_PEER -> $Pfx ($AB_BACK_SSH) failed ($(if ($rc) { $rc } else { 'no answer' })): $((Get-Content -LiteralPath "$tmp.log" -ErrorAction SilentlyContinue | Select-Object -Last 1)). Done messages wait in the outbox until the next exchange." }
         Remove-Item -LiteralPath "$tmp.rc", "$tmp.log", "$tmp.out" -ErrorAction SilentlyContinue
     } else { Say ok "no back_ssh set: done messages wait in $AB_PEER's outbox until the next exchange, watch or wait-reply" }
-    "EPOCH=$([DateTimeOffset]::Now.ToUnixTimeSeconds())"
+    "EPOCH=$([DateTimeOffset]::Now.ToUnixTimeSeconds())"; "AB_VER=$(Get-AbInstalledVersion)"
     $global:LASTEXITCODE = 0
 }
 
@@ -751,7 +751,22 @@ function Op-Ping {
     "PONG=1"; "EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"; "OS=windows"; "HOST=$env:COMPUTERNAME"; "USER=$env:USERNAME"
     "UPTIME_S=$([long]([Environment]::TickCount64 / 1000))"; "LOAD1=$l1"; "CORES=$cores"
     "REPO_OK=$(if ($AB_REPO -and (Test-Path -LiteralPath "$Repo/.git")) { 1 } else { 0 })"
+    "AB_VER=$(Get-AbInstalledVersion)"
     $global:LASTEXITCODE = 0
+}
+
+# The agent-bridge installed on this machine (what its pairing, mail and terminal command run; this script comes from
+# the client): the plugin install-cli points at (current.txt), else the newest one in Claude Code's plugin cache
+function Get-AbInstalledVersion {
+    $verOf = { param($f) try { $j = Get-Content -LiteralPath $f -Raw -ErrorAction Stop | ConvertFrom-Json; if ("$($j.version)" -match '^\d+(\.\d+){1,3}$') { [string]$j.version } } catch { } }
+    $cur = Join-Path "$env:LOCALAPPDATA" 'agent-bridge/current.txt'
+    if ($env:LOCALAPPDATA -and (Test-Path -LiteralPath $cur)) {
+        $root = (Get-Content -LiteralPath $cur -TotalCount 1 -ErrorAction SilentlyContinue)
+        if ($root) { $v = & $verOf (Join-Path $root.Trim() '.claude-plugin/plugin.json'); if ($v) { return $v } }
+    }
+    $best = @(Get-ChildItem -Path (Join-Path $HOME '.claude/plugins/cache/*/agent-bridge/*/.claude-plugin/plugin.json') -ErrorAction SilentlyContinue |
+        ForEach-Object { & $verOf $_.FullName } | Where-Object { $_ } | Sort-Object { [version]$_ } | Select-Object -Last 1)
+    if ($best) { $best[0] } else { '-' }
 }
 
 # Folders this machine's own setup says hold projects, whatever their drive or name, searched before the usual ones:

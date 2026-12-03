@@ -28,6 +28,14 @@
 #>
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+# This copy's version: announced with the commitment (not part of the code), to name a version mismatch
+$MyAb = try { $v = [string](Get-Content -LiteralPath (Join-Path $Root '.claude-plugin/plugin.json') -Raw | ConvertFrom-Json).version; if ($v -match '^\d{1,4}(\.\d{1,4}){1,3}$') { $v } else { '' } } catch { '' }
+# For a code that doesn't match: whether the two machines run different agent-bridge versions (a newer one may compute
+# the code differently), from the commitment the peer announced. Empty when they match
+function Get-VerHint([string]$Peer, [string]$V) {
+    if (-not $V) { if ($MyAb) { " ($Peer runs an agent-bridge older than this one, $MyAb`: run agent-bridge update there, then pair again)" } }
+    elseif ($V -match '^\d{1,4}(\.\d{1,4}){1,3}$' -and $V -ne $MyAb) { " ($Peer runs agent-bridge $V, this machine $(if ($MyAb) { $MyAb } else { '?' }): run agent-bridge update on the older one, then pair again)" }
+}
 $Mdns = Join-Path $Root 'lib/discovery/mdns.ps1'
 $Pwsh = (Get-Process -Id $PID).Path
 $PT = '_agent-bridge-pair._tcp'; $AT = '_agent-bridge._tcp'; $Proto = 'agent-bridge-pair/1'
@@ -910,7 +918,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     $nonce = Get-RandHex 16
     $mine = Get-SideStr $Self $MyOs $MyUser $MyHost $ips $hk $ck $nonce
     $myC = Get-Commit $mine
-    $script:Pubs += Start-Publish "${Self}_c" $PT (@('v=1', "name=$Self", "to=$peer", "os=$MyOs", "user=$MyUser", "host=$MyHost", "ip=$ips", "hk=$hk", "ck=$ck", "c=$myC") + @(if ($fl) { "fl=$fl" })) $life
+    $script:Pubs += Start-Publish "${Self}_c" $PT (@('v=1', "name=$Self", "to=$peer", "os=$MyOs", "user=$MyUser", "host=$MyHost", "ip=$ips", "hk=$hk", "ck=$ck", "c=$myC") + @(if ($MyAb) { "ab=$MyAb" }) + @(if ($fl) { "fl=$fl" })) $life
 
     while ($true) {
         Assert-NotCancelled; if ([DateTime]::UtcNow -gt $deadline) { Stop-Failed "$peer didn't get as far as committing" }
@@ -997,7 +1005,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
                 $got = ([string]$lines[0]) -replace '[^0-9]', ''
                 $shown = @($lines | Where-Object { $_.StartsWith('shown=') } | ForEach-Object { $_.Substring(6) }) | Select-Object -First 1
                 $wide = @($lines | Where-Object { $_.StartsWith('wide=') } | ForEach-Object { $_.Substring(5) }) | Select-Object -First 1
-                if ($got -ne $code) { Stop-Failed "the code entered isn't this machine's: the two sides don't see the same thing. Nothing was written" }
+                if ($got -ne $code) { Stop-Failed "the code entered isn't this machine's: the two sides don't see the same thing. Nothing was written$(Get-VerHint $peer ([string]$t.ab))" }
                 $want = if ($hk -eq '-') { '-' } else { $from }
                 if ($shown -cne $want) { Stop-Failed "the owner was shown that $peer would be let in from '$shown', but this pairing lets it in from '$want' (the state file changed under the dialog). Nothing was written" }
                 if ($wide -eq '1') {   # the owner chose the peer's whole network: computed here again, from what it announced
