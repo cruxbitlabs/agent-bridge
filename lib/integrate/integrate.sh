@@ -74,6 +74,8 @@ cli_path() {
   run sh -c 'printf "\nexport PATH=\"\$HOME/.local/bin:\$PATH\"  %s\n" "$2" >> "$1"' _ "$p" "$PROFILE_MARK"
 }
 cli_install() {
+  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*)   # (a link would be a copy here: the PowerShell one is the command)
+    die "on Windows the command is the PowerShell one: run 'agent-bridge install-cli' from PowerShell (it puts agent-bridge.cmd on your PATH)" ;; esac
   [ ! -e "$wrapper" ] || [ -L "$wrapper" ] || is_ours "$wrapper" || die "$wrapper exists and isn't agent-bridge's: move it away first"
   if [ -e "$no_cli" ]; then did "remove $no_cli (the plugin's session hook keeps the command up to date again)"; run rm -f "$no_cli"; fi
   if [ "$(readlink "$cur" 2>/dev/null)" != "$plugin" ]; then did "link $cur -> $plugin"; run mkdir -p "$(dirname "$cur")"; run ln -sfn "$plugin" "$cur"; fi

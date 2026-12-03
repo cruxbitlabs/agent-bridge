@@ -27,7 +27,10 @@ while (( $# )); do case $1 in --agent) agent="${2:-claude}"; shift 2 ;; *) shift
 # current copy): put it in place when it isn't there yet (install-cli --auto: never over a file that isn't
 # agent-bridge's, and never after install-cli --uninstall), and since Claude Code moves the plugin when it updates it,
 # keep install-cli's link on the folder this hook runs from. AGENT_BRIDGE_CLI=off leaves both alone.
-if [ "$ev" = session-start ] && [ "$agent" = claude ] && [ "${AGENT_BRIDGE_CLI:-}" != off ]; then
+# (Not under Git Bash or MSYS on Windows: there the command is the PowerShell one, and without the right to make
+# links a "link" here would be a copy of the whole plugin, stale at the next update.)
+case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) ab_win=1 ;; *) ab_win="" ;; esac
+if [ "$ev" = session-start ] && [ "$agent" = claude ] && [ "${AGENT_BRIDGE_CLI:-}" != off ] && [ -z "$ab_win" ]; then
   ab_cur="${XDG_DATA_HOME:-$HOME/.local/share}/agent-bridge/current"; ab_root="$(cd "$here_dir/../.." && pwd -P)"
   if [ -L "$ab_cur" ]; then
     if [ "$(readlink "$ab_cur")" != "$ab_root" ] && [ -x "$ab_root/bin/agent-bridge" ]; then ln -sfn "$ab_root" "$ab_cur" 2>/dev/null || true; fi
