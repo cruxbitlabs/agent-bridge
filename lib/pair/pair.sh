@@ -525,7 +525,7 @@ do_check() { # <accept: 1, or "" for --no-accept>
     if [ "$my_os" = macos ] && [ "$(launchctl managername 2>/dev/null)" != Aqua ]; then
       c_warn "no desktop session here (an SSH login?): from an agent session, pairing can't show its code or ask for the other's; run 'agent-bridge pair' in a terminal on this machine"
     elif [ "$my_os" = linux ] && { [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || ! { command -v zenity >/dev/null 2>&1 || command -v kdialog >/dev/null 2>&1; }; }; then
-      c_warn "no desktop with zenity or kdialog here: from an agent session, pairing can't show its code or ask for the other's; run 'agent-bridge pair' in a terminal on this machine"
+      c_warn "no desktop with zenity or kdialog here: the owner confirms in a terminal on this machine (agent-bridge pair --confirm, an SSH login is fine), which shows this machine's code too"
     fi
   fi
   if (( needs )); then echo "Not ready to pair: $needs thing(s) above need the owner first."; return 1; fi
@@ -584,7 +584,15 @@ do_pair() {
     worker_alive && die "a pairing is already running here (agent-bridge pair --status, or --cancel)"
     local rout rline rself rclient
     export PAIR_RELAY_HOST="$host"
-    rout="$(ssh -o ConnectTimeout=15 -- "$host" 'agent-bridge pair --relay-start' 2>&1)" \
+    # agent-bridge on the other machine: on its PATH, or where install-cli puts it (~/.local/bin is on PATH only in a
+    # login shell's profile on most Linux and macOS machines, and 'ssh host command' doesn't read that)
+    export PAIR_RELAY_AB=agent-bridge
+    rout="$(ssh -o ConnectTimeout=15 -- "$host" 'agent-bridge pair --relay-start' 2>&1)"
+    if [ $? = 127 ] || grep -qiE 'agent-bridge: (command )?not found|not recognized' <<< "$rout"; then
+      PAIR_RELAY_AB='~/.local/bin/agent-bridge'
+      rout="$(ssh -o ConnectTimeout=15 -- "$host" "$PAIR_RELAY_AB pair --relay-start" 2>&1)"
+    fi
+    grep -q '^RELAY ' <<< "$rout" \
       || die "couldn't start the pairing on $host: $(grep -v '^$' <<< "$rout" | tail -1). It takes an SSH login you already have there, and agent-bridge on its PATH (agent-bridge install-cli on that machine)"
     rline="$(grep -m1 '^RELAY ' <<< "$rout" | tr -d '\r')"
     rself="$(sed -n 's/.* self=\([^ ]*\).*/\1/p' <<< "$rline")"; rclient="$(sed -n 's/.* client=\([^ ]*\).*/\1/p' <<< "$rline")"
@@ -608,11 +616,11 @@ do_pair() {
       st failed "reason=$(grep -m1 '^needs the owner: ' <<< "$pre" | sed 's/^needs the owner: /needs the owner first: /')"
       tail -1 <<< "$pre"; exit 1
     fi
-    rm -f "$state_dir/confirm" "$state_dir/cancel" "$st_file"
+    rm -f "$state_dir/confirm" "$state_dir/cancel" "$state_dir/code" "$st_file"
     local w=() x; for x in "${a[@]}"; do [ "$x" = --bg ] || w+=("$x"); done
     PAIR_BG=1 nohup bash "$src" pair --worker ${w[@]+"${w[@]}"} </dev/null > "$state_dir/log" 2>&1 &
     echo $! > "$state_dir/pid"
-    local _i; for _i in $(seq 1 60); do
+    local _i; for _i in $(seq 1 "${PAIR_BG_WAIT:-60}"); do
       sleep 1; grep -qE '^phase=(code|failed|done)' "$st_file" 2>/dev/null && break
       worker_alive || { sleep 1; break; }   # it stopped: say why, now
     done
@@ -625,7 +633,7 @@ do_pair() {
     worker_alive && ! grep -qE '^phase=(code|done)' "$st_file" 2>/dev/null && echo "Still looking (agent-bridge pair --status)."
     exit 0
   fi
-  [ -n "$worker" ] || { worker_alive && die "a pairing is already running here (agent-bridge pair --status, or --cancel)"; echo $$ > "$state_dir/pid"; rm -f "$state_dir/confirm" "$state_dir/cancel"; }
+  [ -n "$worker" ] || { worker_alive && die "a pairing is already running here (agent-bridge pair --status, or --cancel)"; echo $$ > "$state_dir/pid"; rm -f "$state_dir/confirm" "$state_dir/cancel" "$state_dir/code"; }
   pair_run "$peer" "$network" "$accept" "$timeout" "$fleet_only"
 }
 
@@ -688,7 +696,7 @@ relay_ssh() { ssh -o BatchMode=yes -o ConnectTimeout=10 ${RELAY_CTL[@]+"${RELAY_
 relay_loop() {
   local out
   while :; do
-    if out="$( { echo "SELF $self"; relay_recs; } | relay_ssh 'agent-bridge pair --relay-sync' 2>/dev/null)"; then relay_take <<< "$out" || true; fi
+    if out="$( { echo "SELF $self"; relay_recs; } | relay_ssh "${PAIR_RELAY_AB:-agent-bridge} pair --relay-sync" 2>/dev/null)"; then relay_take <<< "$out" || true; fi
     sleep 1
   done
 }
@@ -700,7 +708,8 @@ relay_start() { # (the other machine runs this here, over its SSH login)
   mkdir -p "$state_dir"; chmod 700 "$state_dir" 2>/dev/null
   rm -rf "$relay_dir"; mkdir -p "$relay_dir/$PT"
   echo "RELAY self=$self client=$c server=$s"
-  AGENT_BRIDGE_DISCOVERY="dir:$relay_dir" AGENT_BRIDGE_MY_IPS="$s" DS_HOST="$s" bash "$src" pair --bg
+  # (it waits only for an early failure: the code needs the records the other machine relays once this returns)
+  PAIR_BG_WAIT=3 AGENT_BRIDGE_DISCOVERY="dir:$relay_dir" AGENT_BRIDGE_MY_IPS="$s" DS_HOST="$s" bash "$src" pair --bg
 }
 relay_sync() {
   [ -d "$relay_dir/$PT" ] || die "no pairing by address is running on $self"
@@ -710,6 +719,7 @@ relay_sync() {
 pair_cleanup() {
   local p left=$(( OK_AT + 6 - $(date +%s) ))
   [ -z "$CODE_PID" ] || kill "$CODE_PID" 2>/dev/null   # this machine's code window: the pairing is over
+  rm -f "$state_dir/code"
   # Keep "<self>_ok" up a few seconds after it went out, so the other side sees it even when this side ends first
   (( OK_AT == 0 || left <= 0 )) || sleep "$left"
   for p in ${PUBS[@]+"${PUBS[@]}"}; do ds_unpublish "$p"; done
@@ -755,6 +765,9 @@ ask_owner_code() {
   [ -z "$net" ] || msg+=" (Or from all of $net, its network, if it moves between addresses there: your choice.)"
   msg+=" Type the 6-digit code that $peer shows (the other machine's screen, not this one's):"
   if is_tty; then
+    # A machine with no desktop (a server reached over SSH) had nowhere to show its own code: it's shown here, on the
+    # owner's terminal, for the owner to type on the other machine
+    [ ! -s "$state_dir/code" ] || printf '\n  This machine'"'"'s code, to type on %s:  %s\n\n' "$peer" "$(cat "$state_dir/code")" > /dev/tty
     printf '%s\nCode: ' "$msg" > /dev/tty; IFS= read -r c < /dev/tty
     if [ -n "$net" ]; then printf 'Let %s in from %s only (Enter), or from all of %s (w)? ' "$peer" "$from" "$net" > /dev/tty; IFS= read -r w < /dev/tty; [ "$w" != w ] || wide=1; fi
   elif command -v osascript >/dev/null 2>&1; then
@@ -792,8 +805,10 @@ show_code_window() { # <peer> <code, "123 456"> <seconds to show it>
   elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v zenity >/dev/null 2>&1; then
     printf '%s\n' "$t" | zenity --text-info --title "agent-bridge pair" --width 460 --height 160 --timeout "$3" >/dev/null 2>&1 &
     CODE_PID=$!
-  elif command -v notify-send >/dev/null 2>&1; then
+  elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v notify-send >/dev/null 2>&1; then
     notify-send -u critical "agent-bridge pair" "Code $2: type it on $1." >/dev/null 2>&1 || true
+  else   # no desktop: agent-bridge pair --confirm shows it, on a terminal only (the folder is the owner's alone)
+    (umask 077; printf '%s\n' "$2" > "$state_dir/code"); return 1
   fi
 }
 st() { { echo "phase=$1"; shift; (( $# == 0 )) || printf '%s\n' "$@"; } > "$st_file.tmp" && mv -f "$st_file.tmp" "$st_file"; }   # phase, then key=value lines
@@ -954,9 +969,13 @@ pair_run() {
   if [ -z "$fleet_ok" ]; then
     if is_tty && [ -z "${PAIR_BG:-}" ]; then printf '\n  CODE:  %s\n\n' "$(show_code "$code")" > /dev/tty
     else
-      show_code_window "$peer" "$(show_code "$code")" $(( deadline - $(date +%s) ))
-      echo "This machine's code isn't printed here (an agent could read it): it's in a window on this machine's desktop,"
-      echo "for the owner to type on $peer. agent-bridge pair --confirm asks the owner here for the code $peer shows"
+      if show_code_window "$peer" "$(show_code "$code")" $(( deadline - $(date +%s) )); then
+        echo "This machine's code isn't printed here (an agent could read it): it's in a window on this machine's desktop,"
+        echo "for the owner to type on $peer. agent-bridge pair --confirm asks the owner here for the code $peer shows"
+      else
+        echo "This machine's code isn't printed here (an agent could read it), and it has no desktop to show it on: the owner"
+        echo "runs agent-bridge pair --confirm in a terminal here (an SSH login is fine), which shows it, then asks for the code $peer shows"
+      fi
     fi
   fi
   local ok=""

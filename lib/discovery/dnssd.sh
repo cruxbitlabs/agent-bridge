@@ -40,8 +40,12 @@ ds_backend() {
 
 ds_txt_ok() { [[ ${1:-} =~ ^[a-z]{1,8}=[A-Za-z0-9+/=.,:_@-]{0,240}$ ]]; }
 
+# A killed agent-bridge (kill -9, a closed terminal) can't stop what it started: this ends the announcer or browser
+# $1 once the agent-bridge process that started it ($$) is gone, and ends itself when $1 is gone
+ds_follow() { ( p=$$ c=$1; while kill -0 "$p" 2>/dev/null && kill -0 "$c" 2>/dev/null; do sleep 5; done; kill "$c" 2>/dev/null ) </dev/null >/dev/null 2>&1 & }
+
 ds_publish() {
-  local inst=$1 type=$2 port=$3 b t; shift 3
+  local inst=$1 type=$2 port=$3 b t c; shift 3
   for t in "$@"; do ds_txt_ok "$t" || { echo "not a valid TXT entry: '$t'" >&2; return 2; }; done
   b="$(ds_backend)" || return 1
   case $b in
@@ -53,11 +57,11 @@ ds_publish() {
       # A process that holds the record, like the real backends: killing it withdraws the record
       ( trap 'rm -f "$f"; exit 0' TERM INT; while [ -f "$f" ]; do sleep 1; done ) </dev/null >/dev/null 2>&1 &
       echo $! ;;
-    dns-sd) dns-sd -R "$inst" "$type" local "$port" "$@" </dev/null >/dev/null 2>&1 & echo $! ;;
-    avahi) avahi-publish -s "$inst" "$type" "$port" "$@" </dev/null >/dev/null 2>&1 & echo $! ;;
+    dns-sd) dns-sd -R "$inst" "$type" local "$port" "$@" </dev/null >/dev/null 2>&1 & c=$!; ds_follow "$c"; echo "$c" ;;
+    avahi) avahi-publish -s "$inst" "$type" "$port" "$@" </dev/null >/dev/null 2>&1 & c=$!; ds_follow "$c"; echo "$c" ;;
     pwsh)
       local txt; txt="$(IFS='|'; printf '%s' "$*")"   # | can't be in an entry; values may hold commas
-      pwsh -NoProfile -NonInteractive -File "$DS_DIR/mdns.ps1" -Announce -Instance "$inst" -Type "$type" -Port "$port" -Txt "$txt" </dev/null >/dev/null 2>&1 &
+      pwsh -NoProfile -NonInteractive -File "$DS_DIR/mdns.ps1" -Announce -Instance "$inst" -Type "$type" -Port "$port" -Txt "$txt" -Parent "$$" </dev/null >/dev/null 2>&1 &
       echo $! ;;
   esac
 }
@@ -69,7 +73,7 @@ ds_unpublish() {
 }
 
 ds_watch() {
-  local type=$1 raw=$2 b
+  local type=$1 raw=$2 b c
   b="$(ds_backend)" || return 1
   : > "$raw"
   case $b in
@@ -80,9 +84,9 @@ ds_watch() {
         while :; do for f in "$d"/*; do case $f in *.tmp) continue ;; esac; [ -f "$f" ] && cat "$f"; done > "$raw.new" 2>/dev/null
           mv -f "$raw.new" "$raw"; sleep 1; done ) </dev/null >/dev/null 2>&1 &
       echo $! ;;
-    dns-sd) dns-sd -Z "$type" local </dev/null > "$raw" 2>/dev/null & echo $! ;;
-    avahi) avahi-browse -rp "$type" </dev/null > "$raw" 2>/dev/null & echo $! ;;
-    pwsh) pwsh -NoProfile -NonInteractive -File "$DS_DIR/mdns.ps1" -Browse -Type "$type" </dev/null > "$raw" 2>/dev/null & echo $! ;;
+    dns-sd) dns-sd -Z "$type" local </dev/null > "$raw" 2>/dev/null & c=$!; ds_follow "$c"; echo "$c" ;;
+    avahi) avahi-browse -rp "$type" </dev/null > "$raw" 2>/dev/null & c=$!; ds_follow "$c"; echo "$c" ;;
+    pwsh) pwsh -NoProfile -NonInteractive -File "$DS_DIR/mdns.ps1" -Browse -Type "$type" -Parent "$$" </dev/null > "$raw" 2>/dev/null & echo $! ;;
   esac
 }
 

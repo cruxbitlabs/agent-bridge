@@ -317,6 +317,10 @@ writing only its own files, the owner's password prompt for the SSH server's all
   login you used isn't changed or kept.
 - What the other machine may do there is its owner's choice, so `--messages-only` and `--network` apply to this
   side only; the other side's owner can limit this machine afterwards with `pair <peer> --limit messages`.
+- On a machine with no desktop (a server you reach over SSH), its owner confirms in a terminal there, an SSH login
+  included: `agent-bridge pair --confirm` shows that machine's code first, then asks for the code the other shows.
+- `agent-bridge` is found on the other machine's PATH, or in `~/.local/bin` (where `install-cli` puts it, and which
+  most Linux and macOS machines put on PATH only for a login shell, not for `ssh host command`).
 - IPv4 only for now.
 
 ## Setting up a link by hand

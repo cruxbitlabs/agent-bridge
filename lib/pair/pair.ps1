@@ -87,7 +87,7 @@ function Start-Publish([string]$Inst, [string]$Type, [string[]]$Txt, [int]$Secon
         [IO.File]::WriteAllText("$f.tmp", "$Inst`t$MyHost`t22`t$($Txt -join ' ')`n"); Move-Item -Force "$f.tmp" $f
         return @{ File = $f }
     }
-    $a = @('-NoProfile', '-NonInteractive', '-File', $Mdns, '-Announce', '-Instance', $Inst, '-Type', $Type, '-Port', '22', '-Txt', ($Txt -join '|'), '-HostName', $MyHost)
+    $a = @('-NoProfile', '-NonInteractive', '-File', $Mdns, '-Announce', '-Instance', $Inst, '-Type', $Type, '-Port', '22', '-Txt', ($Txt -join '|'), '-HostName', $MyHost, '-Parent', "$PID")
     if ($Seconds) { $a += @('-Seconds', "$Seconds") }
     if ($Type -eq $AT) { $a += @('-Interval', '20') }
     $sp = @{ FilePath = $Pwsh; ArgumentList = (ConvertTo-ArgList $a); PassThru = $true }
@@ -103,7 +103,7 @@ function Start-Watch([string]$Type, [string]$Raw) {
     if ($Disc.StartsWith('dir:')) { return @{ Dir = (Join-Path $Disc.Substring(4) $Type) } }
     if ($Disc -eq 'off') { throw 'discovery is off (AGENT_BRIDGE_DISCOVERY=off)' }
     [IO.File]::WriteAllText($Raw, '')
-    $sp = @{ FilePath = $Pwsh; ArgumentList = (ConvertTo-ArgList @('-NoProfile', '-NonInteractive', '-File', $Mdns, '-Browse', '-Type', $Type)); PassThru = $true; RedirectStandardOutput = $Raw }
+    $sp = @{ FilePath = $Pwsh; ArgumentList = (ConvertTo-ArgList @('-NoProfile', '-NonInteractive', '-File', $Mdns, '-Browse', '-Type', $Type, '-Parent', "$PID")); PassThru = $true; RedirectStandardOutput = $Raw }
     if ($IsWindows) { $sp.WindowStyle = 'Hidden' }
     @{ Proc = (Start-Process @sp); Raw = $Raw }
 }
@@ -594,7 +594,7 @@ function Set-RelayRecs([string[]]$Lines) {   # "SELF <name>", then that machine'
 }
 function Invoke-RelayLoop {   # (a process of its own beside the worker: pair --relay-loop)
     while ($true) {
-        $out = @((@("SELF $Self") + @(Get-RelayRecs)) -join "`n" | & $SshExe -o BatchMode=yes -o ConnectTimeout=10 -- $env:PAIR_RELAY_HOST 'agent-bridge pair --relay-sync' 2>$null)
+        $out = @((@("SELF $Self") + @(Get-RelayRecs)) -join "`n" | & $SshExe -o BatchMode=yes -o ConnectTimeout=10 -- $env:PAIR_RELAY_HOST "$(if ($env:PAIR_RELAY_AB) { $env:PAIR_RELAY_AB } else { 'agent-bridge' }) pair --relay-sync" 2>$null)
         if ($LASTEXITCODE -eq 0) { [void](Set-RelayRecs @($out | ForEach-Object { "$_" })) }
         Start-Sleep -Seconds 1
     }
@@ -607,6 +607,8 @@ function Start-RelayHere {   # (the other machine runs this here, over its SSH l
     Remove-Item -LiteralPath $RelayDir -Recurse -Force -ErrorAction SilentlyContinue; [void](New-Item -ItemType Directory -Force (Join-Path $RelayDir $PT))
     Out-Line "RELAY self=$Self client=$c server=$s"
     $env:AGENT_BRIDGE_DISCOVERY = "dir:$RelayDir"; $env:AGENT_BRIDGE_MY_IPS = $s; $env:DS_HOST = $s
+    # (it waits only for an early failure: the code needs the records the other machine relays once this returns)
+    $env:PAIR_BG_WAIT = '3'
     & $Pwsh -NoProfile -NonInteractive -File $PSCommandPath pair --bg | ForEach-Object { Out-Line "$_" }
 }
 function Sync-RelayHere {
@@ -652,8 +654,15 @@ function Get-CheckLines([bool]$Accept) {
     $setup = "in an elevated PowerShell 7: & '$(Join-Path $Root 'setup/enable-ssh-windows.ps1')' (it lets nobody in yet: pairing adds each peer)"
     if ($IsWindows) {
         try {
+            # Only the networks this machine pairs on (the addresses it announces) must be Private; a Public one elsewhere
+            # (a VPN, a hotspot) is only worth a note
+            $mine = @(([string]$ips) -split ',' | Where-Object { $_ })
+            $onMine = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $mine -contains $_.IPAddress } | ForEach-Object InterfaceIndex)
             $pub = @(Get-NetConnectionProfile -ErrorAction Stop | Where-Object NetworkCategory -eq 'Public')
-            foreach ($n in $pub) { & $need "the network '$($n.Name)' is Public, where Windows blocks mDNS and SSH: make it Private (Settings > Network & internet > $($n.InterfaceAlias) > Private network)" }
+            foreach ($n in $pub) {
+                if (-not $mine.Count -or $onMine -contains $n.InterfaceIndex) { & $need "the network '$($n.Name)' is Public, where Windows blocks mDNS and SSH: make it Private (Settings > Network & internet > $($n.InterfaceAlias) > Private network)" }
+                else { & $warn "the network '$($n.Name)' ($($n.InterfaceAlias)) is Public: Windows blocks mDNS and SSH there, so a machine is paired over another network" }
+            }
         } catch { }
         if (-not (Get-NetFirewallRule -Name 'agent-bridge-mdns' -ErrorAction SilentlyContinue)) { & $warn "no firewall rule for agent-bridge's mDNS yet: the setup script adds it ($setup)" }
     }
@@ -735,7 +744,14 @@ function Invoke-Pair([string[]]$A) {
     if ($hostT -and -not $env:PAIR_RELAY_HOST) {
         if ($fleet) { Stop-Usage '--host pairs with one machine, not with a fleet' }
         if (Test-WorkerAlive) { Stop-Usage 'a pairing is already running here (agent-bridge pair --status, or --cancel)' }
+        # agent-bridge on the other machine: on its PATH, or where install-cli puts it (~/.local/bin is on PATH only in a
+        # login shell's profile on most Linux and macOS machines, and 'ssh host command' doesn't read that)
+        $env:PAIR_RELAY_AB = 'agent-bridge'
         $rout = @(& $SshExe -o ConnectTimeout=15 -- $hostT 'agent-bridge pair --relay-start' 2>&1 | ForEach-Object { "$_".TrimEnd("`r") })
+        if ($LASTEXITCODE -eq 127 -or ($rout -match 'agent-bridge: (command )?not found|not recognized')) {
+            $env:PAIR_RELAY_AB = '~/.local/bin/agent-bridge'
+            $rout = @(& $SshExe -o ConnectTimeout=15 -- $hostT "$($env:PAIR_RELAY_AB) pair --relay-start" 2>&1 | ForEach-Object { "$_".TrimEnd("`r") })
+        }
         if ($LASTEXITCODE) { Stop-Usage "couldn't start the pairing on ${hostT}: $(@($rout | Where-Object { $_ }) | Select-Object -Last 1). It takes an SSH login you already have there, and agent-bridge on its PATH (agent-bridge install-cli on that machine)" }
         $rline = [string](@($rout | Where-Object { $_ -cmatch '\ARELAY ' }) | Select-Object -First 1)
         if ($rline -cnotmatch ' self=([a-z0-9][a-z0-9-]{0,23}) client=(\d{1,3}(?:\.\d{1,3}){3}) ') { Stop-Usage "$hostT didn't answer as agent-bridge pair --relay-start does: $(@($rout) | Select-Object -Last 1)" }
@@ -766,7 +782,8 @@ function Invoke-Pair([string[]]$A) {
         $proc = Start-Process @sp
         Remove-Item Env:PAIR_BG
         [IO.File]::WriteAllText((Join-Path $StateDir 'pid'), "$($proc.Id)")
-        for ($k = 0; $k -lt 60; $k++) {
+        $bgWait = if ($env:PAIR_BG_WAIT -match '^\d+$') { [int]$env:PAIR_BG_WAIT } else { 60 }
+        for ($k = 0; $k -lt $bgWait; $k++) {
             Start-Sleep 1; if ((Get-StateText) -match '(?m)^phase=(code|failed|done)') { break }
             if (-not (Test-WorkerAlive)) { Start-Sleep 1; break }   # it stopped: say why, now
         }

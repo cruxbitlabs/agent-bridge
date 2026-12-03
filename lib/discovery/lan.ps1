@@ -5,9 +5,10 @@
 # nothing (on Windows by the adapter's type and driver description, which the owner can't rename; elsewhere by name).
 # A peer reached over a VPN: AGENT_BRIDGE_MY_IPS, or pair --network on the other side.
 $NotLanName = '^(lo|utun|tun|tap|wg|ipsec|ppp|gif|stf|awdl|llw|anpi|bridge[1-9][0-9][0-9]|docker|br-|veth|virbr|vmnet|vboxnet|vnic|cni|flannel|cali|kube|lxc|lxd|incus|podman|tailscale|zt)'
-$NotLanDesc = 'Hyper-V|VirtualBox|VMware|Docker|WSL|TAP-|WireGuard|Wintun|Tailscale|ZeroTier|OpenVPN|Npcap|Cisco AnyConnect|Fortinet|Pulse Secure'
+$NotLanDesc = 'Hyper-V|VirtualBox|VMware|Docker|WSL|TAP-|WireGuard|Wintun|Tailscale|ZeroTier|OpenVPN|Npcap|Cisco AnyConnect|Fortinet|Pulse Secure|Tunnel|VPN'
 function Test-LanInterface($n) {
-    if ($n.NetworkInterfaceType -in 'Loopback', 'Tunnel', 'Ppp') { return $false }
+    # (type 53, a vendor's own virtual adapter: how some VPN apps' tunnels show up)
+    if ($n.NetworkInterfaceType -in 'Loopback', 'Tunnel', 'Ppp' -or [int]$n.NetworkInterfaceType -eq 53) { return $false }
     if ($IsWindows) { $n.Description -notmatch $NotLanDesc -and $n.Name -notlike 'vEthernet*' } else { $n.Name -notmatch $NotLanName }
 }
 # This machine's IPv4 LAN addresses, one entry per address: @{ Addr; Bits } (the prefix length of its network). When

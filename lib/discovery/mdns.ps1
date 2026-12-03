@@ -36,6 +36,7 @@ param(
     [string]$HostName = '',
     [int]$Seconds = 0,
     [int]$Interval = 4,
+    [int]$Parent = 0,   # stop when this process is gone (so a killed agent-bridge leaves no announcer or browser behind)
     [string]$Parse = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -165,6 +166,12 @@ function Get-DefaultHost {
 $typeLabels = Get-Labels "$Type.local"
 $typeName = ($typeLabels -join '.').ToLowerInvariant()
 $deadline = if ($Seconds -gt 0) { [DateTime]::UtcNow.AddSeconds($Seconds) } else { [DateTime]::MaxValue }
+$script:parentAt = [DateTime]::UtcNow
+function Test-ParentGone {   # (checked every 2 seconds)
+    if (-not $Parent -or [DateTime]::UtcNow -lt $script:parentAt) { return $false }
+    $script:parentAt = [DateTime]::UtcNow.AddSeconds(2)
+    -not (Get-Process -Id $Parent -ErrorAction SilentlyContinue)
+}
 
 if ($Announce) {
     if ($Instance -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$') { throw "an instance name is letters, digits, _ and - (has '$Instance')" }
@@ -199,7 +206,7 @@ if ($Announce) {
     $send = { param([byte[]]$pkt, $ep) [void]$out.Send($pkt, $pkt.Length, $ep) }
     $start = [DateTime]::UtcNow; $sent = 0; $next = $start
     try {
-        while ([DateTime]::UtcNow -lt $deadline) {
+        while ([DateTime]::UtcNow -lt $deadline -and -not (Test-ParentGone)) {
             $now = [DateTime]::UtcNow
             if ($now -ge $next) {
                 Send-Each $out { param($a) New-Answer $ttl -Ips $a }
@@ -284,7 +291,7 @@ if ($Browse) {
     }
     $next = [DateTime]::UtcNow; $asked = 0
     try {
-        while ([DateTime]::UtcNow -lt $deadline) {
+        while ([DateTime]::UtcNow -lt $deadline -and -not (Test-ParentGone)) {
             if ([DateTime]::UtcNow -ge $next) {
                 Send-Query $typeLabels 12
                 foreach ($e in @($known.Values)) { if (-not $e.Host -or $null -eq $e.Txt) { Send-Query (@($e.Inst) + $typeLabels) 255 } }
