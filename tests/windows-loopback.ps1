@@ -48,7 +48,7 @@ function Protect-Key([string]$f) {   # sshd and ssh refuse a key that others can
 
 # Both sides keep their files in here; the client reads its ssh config from here
 $env:AGENT_BRIDGE_DISCOVERY = 'off'; $env:AGENT_BRIDGE_SESSION = 'lead'
-$env:LOCALAPPDATA = "$d\a-local"; $env:USERPROFILE = "$d\a-home"; $env:AGENT_BRIDGE_SSH_CONFIG = "$d\ssh_config"
+$env:LOCALAPPDATA = "$d\a-local"; $env:USERPROFILE = "$d\a-home"; $env:AGENT_BRIDGE_SSH_CONFIG = "$d\ssh_config"; $env:AGENT_BRIDGE_SIGN_KEY = "$d\a-home\sign_ed25519"   # (alpha's machine signing key, the same in every section)
 foreach ($x in 'a-local', 'a-home', 'b-local', 'b-home') { [void](New-Item -ItemType Directory -Force "$d\$x") }
 $keygen = Get-SshTool 'ssh-keygen'; $ssh = Get-SshTool 'ssh'
 "ssh: $ssh"
@@ -222,7 +222,19 @@ try {
         $o = AB beta exchange; [void](AB log)
         if ((Test-Path "$am\relay-rejected\$l2.json") -and -not (Test-Path "$am\log\$l2.json")) { Ok 'D2: an entry whose bytes changed on the way (its signature intact) is set aside' }
         else { Bad 'D2: the changed entry was taken' @($o + @(Get-Content "$am\relay-rejected.log" -ErrorAction SilentlyContinue)) }
-        Remove-Item Env:AGENT_BRIDGE_SIGN_KEY, Env:AGENT_BRIDGE_SYNC_EVERY -ErrorAction SilentlyContinue
+        # The key alpha sends with an exchange is its machine signing key, also when mail is queued (the per-peer key
+        # used for the messages themselves must never stand in for it), and what it signs with that key checks out on beta
+        $o = AB beta log add --kind note 'Queued with mail: signed with the machine key'; $l3 = @($o | Where-Object { $_ -match '^\d{8}T\d{6}-' })[0]
+        [void](AB beta msg any 'one more in the outbox'); [void](AB beta exchange)
+        $apub = (([IO.File]::ReadAllText("$d\a-home\sign_ed25519.pub")).Trim() -split '\s+')[1]
+        $pin = @(Get-Content "$d\allowed_signers.events" -ErrorAction SilentlyContinue | Where-Object { ($_ -split ' ')[0] -ceq 'alpha' })
+        if ($pin.Count -eq 1 -and ($pin[0] -split ' ')[-1] -ceq $apub) { Ok 'D2: beta pinned alpha''s machine signing key, not the key alpha uses for messages to it' } else { Bad 'D2: the key beta pinned for alpha' $pin }
+        $cf = @(Get-ChildItem "$d\a-local", "$d\b-local" -Recurse -Filter 'signkey-conflict-*' -File -ErrorAction SilentlyContinue)
+        if (-not $cf.Count) { Ok 'D2: no signing-key conflict on either side, with mail queued' } else { Bad 'D2: a signing-key conflict' @($cf | ForEach-Object { "$($_.FullName): $(Get-Content $_.FullName)" }) }
+        $bf = @("$bm\inbox\$l3.json", "$bm\log\$l3.json", "$bm\archive\$l3.json") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $vo = if ($bf -and (Test-Path -LiteralPath "$bm\esigs\$l3.sig")) { [IO.File]::ReadAllBytes($bf) | ssh-keygen -Y verify -f "$d\allowed_signers.events" -I alpha -n agent-bridge-event -s "$bm\esigs\$l3.sig" 2>&1 } else { 'no entry or no signature on beta' }
+        if ($LASTEXITCODE -eq 0 -and "$vo" -match 'Good') { Ok 'D2: alpha''s log entry, sent with mail queued, checks out on beta against alpha''s pinned key' } else { Bad 'D2: alpha''s event signature on beta' @($vo) }
+        Remove-Item Env:AGENT_BRIDGE_SYNC_EVERY -ErrorAction SilentlyContinue
 
         if ($WithSetup) {   # unpair's part in sshd (elevated): the key goes from administrators' keys, and lets nobody in
             & $pw -NoProfile -ExecutionPolicy Bypass -File "$root/setup/enable-ssh-windows.ps1" -Remove 'agent-bridge alpha to beta'
