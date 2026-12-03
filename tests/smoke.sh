@@ -978,6 +978,36 @@ if [ "$fx_bad" = 0 ] && [ "$fx_n" -gt 20 ]; then ok "lib/msg/check.jq gives the 
 if [ -n "$have_pwsh" ]; then
   expect_out "lib/msg/check.ps1 gives the same answers" "ps mismatches: 0" pwsh -NoProfile -Command ". '$root/lib/msg/check.ps1'; \$bad = 0; foreach (\$f in Get-ChildItem '$root/tests/fixtures/messages/*.json') { \$want = (Get-Content (\$f.FullName -replace '\.json\$', '.expected') -Raw).TrimEnd(\"\`n\"); \$got = Get-AbMsgReason ([IO.File]::ReadAllText(\$f.FullName)) ID beta alpha; if (\$got -cne \$want) { \$bad++; \"\$(\$f.Name): got [\$got] want [\$want]\" } }; \"ps mismatches: \$bad\""
 fi
+# The MCP server (0.12): its tools, the channel capability, and argument checks that answer without running anything
+mcp_out="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_update","arguments":{"task":"x","action":"progress"}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"reply","arguments":{"id":"bad id","text":"x"}}}' \
+  '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run","arguments":{}}}' | AGENT_BRIDGE_CONFIG=/dev/null bash "$root/lib/integrate/mcp.sh" 2>/dev/null)"
+if jq -e -s '(.[0].result.capabilities | .tools and .experimental["claude/channel"] and (has("experimental") and (.experimental | has("claude/channel/permission") | not)))
+    and (.[1].result.tools | map(.name) | sort == ["digest","notify_when_idle","project_log","read_inbox","reply","send_message","sessions","submit_task","task_status","task_update"])
+    and .[2].result.isError and (.[2].result.content[0].text | test("percent")) and .[3].result.isError and .[4].error.code == -32602' <<< "$mcp_out" >/dev/null 2>&1
+then ok "mcp.sh: ten tools, a channel without permission relay, arguments checked, no tool that runs a command"
+else bad "mcp.sh: unexpected answers: $(printf '%s' "$mcp_out" | head -c 600)"; fi
+# A watch line as a channel event: its fields as identifier-only attributes, the sender split into machine and session
+ch_jq="$(sed -n "/^CH_JQ='/,/params: {content: \$c, meta: .}}'/p" "$root/lib/integrate/mcp.sh" | sed '1s/^CH_JQ=.//; $s/.$//')"
+ch_meta="$(jq -cn --arg c 'msg id=m1 kind=task from=beta/feat-x to=alpha/any reply_to=- subject="a \"b\"" task=t1 event=progress pct=40' "$ch_jq" | jq -c .params.meta)"
+expect_out "a channel event's attributes" '{"event":"msg","id":"m1","kind":"task","from":"beta/feat-x","to":"alpha/any","task":"t1","task_event":"progress","pct":"40","from_machine":"beta","from_session":"feat-x"}' echo "$ch_meta"
+# Overlap warnings (0.12): a peer lists its sessions' recent file edits only when the asker's client asks (AB_EDITS=1,
+# which only a full link sends), never for the machine mailbox, with relative paths only; serve (messages-only and safe
+# links) builds its own variables, so it never passes the ask on
+b6="$(mktemp -d)"; mkdir -p "$b6/activity"; b6_now=$(date +%s)
+for x in src/a.ts ../x /etc/passwd 'a/../b'; do
+  printf '{"v":1,"ts":%s,"kind":"tool","name":"Edit","detail":"%s","project":"repo","branch":"feat"}\n' "$b6_now" "$x"
+done > "$b6/activity/events-$(date +%Y%m%d).jsonl"
+printf '{"v":1,"ts":%s,"kind":"tool","name":"Read","detail":"r.ts","project":"repo","branch":"feat"}\n' "$b6_now" >> "$b6/activity/events-$(date +%Y%m%d).jsonl"
+b6_live() { ( abj_dir() { printf '%s' "$b6/activity"; }; repo=/x/repo; AB_EDITS="$1"; AB_MACHINE="$2"; eval "$(sed -n '/^ab_live() {/,/^}/p' "$root/lib/peer/posix.sh")"; ab_live ) 2>/dev/null | grep '^EDITS' || true; }
+if [ "$(b6_live 1 "")" = "EDITS feat $b6_now src/a.ts" ]; then ok "ab_live: a full link that asks gets the project's recent edits, relative paths only"
+else bad "ab_live: unexpected EDITS: $(b6_live 1 "" | head -5)"; fi
+if [ -z "$(b6_live "" "")" ]; then ok "ab_live: no EDITS unless the client asks"; else bad "ab_live: EDITS without AB_EDITS"; fi
+if [ -z "$(b6_live 1 1)" ]; then ok "ab_live: no EDITS for the machine mailbox"; else bad "ab_live: EDITS for the machine mailbox"; fi
+if grep -q AB_EDITS "$root/lib/peer/serve.sh" "$root/lib/peer/serve.ps1"; then bad "serve passes AB_EDITS on: messages-only and safe peers would see file paths"
+else ok "serve (messages-only and safe links) never passes AB_EDITS on"; fi
+rm -rf "$b6"
 if [ -z "$win" ]; then
 mbox_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   local L=$1 CA=$2 CB=$3 D="$T/mb-$1" ha hbb tid mid id x n
@@ -1387,6 +1417,92 @@ chan_flow() { # <label> <client a (the session's side): sh|ps> <client b: sh|ps>
 chan_flow channel-bash sh sh
 if [ -n "$have_pwsh" ]; then chan_flow channel-pwsh ps sh; fi
 
+echo "== 9g. working together (0.12): the digest, tasks that wait for others, the project log, roles, what a peer can take"
+# alpha runs the client under test; beta (the bash client) is reachable, and gamma has no clone of the project, so what
+# goes there is queued. The peer side reports the agent-bridge installed there (AB_VER): XDG_DATA_HOME holds one of
+# this version, so the answer doesn't depend on what this machine has installed.
+coord_flow() { # <label> <client a: sh|ps>
+  local L=$1 D="$T/co-$1" C ha hbb t1 t2 t3 tf mid lid bid br x
+  if [ "$2" = ps ]; then C=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else C=("$AB"); fi
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
+  ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main ); git clone -q -b main "$D/o.git" "$D/peer" 2>/dev/null
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/peer"},"gamma":{"ssh":"g","os":"%s","repo":"%s/none/{project}"}}}' "$os" "$D" "$os" "$D" > "$D/a.json"
+  printf '{"self":"beta","peers":{"alpha":{"ssh":"a","os":"%s","repo":"%s/here"}}}' "$os" "$D" > "$D/b.json"
+  mkdir -p "$D/data/agent-bridge/current/.claude-plugin" "$D/state"
+  printf '{\n  "version": "%s"\n}\n' "$v_plugin" > "$D/data/agent-bridge/current/.claude-plugin/plugin.json"
+  A() { ( cd "$D/here" && export XDG_DATA_HOME="$D/data" XDG_STATE_HOME="$D/state" AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead && "${C[@]}" "$@" < /dev/null ) 2>&1; }
+  B() { ( cd "$D/peer" && export XDG_DATA_HOME="$D/data" XDG_STATE_HOME="$D/state" AGENT_BRIDGE_CONFIG="$D/b.json" AGENT_BRIDGE_SESSION=worker && "$AB" "$@" < /dev/null ) 2>&1; }
+  id_of() { grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1; }
+  ha="$D/here/.git/agent-bridge-mail"; hbb="$D/peer/.git/agent-bridge-mail"
+  # The digest: one line for each thing that needs someone, and one sentence when nothing does
+  expect_out "$L: digest with nothing waiting says so" "Nothing waits for anyone." A digest
+  check "$L: and digest --json is an empty list" test "$(A digest --json)" = "[]"
+  mid="$(B alpha msg any --priority urgent "the build is red" | id_of)"
+  t1="$(A beta task new "migrate the schema" | id_of)"
+  B task accept "$t1" "on it" > /dev/null; B task block "$t1" "needs a database password" > /dev/null
+  mkdir -p "$ha/held"; jq -n '{protocol: "agent-bridge/2", id: "20990101T000000-beta-held1", from: "beta/x", to: "alpha/any", kind: "note", subject: "s", body: "b", created_epoch: 1}' > "$ha/held/20990101T000000-beta-held1.json"
+  x="$(A digest)"
+  expect_out "$L: digest counts the unread mail, and the urgent" "project: 1 unread (1 urgent)" echo "$x"
+  expect_out "$L: and names the urgent message" "project: urgent id=$mid from=beta/worker" echo "$x"
+  expect_out "$L: a blocked task" "project: task $t1 blocked" echo "$x"
+  expect_out "$L: and the held message" "project: held 1" echo "$x"
+  x="$(A digest --json)"
+  if jq -e --arg t "project: task $t1 blocked" 'length >= 4 and all(.[]; (.epoch | type) == "number") and any(.[]; .line | startswith($t))' <<< "$x" > /dev/null 2>&1; then
+    ok "$L: digest --json has the same lines, each with its time"
+  else bad "$L: digest --json: $(printf '%s' "$x" | head -c 300)"; fi
+  # task new --after: the task waits here until the one it names is done, then goes by itself
+  t2="$(A beta task new "deploy it" --after "$t1" | id_of)"
+  check "$L: task new --after a task that isn't done keeps it in waiting/<peer>/, not the outbox" test -n "$t2" -a -f "$ha/waiting/beta/$t2.json" -a ! -e "$ha/outbox/beta/$t2.json" -a ! -e "$hbb/inbox/$t2.json"
+  expect_out "$L: task ls shows it as waiting" "$t2  waiting" A task ls
+  expect_rc "$L: task note on a task that hasn't gone is refused" 2 A task note "$t2" "any news?"
+  t3="$(A beta task new "announce it" --after "$t1" | id_of)"
+  expect_out "$L: task cancel drops one that hasn't gone" "cancelled (it was never sent)" A task cancel "$t3"
+  check "$L: and it is no longer in waiting/" test ! -e "$ha/waiting/beta/$t3.json"
+  B task done "$t1" "migrated" --exit 0 > /dev/null
+  A task ls > /dev/null
+  check "$L: once the task it waited for is done, the next command moves it to the outbox" test -f "$ha/outbox/beta/$t2.json" -a ! -e "$ha/waiting/beta/$t2.json"
+  check "$L: and writes a ready line in waiting.log" awk -F'\t' -v t="$t2" '$2 == t && $3 == "ready" && $4 == "beta" { f = 1 } END { exit !f }' "$ha/waiting.log"
+  tf="$(A beta task new "a flaky one" | id_of)"
+  B task accept "$tf" "ok" > /dev/null; B task fail "$tf" "it broke" --exit 1 > /dev/null
+  expect_rc "$L: --after a failed task is refused" 2 A beta task new "after the flaky one" --after "$tf"
+  # The project log: an entry here, a copy for each peer; one from a peer is filed away by the next command
+  lid="$(A log add --kind decision "use postgres for the queue" | id_of)"
+  check "$L: log add keeps the entry in log/" test -n "$lid" -a -f "$ha/log/$lid.json"
+  check "$L: and sends each peer a copy: delivered to beta, queued for gamma" test -f "$hbb/inbox/$lid.json" -a -f "$ha/outbox/gamma/$lid.json"
+  expect_out "$L: beta's log lists it" "alpha/lead  decision: use postgres for the queue" B log
+  bid="$(B log add --kind finding "the cache is cold on beta" | id_of)"
+  check "$L: a peer's entry arrives in the inbox" test -n "$bid" -a -f "$ha/inbox/$bid.json"
+  x="$(A log)"
+  check "$L: the next command files it in log/ and archive/" test -f "$ha/log/$bid.json" -a -f "$ha/archive/$bid.json" -a ! -e "$ha/inbox/$bid.json"
+  expect_out "$L: log lists this machine's entry" "alpha/lead  decision: use postgres for the queue" echo "$x"
+  expect_out "$L: and the peer's" "beta/worker  finding: the cache is cold on beta" echo "$x"
+  expect_rc "$L: log add --kind bogus is refused" 2 A log add --kind bogus "x"
+  expect_rc "$L: msg --kind log is refused (log add writes the log)" 2 A beta msg any --kind log "x"
+  # Roles: mail to <machine>/@<role> is for every session started with that role
+  x="$(A gamma msg @reviewer "for whoever reviews")"; mid="$(printf '%s\n' "$x" | id_of)"
+  check "$L: msg @reviewer is accepted, and queued to gamma/@reviewer" jq -e '.to == "gamma/@reviewer"' "$ha/outbox/gamma/$mid.json"
+  expect_rc "$L: msg @bad/x is refused" 2 A gamma msg @bad/x "x"
+  # What a peer can take: a feature that needs a later version than the peer's last exchange reported is refused here
+  printf '0.11.0\n' > "$ha/.ver-beta"
+  expect_out "$L: notify-idle to a peer on 0.11.0 says what it needs" "needs 0.12.0" A beta notify-idle someone
+  expect_rc "$L: and so does a message to a role (exit 2)" 2 A beta msg @reviewer "x"
+  printf 'old\n' > "$ha/.ver-beta"
+  expect_out "$L: and to a peer from before 0.12 (an exchange that didn't say)" "needs 0.12.0" A beta notify-idle someone
+  printf '0.12.0\n' > "$ha/.ver-beta"
+  expect_rc "$L: with 0.12.0 there, notify-idle goes" 0 A beta notify-idle someone
+  # The session-start line: the urgent message, and log entries newer than this branch's session last read the log
+  br="$(git -C "$D/here" symbolic-ref --short HEAD)"
+  hm() { ( cd "$D/here" && printf '{"cwd":"%s"}' "$D/here" | XDG_STATE_HOME="$D/state" AGENT_BRIDGE_CONFIG="$D/a.json" "${C[@]}" hook mail --agent claude ) 2>&1; }
+  touch -t 202001010000 "$ha/log/.seen-$br"
+  x="$(hm)"
+  expect_out "$L: the session-start line says one is urgent" "1 urgent" echo "$x"
+  expect_out "$L: and that the project log has new entries" "new entr" echo "$x"
+  touch -t 202001010000 "$ha"/log/*.json; touch "$ha/log/.seen-$br"
+  x="$(hm)"; case $x in *"new entr"*) bad "$L: log entries announced after the session read them: $x" ;; *) ok "$L: and not once they are read" ;; esac
+}
+coord_flow coord-bash sh
+[ -z "$have_pwsh" ] || coord_flow coord-pwsh ps
+
 echo "== 10. monitoring and delegation"
 deleg_flow() { # <label> <client: sh|ps>
   local L=$1 D="$T/dl-$1" C
@@ -1477,6 +1593,9 @@ for c in sh ${have_pwsh:+ps}; do
   printf '{"activity": {"level": "off"}}' > "$T/act-off.json"
   printf '{"session_id":"off-1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"x"}}' "$hw" | { if [ "$c" = ps ]; then AGENT_BRIDGE_CONFIG="$T/act-off.json" "${hcp[@]}" hook tool; else AGENT_BRIDGE_CONFIG="$T/act-off.json" "${hc[@]}" hook tool; fi; }
   check "hook ($c): \"activity\": {\"level\": \"off\"} records nothing" test ! -e "$T/state/agent-bridge/activity/sessions/claude-off-1.json"
+  printf '{"activity": {"level": "sessions"}}' > "$T/act-sess.json"
+  printf '{"session_id":"lv-1","cwd":"%s","tool_name":"Edit","tool_input":{"file_path":"lvl-%s-secret.ts"}}' "$hw" "$c" | { if [ "$c" = ps ]; then AGENT_BRIDGE_CONFIG="$T/act-sess.json" "${hcp[@]}" hook tool; else AGENT_BRIDGE_CONFIG="$T/act-sess.json" "${hc[@]}" hook tool; fi; }
+  check "hook ($c): at the level \"sessions\" no file is recorded (so no peer's overlap warning names it)" sh -c "! grep -rq 'lvl-$c-secret' '$T/state'"
   # Until the machine has a peer there's nobody to show prompts to: session state only, unless the owner set a level
   printf '{"self": "alpha"}' > "$T/act-nopeer.json"; printf '{"self": "alpha", "activity": {"level": "prompts"}}' > "$T/act-nopeer-p.json"
   printf '{"session_id":"np-1","cwd":"%s","prompt":"unpaired-%s-secret"}' "$hw" "$c" | { if [ "$c" = ps ]; then AGENT_BRIDGE_CONFIG="$T/act-nopeer.json" "${hcp[@]}" hook prompt; else AGENT_BRIDGE_CONFIG="$T/act-nopeer.json" "${hc[@]}" hook prompt; fi; }
