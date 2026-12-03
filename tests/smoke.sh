@@ -520,14 +520,16 @@ if [ -n "$have_pwsh" ]; then
     pwsh -NoProfile -File "$root/lib/discovery/mdns.ps1" -Parse "$root/tests/fixtures/mdns-response.hex" -Type _abfixture._tcp
 fi
 # The arithmetic: fixed vectors, so a change to either implementation (or to the protocol) shows here
-sa='name=alpha;os=macos;user=u1;host=alpha.local;ip=192.0.2.10;hk=-;ck=AAAAC3NzaC1lZDI1NTE5AAAAIKEY;n=00112233445566778899aabbccddeeff'
-sb='name=build-2;os=windows;user=Me.Name;host=BUILD.local;ip=192.0.2.20,10.0.0.5;hk=AAAAC3NzaC1lZDI1NTE5AAAAIHK;ck=AAAAC3NzaC1lZDI1NTE5AAAAICK;n=ffeeddccbbaa99887766554433221100'
+sa='name=alpha;os=macos;user=u1;host=alpha.local;ip=192.0.2.10;hk=-;ck=AAAAC3NzaC1lZDI1NTE5AAAAIKEY;tr=full;n=00112233445566778899aabbccddeeff'
+sb='name=build-2;os=windows;user=Me.Name;host=BUILD.local;ip=192.0.2.20,10.0.0.5;hk=AAAAC3NzaC1lZDI1NTE5AAAAIHK;ck=AAAAC3NzaC1lZDI1NTE5AAAAICK;tr=messages;n=ffeeddccbbaa99887766554433221100'
 PS_PAIR=(pwsh -NoProfile -File "$root/lib/pair/pair.ps1")
-expect_out "pairing commitment (bash)" ef069ad171ac9f6ad597c14b20ae63ea997113dc99333d3988f0494a9569e239 env AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto commit "$sa"
-expect_out "pairing code (bash), either order" 521948 env AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto code "$sb" "$sa"
+expect_out "pairing commitment (bash)" ad6f5f219bc8fb6658dd8e3072eebf812fc8695aa815a5ad31631bd2ed226efd env AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto commit "$sa"
+expect_out "pairing code (bash), either order" 330368 env AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto code "$sb" "$sa"
+# (pair/2: the tier each side grants is in the code, so a side that says messages and one that says full differ)
+expect_out "pairing code (bash): another tier, another code" 333260 env AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto code "${sb/tr=messages/tr=full}" "$sa"
 if [ -n "$have_pwsh" ]; then
-  expect_out "pairing commitment (PowerShell) is the same" ef069ad171ac9f6ad597c14b20ae63ea997113dc99333d3988f0494a9569e239 env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto commit "$sa"
-  expect_out "pairing code (PowerShell) is the same" 521948 env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto code "$sa" "$sb"
+  expect_out "pairing commitment (PowerShell) is the same" ad6f5f219bc8fb6658dd8e3072eebf812fc8695aa815a5ad31631bd2ed226efd env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto commit "$sa"
+  expect_out "pairing code (PowerShell) is the same" 330368 env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto code "$sa" "$sb"
 fi
 
 # The whole network offered to the owner: the one this machine shares with the peer, as wide as its interface there

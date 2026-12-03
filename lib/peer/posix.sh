@@ -615,7 +615,7 @@ ab_stop_event() {
   local task origin session id out e now line
   task="$(sed -n "s/^job_task=//p" "$1/job.env" | tr -d "'")"; [[ $task =~ ^[A-Za-z0-9-]+$ ]] || return 0
   origin="$(sed -n "s/^job_origin=//p" "$1/job.env" | tr -d "'")"; session="$(sed -n "s/^job_session=//p" "$1/job.env" | tr -d "'")"
-  js() { printf '%s' "$1" | awk 'BEGIN { ORS = ""; printf "\"" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); if (NR > 1) printf "\\n"; printf "%s", $0 } END { printf "\"" }'; }
+  js() { printf '%s' "$1" | awk 'BEGIN { ORS = ""; printf "\"" } { n = split($0, p, /\\/); s = p[1]; for (i = 2; i <= n; i++) s = s "\\\\" p[i]; $0 = s; gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r"); if (NR > 1) printf "\\n"; printf "%s", $0 } END { printf "\"" }'; }
   id="$(date +%Y%m%dT%H%M%S)-$AB_PEER-$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | grep -E '^[0-9a-f]{8}$' || printf '%04x%04x' $RANDOM $RANDOM)"
   out="$mail/outbox/$origin"; mkdir -p "$out" "$mail/tasks"
   # Stamped after the job's own last event (task-epoch, the runner's), whatever this machine's clock says

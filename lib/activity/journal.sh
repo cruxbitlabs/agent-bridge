@@ -16,7 +16,7 @@ abj_dir() { printf '%s/agent-bridge/activity' "${XDG_STATE_HOME:-$HOME/.local/st
 # A JSON string literal: control characters dropped, quotes and backslashes escaped
 abj_str() {
   printf '%s' "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177' | awk 'BEGIN { ORS = ""; printf "\"" }
-    { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, " "); if (NR > 1) printf " "; printf "%s", $0 } END { printf "\"" }'
+    { n = split($0, p, /\\/); s = p[1]; for (i = 2; i <= n; i++) s = s "\\\\" p[i]; $0 = s; gsub(/"/, "\\\""); gsub(/\t/, " "); if (NR > 1) printf " "; printf "%s", $0 } END { printf "\"" }'
 }
 # What could be a secret is masked before anything is written: key=value and key: value for secret-sounding keys,
 # bearer tokens, well-known token shapes, private keys, credentials in URLs, and long opaque strings
