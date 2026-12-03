@@ -812,7 +812,18 @@ for c in sh ${have_pwsh:+ps}; do
   if [ "$rc" = 1 ] && grep -q '^needs the owner: SSH host keys' <<< "$out"; then ok "pair --check ($c): no host key needs the owner, with the command"
   else bad "pair --check ($c): exit $rc"; printf '%s\n' "$out" | sed 's/^/      /' | tail -8; fi
   check "pair --check ($c): announced and wrote nothing" test ! -e "$D/cache/agent-bridge/pair" -a ! -e "$T/check-$c/net"
+  case $out in *$'\033'*) bad "pair --check ($c): color codes when its output isn't a terminal" ;; *) ok "pair --check ($c): plain text when its output isn't a terminal" ;; esac
 done
+# The look on a terminal (look only): colors there, none with NO_COLOR, the same words either way
+pty=""; if script -qc true /dev/null > /dev/null 2>&1; then pty=linux; elif script -q /dev/null true > /dev/null 2>&1; then pty=bsd; fi
+ptyrun() { if [ "$pty" = linux ]; then script -qc "$1" /dev/null; else script -q /dev/null sh -c "$1"; fi; }
+if [ -n "$pty" ]; then
+  pc="AGENT_BRIDGE_SELF=alpha AGENT_BRIDGE_DISCOVERY=off bash '$root/lib/pair/pair.sh' pair --check --no-accept"
+  x="$(ptyrun "env TERM=xterm $pc" 2>&1 < /dev/null)"
+  case $x in *$'\033[32mok    \033[0m'*) ok "pair --check on a terminal: its ok prefix in color" ;; *) bad "pair --check on a terminal: no color"; printf '%s\n' "$x" | head -3 | sed 's/^/      /' ;; esac
+  x="$(ptyrun "env TERM=xterm NO_COLOR=1 $pc" 2>&1 < /dev/null)"
+  case $x in *$'\033'*) bad "pair --check on a terminal with NO_COLOR: color codes" ;; *ok\ \ \ \ this\ machine:*) ok "pair --check on a terminal with NO_COLOR: plain, the same lines" ;; *) bad "pair --check with NO_COLOR: $x" ;; esac
+else echo "skip  the terminal look of pair (no script command for a pty here)"; fi
 # A pairing that can't start says why, at once, and pair --status keeps the reason
 bgfail() { # <client> <label> <env> <reason>
   local D="$T/pair-bgfail-$1-$2/alpha" t0 rc=0 out
@@ -1939,6 +1950,47 @@ echo "== 12. the CLI on PATH (install-cli), and other agent CLIs (integrate)"
   echo "$pass $fail" > "$CT/counts"
 )
 read -r pass fail < "$T/cur-rule/counts"
+# The installer (install/install.sh, run by sh: dash on Debian and Ubuntu), in a home of its own, against a repository
+# here whose tags are signed with a test key: it installs only a release that verifies, leaves nothing behind when one
+# doesn't, never takes over a git clone or a newer copy, and agent-bridge update brings the next signed release
+if [ -z "$win" ]; then (
+  IT="$T/inst"; mkdir -p "$IT/src" "$IT/home"
+  tar -C "$root" --exclude=.git -cf - . | tar -C "$IT/src" -xf -
+  iv="$(jq -r .version "$IT/src/.claude-plugin/plugin.json")"
+  ssh-keygen -q -t ed25519 -N '' -C test -f "$IT/key"; ssh-keygen -q -t ed25519 -N '' -C other -f "$IT/other"
+  printf 'tester namespaces="git" %s\n' "$(cut -d' ' -f1,2 "$IT/key.pub")" > "$IT/signers"
+  itag() { git -C "$IT/src" -c gpg.format=ssh -c user.signingkey="$1" -c user.email=t@t -c user.name=t tag ${2:+-s} -f -a "v$3" -m "v$3" > /dev/null 2>&1; rm -rf "$IT/repo.git"; git clone -q --bare "$IT/src" "$IT/repo.git"; }
+  ( cd "$IT/src" && git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm "release $iv" )
+  itag "$IT/key" s "$iv"
+  IE=(env HOME="$IT/home" XDG_DATA_HOME="$IT/home/.local/share" XDG_STATE_HOME="$IT/home/.local/state" XDG_CONFIG_HOME="$IT/home/.config" XDG_CACHE_HOME="$IT/home/.cache"
+      SHELL=/bin/bash PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:$(dirname "$(command -v jq)")" AGENT_BRIDGE_REPO="$IT/repo.git" AGENT_BRIDGE_TEST_SIGNERS="$IT/signers" AGENT_BRIDGE_CLI=off)
+  I() { "${IE[@]}" sh "$IT/src/install/install.sh" --no-setup "$@" 2>&1; }
+  ID="$IT/home/.local/share/agent-bridge"; plines() { cat "$IT/home/.bash_profile" "$IT/home/.profile" 2>/dev/null | grep -c 'added by agent-bridge install-cli'; }
+  expect_out "install.sh: installs the signed release" "installed agent-bridge $iv" I
+  check "install.sh: current points at releases/$iv" test "$(cd "$(readlink "$ID/current")" && pwd -P)" = "$(cd "$ID/releases/$iv" && pwd -P)"
+  check "install.sh: the command is in ~/.local/bin" grep -q 'written by agent-bridge install-cli' "$IT/home/.local/bin/agent-bridge"
+  check "install.sh: one PATH line in the login profile" test "$(plines)" = 1
+  expect_out "install.sh: the command runs it" "agent-bridge $iv" "${IE[@]}" "$IT/home/.local/bin/agent-bridge" version
+  I --force > /dev/null; check "install.sh: a second run adds nothing twice" test "$(plines)" = 1
+  expect_out "install.sh --update: up to date" "up to date ($iv)" I --update
+  itag "$IT/other" s "$iv"; rm -rf "$ID/releases/$iv"; ln -sfn /nonexistent "$ID/current"
+  expect_out "install.sh: a tag signed by another key installs nothing" "isn't signed by the release key" I
+  check "install.sh: and leaves nothing behind" sh -c "[ ! -e '$ID/releases/$iv' ] && ! ls -a '$ID/releases' | grep -q tmp"
+  itag "" "" "$iv"
+  expect_out "install.sh: an unsigned tag installs nothing" "isn't signed by the release key" I
+  itag "$IT/key" s "$iv"; ln -sfn "$IT/src" "$ID/current"
+  expect_out "install.sh: a git clone the command runs isn't replaced" "runs a git clone" I
+  rm -f "$ID/current"; I > /dev/null
+  expect_out "install.sh: an older --version doesn't replace a newer one" "newer than 0.1.0" I --version 0.1.0
+  iv2="${iv%.*}.$(( ${iv##*.} + 1 ))"
+  ( cd "$IT/src" && sed -i.bak "s/\"version\": \"$iv\"/\"version\": \"$iv2\"/" .claude-plugin/plugin.json && sed -i.bak "s/^AB_VERSION=$iv\$/AB_VERSION=$iv2/" bin/agent-bridge \
+    && rm -f .claude-plugin/plugin.json.bak bin/agent-bridge.bak && git -c user.email=t@t -c user.name=t commit -qam "release $iv2" )
+  itag "$IT/key" s "$iv2"
+  expect_out "update --check (an install.sh copy) sees $iv2" "$iv2 is out" "${IE[@]}" "$IT/home/.local/bin/agent-bridge" update --check
+  expect_out "update installs $iv2, verified" "installed agent-bridge $iv2" "${IE[@]}" "$IT/home/.local/bin/agent-bridge" update
+  expect_out "and the command runs it" "agent-bridge $iv2" "${IE[@]}" "$IT/home/.local/bin/agent-bridge" version
+  echo "$pass $fail" > "$IT/counts"
+); read -r pass fail < "$T/inst/counts"; else win_skip "install.sh" "install.ps1 is Windows' (tests/windows-loopback.ps1)"; fi
 if [ -n "$win" ]; then win_skip "install-cli and integrate" "they edit the user's PATH in the registry"; else
 abv="$("$AB" version)"
 for c in sh ${have_pwsh:+ps}; do

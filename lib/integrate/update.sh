@@ -42,7 +42,7 @@ verified_release() { # <git folder> <commit>
 if [ "$mode" = self ]; then
   # (at most once a day, and never in the way: a quiet run whose output goes to the state folder's update.log)
   st="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge"; mkdir -p "$st"
-  [ ! -e "$plugin/.git" ] || exit 0
+  case "$plugin" in */agent-bridge/releases/[0-9]*) ;; *) [ ! -e "$plugin/.git" ] || exit 0 ;; esac   # (a release install.sh put there updates itself; a developer's clone doesn't)
   [ -s "$pinned" ] || exit 0
   if [ -f "$st/update-checked" ] && (( $(date +%s) - $(head -1 "$st/update-checked" 2>/dev/null || echo 0) < 86400 )); then exit 0; fi
   date +%s > "$st/update-checked"
@@ -50,6 +50,22 @@ if [ "$mode" = self ]; then
 fi
 # One-way trust, kept by itself: a key here that only served as a way back goes (lib/pair/trust.sh says which)
 [ "$mode" != update ] || bash "$plugin/lib/pair/trust.sh" || true
+
+# --- A release install.sh put in releases/<version>: the newest signed release, through this copy's own installer (so
+# the release key is the one installed now, never the new release's word) ---
+case "$plugin" in */agent-bridge/releases/[0-9]*)
+  [ -f "$plugin/install/install.sh" ] || die "$plugin came from install.sh but has no install/install.sh: run the installer again"
+  repo="$(git -C "$plugin" remote get-url origin 2>/dev/null || true)"
+  case $mode in
+    auto) echo "agent-bridge $mine was installed by install.sh: it updates itself (agent-bridge update, and once a day by itself from a session's start)"; exit 0 ;;
+    check)
+      latest="$(git ls-remote --tags --refs "${repo:-https://github.com/cruxbitlabs/agent-bridge.git}" 'v*' 2>/dev/null | sed -n 's|.*refs/tags/v\([0-9][0-9.]*\)$|\1|p' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -1)"
+      [ -n "$latest" ] || die "couldn't read the releases (offline?)"
+      if ver_lt "$mine" "$latest"; then echo "agent-bridge $mine (install.sh): $latest is out: agent-bridge update"; else echo "agent-bridge $mine (install.sh): up to date"; fi
+      exit 0 ;;
+  esac
+  AGENT_BRIDGE_REPO="${repo:-https://github.com/cruxbitlabs/agent-bridge.git}" exec sh "$plugin/install/install.sh" --update ;;
+esac
 
 # --- A git clone (a developer's copy): its branch, fast-forwarded from its upstream ---
 if [ -e "$plugin/.git" ]; then
