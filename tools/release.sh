@@ -101,8 +101,8 @@ jq -n --arg v "$v" --arg d "$desc" --arg u "$url/agent-bridge-$v.zip" --arg h "$
                extract_dir: "agent-bridge-$version"}}' > "$d/agent-bridge.json"
 
 # Into the tap and the bucket, committed (signed) when their clones are named; pushed by the owner
-for x in "${AGENT_BRIDGE_TAP:-}:Formula/agent-bridge.rb:agent-bridge.rb" "${AGENT_BRIDGE_BUCKET:-}:bucket/agent-bridge.json:agent-bridge.json"; do
-  repo="${x%%:*}"; rest="${x#*:}"; dest="${rest%%:*}"; src="${rest#*:}"
+for x in "${AGENT_BRIDGE_TAP:-}|Formula/agent-bridge.rb|agent-bridge.rb" "${AGENT_BRIDGE_BUCKET:-}|bucket/agent-bridge.json|agent-bridge.json"; do
+  repo="${x%%|*}"; rest="${x#*|}"; dest="${rest%%|*}"; src="${rest#*|}"
   [ -n "$repo" ] || continue
   [ -d "$repo/.git" ] || die "$repo isn't a git clone"
   mkdir -p "$repo/$(dirname "$dest")"; cp "$d/$src" "$repo/$dest"
