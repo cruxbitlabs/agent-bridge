@@ -213,14 +213,17 @@ between machines allows.
 - **Relaying through a paired machine (D3, designed).** A reaches B and B reaches C, but A can't reach C (a sleeping
   Mac, a VPN, one-way trust).
   - **Who relays:** each exchange's answer lists the peers its machine reached in the last 10 minutes (`LINKS`). When
-    A's exchange with C fails and B said it reaches C, A hands C's messages to B instead, each still A's, signed by
-    A, with `route: ["B"]` added to the envelope (hops listed in order) and a hop limit of 2.
+    A's exchange with C has failed for a while and B said it reaches C, A hands C's messages to B instead, each
+    still A's, with `route: ["B"]` added to the envelope (hops listed in order) and a hop limit of 2. Each is signed
+    with A's machine signing key (0.13's, the one D2 uses), over its exact bytes, and the signature goes with it.
   - **What B does:** it keeps them apart from its own mail (`forward/<C>/`), never shows them to a session, and
-    hands them over in its next exchange with C. It can read them, being the owner's own machine, but can't change
-    or forge one: C checks A's signature.
+    hands them over, with A's signature, in its next exchange with C. It can read them, being the owner's own
+    machine, but can't change or forge one: C checks A's signature.
   - **What C takes:** a message whose `from` isn't the delivering machine only when `route` ends with that machine,
-    the hop limit holds, and A's signature checks out against A's key on record at C. Otherwise it is rejected, as
-    today. Ids are kept, so a message that comes both ways is taken once.
+    the hop limit holds, and A's machine signature checks out against A's key in C's `allowed_signers.events`
+    (learned when A and C last had a direct link). Otherwise it is rejected, as today. Ids are kept, so a message
+    that comes both ways is taken once. Two machines that have never had a direct link can't relay to each other:
+    C has no key of A's to check.
 
 ## Considered, and decided
 
