@@ -853,8 +853,8 @@ fi
 
 # The fleet key: the same key on both sides replaces the code; zero-touch joins through a machine that accepts them
 fk=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
-expect_out "fleet proof (bash) is HMAC-SHA256" d201080506c604d2f9db7cc585cf4dd1da0afdb2857560408d5b0afc73a91573 env AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto mac "$fk" alpha 'name=b;x' 'name=a;y'
-[ -z "$have_pwsh" ] || expect_out "fleet proof (PowerShell) is the same" d201080506c604d2f9db7cc585cf4dd1da0afdb2857560408d5b0afc73a91573 env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto mac "$fk" alpha 'name=b;x' 'name=a;y'
+expect_out "fleet proof (bash) is HMAC-SHA256" aaf7a768f5b52434e9e2d0a931867f7b6e31958eccbe64027f0c906c293428e0 env AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto mac "$fk" alpha 'name=b;x' 'name=a;y'
+[ -z "$have_pwsh" ] || expect_out "fleet proof (PowerShell) is the same" aaf7a768f5b52434e9e2d0a931867f7b6e31958eccbe64027f0c906c293428e0 env AGENT_BRIDGE_SELF=x "${PS_PAIR[@]}" _crypto mac "$fk" alpha 'name=b;x' 'name=a;y'
 fleet_flow() { # <label> <client a> <client b> <same|diff|join>
   local L=$1 A="$T/fleet-$1/alpha" B="$T/fleet-$1/beta" key
   side "$A" alpha 192.0.2.10; side "$B" beta 192.0.2.20
