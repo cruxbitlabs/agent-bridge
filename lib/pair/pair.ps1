@@ -362,15 +362,24 @@ function Get-ServeCmd([string]$p) {
     if (-not (Test-Path -LiteralPath $w) -or $w -match '[''"\\$`]') { return '' }
     "'$w' serve --peer $p"
 }
-# pair <peer> --limit messages|full: what a paired machine's key may do here, changed without pairing again
+# pair <peer> --limit messages|safe|full: what a paired machine's key may do here, changed without pairing again
+$script:SafeTier = $false
 function Set-PeerLimit([string]$p, [string]$what) {
-    if (-not $p) { Stop-Usage 'pair <peer> --limit messages|full' }
+    if (-not $p) { Stop-Usage 'pair <peer> --limit messages|safe|full' }
+    if ($what -ceq 'safe' -and $IsWindows) { Stop-Usage "the safe tier runs jobs in a sandbox, and on Windows that sandbox is a bridge user of its own, which comes after agent-bridge's first real-machine tests: $p stays as it is (--limit messages is there now)" }
     if ($IsWindows) { Set-PeerLimitWindows $p $what; return }
     $tag = " $(Get-AkTag $p)"; $line = @(Read-Lines $AkFile | Where-Object { $_.EndsWith($tag) }) | Select-Object -Last 1
     if (-not $line) { Stop-Usage "$p has no key here ($AkFile has no line tagged '$($tag.Trim())'): pair with it first" }
     if ($line -cnotmatch '\Afrom="([^"]*)".* ssh-ed25519 ([A-Za-z0-9+/=]+) ') { Stop-Usage "the line for $p in $AkFile isn't one agent-bridge wrote: left as it is" }
     $from = $Matches[1]; $key = $Matches[2]
-    if ($what -ceq 'messages') {
+    if ($what -ceq 'safe') {
+        if (-not (Get-ServeCmd $p)) { Stop-Usage $ServeNeeds }
+        if (-not $IsMacOS -and -not (Get-Command unshare -CommandType Application -ErrorAction SilentlyContinue)) { Stop-Usage "the safe tier runs jobs in a sandbox, and this machine has none (no unshare): $p stays as it is" }
+        $script:MessagesOnly = $true; $script:SafeTier = $true; [void](Grant-Peer $p $key $from)
+        Out-Line "${p}'s key now runs only this machine's serve, safe tier: messages and tasks, sync, and jobs inside this machine's sandbox. No run, update-checkout or clean."
+        Out-Line "On $p, 'agent-bridge $Self ping' notes that (`"link`": `"safe`")."
+    }
+    elseif ($what -ceq 'messages') {
         if (-not (Get-ServeCmd $p)) { Stop-Usage $ServeNeeds }
         $script:MessagesOnly = $true; [void](Grant-Peer $p $key $from)
         Out-Line "${p}'s key now runs only this machine's serve: it can exchange messages and tasks, see this project's sessions and ping. No jobs, sync or run."
@@ -407,7 +416,7 @@ function Grant-Peer([string]$p, [string]$ck, [string]$from) {
     if ($env:AGENT_BRIDGE_PAIR_SSHD -eq 'skip' -or -not $IsWindows) {
         Save-Backup $AkFile
         $opts = if ($IsWindows) { 'no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty' } else { 'restrict' }
-        if ($script:MessagesOnly) { $opts += ",command=`"$(Get-ServeCmd $p)`"" }
+        if ($script:MessagesOnly) { $opts += ",command=`"$(Get-ServeCmd $p)$(if ($script:SafeTier) { ' --safe' })`"" }
         # This peer's earlier line, and an agent-bridge line for the same key under another name, go; a line for that
         # key that agent-bridge didn't write (the owner's own) stays exactly as it is
         $keep = @(Read-Lines $AkFile | Where-Object { $_ -and -not ($_.Contains($ck) -and $_ -cmatch ' agent-bridge [a-z0-9-]+ to [a-z0-9-]+$') -and -not $_.EndsWith(" $(Get-AkTag $p)") })
@@ -788,7 +797,7 @@ function Invoke-Pair([string[]]$A) {
             '--relay-start' { Start-RelayHere; return }
             '--relay-sync' { Sync-RelayHere; return }
             '--relay-loop' { Invoke-RelayLoop; return }
-            '--limit' { $limit = [string]$A[++$i]; if ($limit -cnotin 'messages', 'full') { Stop-Usage '--limit takes messages or full' } }
+            '--limit' { $limit = [string]$A[++$i]; if ($limit -cnotin 'messages', 'safe', 'full') { Stop-Usage '--limit takes messages, safe or full' } }
             '--timeout' { $timeout = [int]$A[++$i] }
             '--bg' { $bg = $true }
             '--check' { $check = $true }

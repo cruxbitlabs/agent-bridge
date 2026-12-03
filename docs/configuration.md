@@ -117,7 +117,7 @@ More in `examples/peers.example.json` and `examples/agent-bridge.example.json`.
 | `require_pq` | `true`: use only a post-quantum key exchange with this peer (ML-KEM or sntrup761 hybrids, of the ones this machine's OpenSSH has), and refuse to connect otherwise. Given on ssh's command line, never written to `~/.ssh/config` (every OpenSSH on the machine reads that file, and a name one of them doesn't know breaks them all). `doctor` shows which key exchange the link uses either way. |
 | `back_ssh` | No longer used (0.7 and earlier: a way back for done messages). Done messages come by `watch`'s long poll, so the peer needs no key into this machine; pairing removes the key from the entry. |
 | `allowed_from` | The addresses or networks the peer accepts this machine from (its `from=` and firewall rule), for `doctor`'s check. Pairing sets it. |
-| `link` | `"messages"`: this peer takes only messages from this machine (it paired with `--messages-only`). `ping` notes it by itself. Messages, tasks, `sessions`, `wait-idle` and `ping` work; jobs, `sync`, `run` and the rest say why they don't. `repo` isn't needed: the peer finds its own clone. |
+| `link` | `"safe"`: this peer runs only safe jobs for this machine (messages, sync, jobs in its sandbox, logs, fetch, get; its owner ran `pair <this machine> --limit safe`). `"messages"`: this peer takes only messages from this machine (it paired with `--messages-only`). `ping` notes it by itself. Messages, tasks, `sessions`, `wait-idle` and `ping` work; jobs, `sync`, `run` and the rest say why they don't. `repo` isn't needed: the peer finds its own clone. |
 
 ## Names
 

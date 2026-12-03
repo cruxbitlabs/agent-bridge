@@ -300,22 +300,28 @@ serve_cmd() { # <peer>
 }
 ak_set() { # <peer> <ck> <from>
   local f tag opts=restrict; f="$(ak_file)"; tag="$(ak_tag "$1")"; touch "$f"; backup_once "$f"
-  [ -z "$MESSAGES_ONLY" ] || opts="restrict,command=\"$(serve_cmd "$1")\""
+  [ -z "$MESSAGES_ONLY" ] || opts="restrict,command=\"$(serve_cmd "$1")$( [ "$MESSAGES_ONLY" != safe ] || echo ' --safe')\""
   { awk -v k="$2" -v t=" $tag" 'substr($0, length($0) - length(t) + 1) == t { next }
       index($0, k) && $0 ~ / agent-bridge [a-z0-9-]+ to [a-z0-9-]+$/ { next } { print }' "$f"
     printf 'from="%s",%s ssh-ed25519 %s %s\n' "$3" "$opts" "$2" "$tag"; } | write_atomic "$f" 600
 }
-# pair <peer> --limit messages|full: what a paired machine's key may do here, changed without pairing again
+# pair <peer> --limit messages|safe|full: what a paired machine's key may do here, changed without pairing again
 do_limit() {
   local f tag line from key
-  [ -n "$1" ] || die "pair <peer> --limit messages|full"
+  [ -n "$1" ] || die "pair <peer> --limit messages|safe|full"
   f="$(ak_file)"; tag=" $(ak_tag "$1")"
   line="$(awk -v t="$tag" 'substr($0, length($0) - length(t) + 1) == t' "$f" 2>/dev/null | tail -1)"
   [ -n "$line" ] || die "$1 has no key here ($f has no line tagged '${tag# }'): pair with it first"
   from="$(sed -n 's/^from="\([^"]*\)".*/\1/p' <<< "$line")"
   key="$(awk '{ for (i = 1; i < NF; i++) if ($i == "ssh-ed25519") { print $(i + 1); exit } }' <<< "$line")"
   [ -n "$from" ] && [[ $key =~ ^[A-Za-z0-9+/=]+$ ]] || die "the line for $1 in $f isn't one agent-bridge wrote: left as it is"
-  if [ "$2" = messages ]; then
+  if [ "$2" = safe ]; then
+    serve_cmd "$1" > /dev/null || die "$SERVE_NEEDS"
+    [ "$(uname -s)" = Darwin ] || command -v unshare > /dev/null 2>&1 || die "the safe tier runs jobs in a sandbox, and this machine has none (no unshare): $1 stays as it is"
+    MESSAGES_ONLY=safe; ak_set "$1" "$key" "$from"
+    echo "$1's key now runs only this machine's serve, safe tier: messages and tasks, sync, and jobs inside this machine's sandbox (a private home without credentials; no network for a script $1 wrote; build and test from the repo's own config). No run, update-checkout or clean."
+    echo "On $1, 'agent-bridge $self ping' notes that (\"link\": \"safe\")."
+  elif [ "$2" = messages ]; then
     serve_cmd "$1" > /dev/null || die "$SERVE_NEEDS"
     MESSAGES_ONLY=1; ak_set "$1" "$key" "$from"
     echo "$1's key now runs only this machine's serve: it can exchange messages and tasks, see this project's sessions and ping. No jobs, sync or run."
@@ -323,7 +329,7 @@ do_limit() {
   else
     MESSAGES_ONLY=""; ak_set "$1" "$key" "$from"
     echo "$1's key is a full one again: jobs, sync and run work from there."
-    echo "On $1, remove \"link\": \"messages\" from this machine's entry in its peers.json."
+    echo "On $1, remove \"link\" from this machine's entry in its peers.json."
   fi
 }
 ak_rm() { local f t; f="$(ak_file)"; [ -f "$f" ] || return 0; t=" $(ak_tag "$1")"; awk -v t="$t" 'substr($0, length($0) - length(t) + 1) != t' "$f" | write_atomic "$f" 600; }
@@ -490,7 +496,7 @@ do_lookup() {
 # --- pair ---
 state_dir="$cache_dir/pair"
 st_file="$state_dir/state"
-pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--host <ssh target>] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel | pair <peer> --limit messages|full"; }
+pair_usage() { die "pair [<peer>] [--network CIDR[,...]] [--no-accept] [--messages-only] [--host <ssh target>] [--timeout S] [--bg] | pair --check | --status | --confirm | --cancel | pair <peer> --limit messages|safe|full"; }
 worker_alive() { [ -f "$state_dir/pid" ] && kill -0 "$(cat "$state_dir/pid")" 2>/dev/null; }
 
 # pair --check: what this machine still needs before it can pair, one line each: "ok", "warn" (pairing deals with it,
@@ -568,7 +574,7 @@ do_pair() {
       --host) host="${2:-}"; [[ $host =~ ^[A-Za-z0-9_][A-Za-z0-9._@-]*$ ]] || die "--host takes an SSH target you can already log in to: a Host from ~/.ssh/config, or user@host"; shift 2 ;;
       --relay-start) relay_start; exit $? ;;
       --relay-sync) relay_sync; exit $? ;;
-      --limit) limit="${2:-}"; case $limit in messages|full) ;; *) die "--limit takes messages or full" ;; esac; shift 2 ;;
+      --limit) limit="${2:-}"; case $limit in messages|safe|full) ;; *) die "--limit takes messages, safe or full" ;; esac; shift 2 ;;
       --timeout) timeout="${2:?}"; [[ $timeout =~ ^[0-9]+$ ]] || die "--timeout takes seconds"; shift 2 ;;
       --bg) bg=1; shift ;;
       --check) check=1; shift ;;

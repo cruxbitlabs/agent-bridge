@@ -8,3 +8,4 @@ bin/agent-bridge text eol=lf
 tests/fixtures/** -text
 *.cmd text eol=crlf
 .claude-plugin/release-signers text eol=lf
+lib/msg/secrets.txt text eol=lf

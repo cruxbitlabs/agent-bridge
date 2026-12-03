@@ -276,6 +276,21 @@ ab_split_steps() {
 }
 ab_q() { printf '%s=%q\n' "$1" "$2"; }
 
+# The repo's own build or test command (job --op build|test), from its config: package.json's scripts, a Cargo.toml,
+# a Makefile's target, go.mod, Package.swift, pyproject.toml (test only). The first one found, in that order.
+ab_op_cmd() { # <build|test> <folder>
+  local o=$1 d=$2 pm=npm
+  if [ -f "$d/package.json" ] && grep -q "\"$o\"[[:space:]]*:" "$d/package.json"; then
+    [ ! -f "$d/pnpm-lock.yaml" ] || pm=pnpm; [ ! -f "$d/yarn.lock" ] || pm=yarn; [ ! -f "$d/bun.lockb" ] && [ ! -f "$d/bun.lock" ] || pm=bun
+    printf '%s run %s' "$pm" "$o"; return 0
+  fi
+  if [ -f "$d/Cargo.toml" ]; then printf 'cargo %s' "$o"; return 0; fi
+  if [ -f "$d/Makefile" ] && grep -q "^$o:" "$d/Makefile"; then printf 'make %s' "$o"; return 0; fi
+  if [ -f "$d/go.mod" ]; then printf 'go %s ./...' "$o"; return 0; fi
+  if [ -f "$d/Package.swift" ]; then printf 'swift %s' "$o"; return 0; fi
+  if [ "$o" = test ] && [ -f "$d/pyproject.toml" ]; then printf 'python3 -m pytest'; return 0; fi
+  return 1
+}
 op_job_start() {
   local wt jd s tp
   need_repo
@@ -286,7 +301,13 @@ op_job_start() {
   ab_init
   rm -rf "$jd"; mkdir -p "$jd/steps"
   echo "$pfx" > "$jd/origin"
-  ab_unb64 "$AB_USER_B64" > "$jd/user.sh"
+  if [ -n "${AB_OPNAME:-}" ]; then   # (job --op build|test: the repo's own command, found here)
+    case $AB_OPNAME in build|test) ;; *) ab_fail "--op is build or test" ;; esac
+    ab_op_cmd "$AB_OPNAME" "$wt" > "$jd/user.sh" || ab_fail "found no $AB_OPNAME command in the repo (package.json, Cargo.toml, Makefile, go.mod, Package.swift, pyproject.toml)"
+    echo >> "$jd/user.sh"
+  else ab_unb64 "$AB_USER_B64" > "$jd/user.sh"; fi
+  # The safe tier: every step in this machine's sandbox (only this machine's serve sets AB_SANDBOX, with its own file)
+  if [ "${AB_SANDBOX:-}" = 1 ]; then ab_unb64 "${AB_F_SANDBOX:-}" > "$jd/sandbox.sh"; [ -s "$jd/sandbox.sh" ] || ab_fail "the sandbox is missing"; fi
   ab_unb64 "$AB_F_RUNNER" > "$jd/runner.sh"
   ab_unb64 "$AB_F_STEP" > "$jd/step.sh"
   ab_unb64 "$AB_F_SUMMARY" > "$jd/summary.awk"
@@ -299,7 +320,7 @@ op_job_start() {
     ab_q job_bridge "$bridge"; ab_q job_mail "$mail"; ab_q job_bg "$AB_BG"; ab_q job_session "$AB_SESSION"; ab_q job_reply_to "${AB_REPLY_TO:-}"
     ab_q job_fail_fast "$AB_FAIL_FAST"; ab_q job_shell "$(ab_login_shell)"
     ab_q job_task "${AB_TASK:-}"; ab_q job_task_floor "${AB_TASK_FLOOR:-0}"; ab_q job_max "${AB_MAX_JOBS:-}"
-    ab_q job_project "${repo##*/}"
+    ab_q job_project "${repo##*/}"; ab_q job_sandbox "$( [ "${AB_SANDBOX:-}" = 1 ] && echo 1)"; ab_q job_net "${AB_NET:-1}"
   } > "$jd/job.env"
   # The runner writes the job's progress into this machine's activity journal with the same functions
   declare -f abj_dir abj_str abj_redact abj_short abj_today abj_add abj_job > "$jd/journal.sh" 2>/dev/null || : > "$jd/journal.sh"

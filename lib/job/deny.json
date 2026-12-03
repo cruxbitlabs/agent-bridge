@@ -1,0 +1,14 @@
+[
+  { "pattern": "\\bgit\\b[^\\n;|&]*\\bpush\\b", "why": "it pushes to a remote (a job never publishes anything: fetch its commits instead)" },
+  { "pattern": "\\bgit\\b[^\\n;|&]*\\bbranch\\b[^\\n;|&]*\\s-(d|D|-delete)\\b", "why": "it deletes a branch" },
+  { "pattern": "\\bgit\\b[^\\n;|&]*\\bremote\\b[^\\n;|&]*\\b(add|set-url|remove|rm|rename)\\b", "why": "it changes a git remote" },
+  { "pattern": "\\bgit\\b[^\\n;|&]*\\bconfig\\b[^\\n;|&]*--(global|system)\\b", "why": "it changes git's own configuration" },
+  { "pattern": "\\bgit\\b[^\\n;|&]*\\bcredential\\b", "why": "it reads git credentials" },
+  { "pattern": "(~|\\$HOME|\\$\\{HOME\\})/\\.(ssh|aws|gnupg|docker|kube|netrc|npmrc|pypirc|git-credentials)\\b", "why": "it reads the owner's credentials" },
+  { "pattern": "\\.config/(gh|gcloud|agent-bridge)\\b", "why": "it reads credentials or agent-bridge's configuration" },
+  { "pattern": "\\b(security\\s+(find|dump)-|gh\\s+auth\\s+token|aws\\s+configure|gcloud\\s+auth\\s+print)", "why": "it reads a stored credential" },
+  { "pattern": "\\bssh-(keygen|add|copy-id)\\b|\\bauthorized_keys\\b|\\bknown_hosts\\b", "why": "it touches SSH keys or trust" },
+  { "pattern": "/etc/ssh\\b|\\bsshd_config\\b|\\bsshd\\b", "why": "it touches the SSH server" },
+  { "pattern": "\\b(sudo|doas|su)\\b\\s", "why": "it asks for more rights" },
+  { "pattern": "\\bagent-bridge\\b[^\\n;|&]*\\b(pair|unpair|update|install-cli|advertise|fleet)\\b", "why": "it changes agent-bridge itself" }
+]

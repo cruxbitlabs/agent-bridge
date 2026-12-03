@@ -145,7 +145,7 @@
 set -eo pipefail
 shopt -s nullglob
 
-AB_VERSION=0.9.0
+AB_VERSION=0.10.0
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
 plugin="$(cd "$(dirname "$src")/.." && pwd -P)"   # the plugin's real folder (not install-cli's link to it, which can move)
@@ -313,8 +313,9 @@ load_peer() {
   # "link": "messages": that machine takes only messages from this one (its key there runs `agent-bridge serve`), and
   # finds its clone of the project itself
   p_link="$(peer_cfg '$x.link')"
-  case $p_link in ""|messages) ;; *) die "peer '$peer': \"link\" is \"messages\" or absent (has '$p_link')" ;; esac
-  [ "$p_link" != messages ] || p_repo="${p_repo:-(its own clone)}"
+  # "link": "safe": its key there runs `agent-bridge serve --safe`: messages, and jobs in that machine's sandbox
+  case $p_link in ""|messages|safe) ;; *) die "peer '$peer': \"link\" is \"messages\", \"safe\" or absent (has '$p_link')" ;; esac
+  [ -z "$p_link" ] || p_repo="${p_repo:-(its own clone)}"
   [ -n "$p_repo" ] || [ -n "${LOAD_NO_REPO:-}" ] || need_repo_later=1
   p_build="$(peer_cfg '$x.build_dir')"; p_jobs="$(peer_cfg '$x.jobs // $x.cargo_jobs')"; p_shell="$(peer_cfg '$x.shell')"
   p_name="$(peer_cfg '$x.name')"; p_addrs="$(peer_cfg '($x.addresses // []) | join(" ")')"
@@ -574,8 +575,22 @@ stream_cmd() { # put|get <path on the peer>
   fi
 }
 scp_call() {
-  local t=$1 a=$2 b=$3 rc=0
+  local t=$1 a=$2 b=$3 rc=0 n
   if test_local; then cp "${a#@:}" "${b#@:}"; return; fi
+  if [ "${p_link:-}" = safe ]; then   # (a safe link: only bundles, through the peer's serve, which picks the path itself)
+    case $b in
+      @:*/bundles/"$self"-*.bundle) n="${b##*/bundles/$self-}"; n="${n%.bundle}"
+        SERVE_PUT="$a" serve_op "$t" put AB_KIND bundle AB_NAME "$n" > /dev/null || rc=$? ;;
+      @:*) die "$peer is a safe link: only a job's bundle goes to it" ;;
+      *) case $a in
+           @:*/bundles/"$self"-*-back.bundle) n="${a##*/bundles/$self-}"; n="${n%-back.bundle}"
+             serve_op "$t" get AB_KIND back AB_NAME "$n" > "$b.part" || rc=$?
+             if (( rc == 0 )); then mv -f "$b.part" "$b"; else rm -f "$b.part"; fi ;;
+           *) die "$peer is a safe link: get files with agent-bridge $peer get <job> <path>" ;;
+         esac ;;
+    esac
+    return $rc
+  fi
   case $b in
     @:*) TRACE_OP=put; ssh_call "$t" "$a" "$(stream_cmd put "${b#@:}")" > /dev/null || rc=$? ;;
     *) TRACE_OP=get; ssh_call "$t" /dev/null "$(stream_cmd get "${a#@:}")" > "$b.part" || rc=$?
@@ -754,26 +769,33 @@ serve_op() {
   shift 2
   [ -z "$machine" ] || [ "$op" = ping ] || die "the machine's mailbox isn't carried over a messages-only link ($peer): write to its agents in a project you both have"
   case $op in ping|exchange|confirm|activity) ;;
-    *) die "$peer takes only messages from this machine (\"link\": \"messages\" in its entry): messages, tasks, sessions and ping work over this link, '${cmd:-$op}' doesn't" ;; esac
-  while (( $# >= 2 )); do case $1 in AB_INCOMING) inc="$2" ;; AB_IDS) ids="$2" ;; AB_REFUSED) ref="$2" ;; AB_SINCE) since="$2" ;; AB_WAIT) wait="$2" ;; esac; shift 2; done
+    status|ls|logs|wait|stop|result|sync_prep|sync|job_start|fetch_prep|rm_bundles|locate|put|get)
+      [ "${p_link:-}" = safe ] || die "$peer takes only messages from this machine (\"link\": \"messages\" in its entry): messages, tasks, sessions and ping work over this link, '${cmd:-$op}' doesn't" ;;
+    *) if [ "${p_link:-}" = safe ]; then die "$peer runs only safe jobs for this machine (\"link\": \"safe\"): messages, sync, jobs in its sandbox, logs, fetch and get work over this link, '${cmd:-$op}' doesn't"
+       else die "$peer takes only messages from this machine (\"link\": \"messages\" in its entry): messages, tasks, sessions and ping work over this link, '${cmd:-$op}' doesn't"; fi ;; esac
+  local varl=""
+  while (( $# >= 2 )); do case $1 in AB_INCOMING) inc="$2" ;; AB_IDS) ids="$2" ;; AB_REFUSED) ref="$2" ;; AB_SINCE) since="$2" ;; AB_WAIT) wait="$2" ;;
+    AB_F_*) ;; *) varl+="VAR $1 $(printf '%s' "$2" | b64)"$'\n' ;; esac; shift 2; done
   { printf 'agent-bridge-serve/1\nOP %s\nPROJECT %s\nROOT %s\nSESSION %s\nSINCE %s\nWAIT %s\n' "$op" "${project:-}" "$( [ -z "${here:-}" ] || root_commit)" "${session:-}" "$since" "$wait"
-    printf 'IDS %s\nREFUSED %s\nINCOMING %s\nEND\n' "$(printf '%s' "$ids" | tr -s ' ' | sed 's/^ //')" "$(printf '%s' "$ref" | tr -s ' ' | sed 's/^ //')" "$inc"; } > "$tmpd/payload"
+    printf '%s' "$varl"
+    printf 'IDS %s\nREFUSED %s\nINCOMING %s\nEND\n' "$(printf '%s' "$ids" | tr -s ' ' | sed 's/^ //')" "$(printf '%s' "$ref" | tr -s ' ' | sed 's/^ //')" "$inc"
+    [ -z "${SERVE_PUT:-}" ] || cat "$SERVE_PUT"; } > "$tmpd/payload"
   TRACE_OP="serve:$op"; ssh_call "$t" "$tmpd/payload" "agent-bridge serve"
 }
-save_link() { # this peer's "link": "messages" into the user config (ping found that its key there is a messages-only one)
-  local c='{}' t="$user_cfg.tmp-$$"
+save_link() { # [messages|safe]: this peer's "link" into the user config (ping found that its key there runs serve)
+  local c='{}' t="$user_cfg.tmp-$$" l="${1:-messages}"
   [ -f "$user_cfg" ] && c="$(cat "$user_cfg")"
   [ -s "$user_cfg" ] && [ ! -f "$user_cfg.agent-bridge.bak" ] && cp -p "$user_cfg" "$user_cfg.agent-bridge.bak"
   if "$jq" -e --arg p "$peer" '.peers[$p] | type == "object"' <<< "$c" >/dev/null 2>&1 \
-     && "$jq" --arg p "$peer" '.peers[$p].link = "messages"' <<< "$c" > "$t" 2>/dev/null && chmod 600 "$t" && mv -f "$t" "$user_cfg"; then
-    say "$peer takes only messages from this machine: noted as \"link\": \"messages\" for it in $user_cfg"
-  else rm -f "$t"; say "$peer takes only messages from this machine (set \"link\": \"messages\" for it in your config: $user_cfg couldn't be changed)"; fi
-  CFG="$("$jq" --arg p "$peer" '.peers[$p].link = "messages"' <<< "$CFG")"; p_link=messages
+     && "$jq" --arg p "$peer" --arg l "$l" '.peers[$p].link = $l' <<< "$c" > "$t" 2>/dev/null && chmod 600 "$t" && mv -f "$t" "$user_cfg"; then
+    say "$peer takes only $( [ "$l" = safe ] && echo "messages and safe jobs" || echo messages) from this machine: noted as \"link\": \"$l\" for it in $user_cfg"
+  else rm -f "$t"; say "$peer takes only $( [ "$l" = safe ] && echo "messages and safe jobs" || echo messages) from this machine (set \"link\": \"$l\" for it in your config: $user_cfg couldn't be changed)"; fi
+  CFG="$("$jq" --arg p "$peer" --arg l "$l" '.peers[$p].link = $l' <<< "$CFG")"; p_link=$l
 }
 peer_op() {
   local t=$1 op=$2 pre="" lib
   shift 2
-  if [ "${p_link:-}" = messages ]; then serve_op "$t" "$op" "$@"; return; fi
+  if [ -n "${p_link:-}" ]; then serve_op "$t" "$op" "$@"; return; fi   # (messages or safe: that peer's own serve)
   set -- AB_REPO "$p_repo" AB_ORIGIN "$self" AB_PEER "$peer" AB_NAME "${name:-}" AB_SESSION "$session" AB_SHELL "$p_shell" \
     AB_BUILD_ROOT "$p_build" AB_JOBS "$p_jobs" AB_MAX_JOBS "$(peer_cfg '$x.max_jobs')" AB_CARGO_TARGET "$p_cargo_target" AB_FETCH "$p_fetch" \
     AB_ENV_B64 "$(printf '%s' "$p_env" | b64)" \
@@ -954,7 +976,21 @@ make_msg() { # id kind to body reply_to   (also: MSG_TASK, MSG_DATA, MSG_THREAD,
       refs: ({job: $job, branch: $branch} | with_entries(select(.value != "")))}
      + (if $due != "" then {due_at: $due} else {} end) + (if $task != "" then {task: $task} else {} end)
      + (if $expires != "" then {expires_epoch: (now | floor) + ($expires | tonumber) * 60} else {} end)
-     + (if $data != null then {data: $data} else {} end) + (if ($att[0] // [] | length) > 0 then {attachments: $att[0]} else {} end)'
+     + (if $data != null then {data: $data} else {} end) + (if ($att[0] // [] | length) > 0 then {attachments: $att[0]} else {} end)'     | redact_msg
+}
+# Secrets never leave in a message: what matches lib/msg/secrets.txt (private keys, cloud and API tokens, password=...)
+# in its subject, text or data is replaced by [REDACTED] before it is queued, and the sender is told. Attachments are
+# files the sender chose and are sent as they are.
+redact_msg() { # message JSON on stdin -> the same, redacted, on stdout
+  local in out n
+  in="$(cat)"
+  out="$("$jq" -c --rawfile pats "$plugin/lib/msg/secrets.txt" '
+    ($pats | split("\n") | map(select(length > 0))) as $res
+    | def red: reduce $res[] as $r (.; gsub($r; "[REDACTED]"));
+      .subject |= red | .body |= red | (if .data != null then .data |= walk(if type == "string" then red else . end) else . end)' <<< "$in")" || { printf '%s\n' "$in"; return 0; }
+  n="$(printf '%s' "$out" | grep -o '\[REDACTED\]' | wc -l | tr -d ' ')"
+  if (( n > $(printf '%s' "$in" | grep -o '\[REDACTED\]' | wc -l | tr -d ' ') )); then say "redacted what looked like a secret from the message ($n place(s)): it was replaced by [REDACTED] before it left this machine"; fi
+  printf '%s\n' "$out"
 }
 
 # Push this machine's outbox for the peer to its inbox and pull its outbox for this machine here, in one call (two
@@ -1035,7 +1071,7 @@ exchange_once() {
   if [ -n "$EX_LIVE" ] && { [ -n "$waits" ] || [ -s "$mail/.waits-$peer" ]; }; then   # (for every watch here, also the ones that skip this exchange)
     printf '%s' "$waits" > "$mail/.waits-$peer.tmp-$$" && mv -f "$mail/.waits-$peer.tmp-$$" "$mail/.waits-$peer"
   fi
-  if [ -n "$EX_NOREPO" ]; then say "$peer has no clone of '$project'$( [ "${p_link:-}" = messages ] || printf ' at %s' "$p_repo"): nothing can be delivered there yet"; return 3; fi
+  if [ -n "$EX_NOREPO" ]; then say "$peer has no clone of '$project'$( [ -n "${p_link:-}" ] || printf ' at %s' "$p_repo"): nothing can be delivered there yet"; return 3; fi
   if [ -n "$got" ]; then peer_op 60 confirm AB_IDS "$got" AB_REFUSED "$bad" > /dev/null 2>&1 || true; fi
   return 0
 }
@@ -1056,7 +1092,7 @@ exchange_all() { # with the chosen peer, or every peer; "<peer>: <reason>" lines
     fi
     peer="$p"; LOAD_NO_REPO=1 load_peer
     if [ -z "$p_repo" ] && [ -z "$machine" ]; then echo "$p" >> "$1.nobox"; continue; fi
-    [ -z "$machine" ] || [ "$p_link" != messages ] || continue   # (a messages-only link carries a project's mail only)
+    [ -z "$machine" ] || [ -z "$p_link" ] || continue   # (a messages-only or safe link carries a project's mail only)
     x=0; exchange 2> "$tmpd/ex.err" || x=$?
     if (( x == 0 || x == 3 )); then
       all+="$EX_GOT"; printf '%s\n' "$(date +%s)" > "$st.tmp-$$" && mv -f "$st.tmp-$$" "$st"
@@ -1403,13 +1439,14 @@ POS=()
 opt_cs=(); opt_presets=(); opt_expect=(); opt_f=""; opt_fail_fast=""; opt_step=""; opt_bg=""; opt_n=40; opt_follow=""
 opt_held=""; opt_release=""; opt_prune=""; opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
 opt_branch=""; opt_json=""; opt_unread=""; opt_to=""; opt_pull=""; opt_once=""; opt_new=""; opt_interval=15; opt_all=""; opt_save=""
-opt_body_file=""; opt_priority=""; opt_due=""; opt_expires=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""
+opt_body_file=""; opt_priority=""; opt_due=""; opt_expires=""; opt_op=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""
 opt_state=""; opt_details=""; opt_mine=""; opt_theirs=""; opt_os=""; opt_need_ram=""; opt_need_disk=""; opt_allow_battery=""; opt_agent=""
 opt_set=""; opt_clear=""; opt_dry_run=""; opt_quick=""; opt_quiet=""; opt_events=""; opt_since=0; opt_stale=7; opt_value=""; opt_lcov=""; opt_max_drop=2
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
 while (( $# )); do
   case "$1" in
     -c) need "$@"; opt_cs+=("$2"); shift 2 ;;
+    --op) need "$@"; case $2 in build|test) opt_op="$2" ;; *) die "--op is build or test" ;; esac; shift 2 ;;
     --preset) need "$@"; opt_presets+=("$2"); shift 2 ;;
     --expect) need "$@"; opt_expect+=("$2"); shift 2 ;;
     --step) need "$@"; opt_step="$2"; shift 2 ;;
@@ -1589,8 +1626,8 @@ ping_line() {
   peer_op 25 ping > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
   [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
   # Its key there is a messages-only one (it answered a script with SERVE_ONLY=1): noted, and asked again its way
-  if (( rc == 78 )) && [ "${p_link:-}" != messages ] && [ "$(kv_of SERVE_ONLY "$tmpd/ping")" = 1 ]; then
-    save_link; rc=0; t0="$(now_ms)"
+  if (( rc == 78 )) && [ "$(kv_of SERVE_ONLY "$tmpd/ping")" = 1 ] && [ "${p_link:-}" != "$( [ "$(kv_of TIER "$tmpd/ping")" = safe ] && echo safe || echo messages)" ]; then
+    save_link "$( [ "$(kv_of TIER "$tmpd/ping")" = safe ] && echo safe || echo messages)"; rc=0; t0="$(now_ms)"
     peer_op 25 ping > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
     [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
   fi
@@ -1844,7 +1881,7 @@ case "$cmd" in
       proj='{}'
       if [ -z "$opt_all" ] && [ -n "$main" ]; then
         proj="$("$jq" -n --arg m "$self" --arg p "${main##*/}" '{($m): $p}')"; saved="$peer"
-        for p in $all; do peer="$p"; LOAD_NO_REPO=1 load_peer; r="${p_repo%/}"; r="${r##*[/\\]}"; [ "$p_link" != messages ] || r="*"; [ -z "$r" ] || proj="$("$jq" --arg m "$p" --arg p "$r" '. + {($m): $p}' <<< "$proj")"; done
+        for p in $all; do peer="$p"; LOAD_NO_REPO=1 load_peer; r="${p_repo%/}"; r="${r##*[/\\]}"; [ -z "$p_link" ] || r="*"; [ -z "$r" ] || proj="$("$jq" --arg m "$p" --arg p "$r" '. + {($m): $p}' <<< "$proj")"; done
         peer="$saved"
       fi
       "$jq" --argjson proj "$proj" '[.sessions[] | select(.state != "ended" and (($proj | length) == 0 or ($proj[.machine] // "") == "*" or (.project // "") == ($proj[.machine] // "")))]' "$tmpd/mon.model" > "$tmpd/sessions.json"
@@ -1990,7 +2027,8 @@ case "$cmd" in
 
   job)
     pick_peer; check_name "$name"; check_expect
-    code="$(user_code)" || die "job <name> [--bg] [--fail-fast] [--preset P] -c '<command>' [-c ...] | -f <file>"
+    if [ -n "$opt_op" ]; then code="# step: $opt_op"   # (the repo's own build or test command, found there)
+    else code="$(user_code)" || die "job <name> [--bg] [--fail-fast] [--preset P] -c '<command>' [-c ...] | -f <file> | --op build|test"; fi
     files=(); while IFS= read -r l; do files+=("$l"); done < <(job_files)
     if [ -n "$opt_task" ]; then
       init_bridge; ingest; opt_task="$(task_resolve "$opt_task")"
@@ -1998,7 +2036,7 @@ case "$cmd" in
       [ "${ta%%/*}" = "$peer" ] || die "task $opt_task is assigned to ${ta%%/*}, not $peer: its events would be rejected"
     fi
     key="$(job_key "$code")"; mkdir -p "$(dirname "$(job_key_file "$peer" "$name")")"; printf '%s' "$key" > "$(job_key_file "$peer" "$name")"
-    args=(AB_USER_B64 "$(printf '%s' "$code" | b64)" AB_REPLY_TO "$opt_reply_to" AB_FAIL_FAST "${opt_fail_fast:-0}" AB_BG "${opt_bg:-0}" AB_TASK "$opt_task" AB_TASK_FLOOR "${task_floor:-0}"
+    args=(AB_USER_B64 "$(printf '%s' "$code" | b64)" AB_OPNAME "$opt_op" AB_REPLY_TO "$opt_reply_to" AB_FAIL_FAST "${opt_fail_fast:-0}" AB_BG "${opt_bg:-0}" AB_TASK "$opt_task" AB_TASK_FLOOR "${task_floor:-0}"
       AB_EXPECT_B64 "$(printf '%s\n' ${opt_expect[@]+"${opt_expect[@]}"} | b64)" "${files[@]}")
     if [ -n "$opt_bg" ]; then peer_op 120 job_start "${args[@]}"
     else
@@ -2048,7 +2086,10 @@ case "$cmd" in
     found="$(kv_of FOUND "$tmpd/loc")"
     [ -n "$found" ] || die "$peer has no $(kv_of MISSING "$tmpd/loc") (did the job make it? agent-bridge $peer wait $name)"
     rm -f "$lp"
-    scp_call 600 "@:$found" "$lp" || exit $?
+    if [ "${p_link:-}" = safe ]; then
+      rc=0; serve_op 600 get AB_KIND file AB_NAME "$name" AB_PATH "$rp" > "$lp.part" || rc=$?
+      if (( rc )); then rm -f "$lp.part"; exit $rc; fi; mv -f "$lp.part" "$lp"
+    else scp_call 600 "@:$found" "$lp" || exit $?; fi
     [ -s "$lp" ] || [ "$(kv_of SIZE "$tmpd/loc")" = 0 ] || die "copying $found gave an empty file"
     echo "Copied $found ($(kv_of SIZE "$tmpd/loc") bytes) to $lp"
     ;;

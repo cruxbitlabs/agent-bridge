@@ -94,13 +94,58 @@ next. The aim is that the next change starts from the same reasoning instead of 
 - **Pairing binds the tier.** What each side lets the other do (full, messages, or nothing) is in the commitment and
   the code (`agent-bridge-pair/2`). If the two sides don't agree on it, the owners see two different codes.
 
+## What 0.10 changed (safe jobs)
+
+- **A third tier: safe.** `pair <peer> --limit safe`, on the machine that runs the jobs, makes the peer's key run only
+  `agent-bridge serve --safe`, this machine's installed code. What the peer sends is data, never code. Its values
+  are taken only for an operation that takes them, and only in their shape. A path, a shell, environment variables
+  and the job runner are never taken from the request. On top of messages it offers:
+  - `sync` (a git bundle in);
+  - jobs, in a sandbox;
+  - `logs`, `wait`, `stop`, `result`, `ls`, `status`;
+  - `fetch` (a bundle out) and `get` (a job's file).
+
+  It doesn't offer `run`, `update-checkout` or `clean`. The peer's `ping` notes `"link": "safe"` by itself.
+- **The sandbox is the boundary,** built only from the OS's own tools. Even `build` and `test` run whatever the
+  synced repo's config says, and the peer wrote that repo, so allowlisting operations alone can't be the line. What
+  the allowlisting guarantees is that the sandbox can't be skipped. A job on the safe tier runs every step through
+  `lib/job/sandbox.sh`:
+  - **Home:** a private, empty one; the SSH agent and the usual token variables are gone.
+  - **Hidden folders:** the owner's credential folders (`~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.gnupg`, `~/.docker`,
+    `~/.kube`, agent-bridge's config, the keychains) can't be read.
+  - **Network:** none for a script the peer wrote.
+  - **macOS:** `sandbox-exec`, with writes only to the job's worktree, build folder and temp.
+  - **Linux:** `unshare`, a user and mount namespace with empty mounts over the credential folders, plus a network
+    namespace when there should be no network. With no user namespaces, the step doesn't run.
+  - **Windows:** the sandbox is a bridge user of its own, after the first real-machine tests. Until then a safe key
+    on a Windows machine takes messages, and says why for the rest.
+- **`build` and `test` are found in the repo** (`job <name> --op build|test`): `package.json`'s scripts (npm, pnpm,
+  yarn or bun, by its lock file), a `Cargo.toml`, a `Makefile`'s target, `go.mod`, `Package.swift`, `pyproject.toml`
+  (test). They may use the network (package registries). This works on every tier.
+- **Deny rules before a script runs** (`lib/job/deny.json`, checked by the safe tier). The script is REJECTED, with
+  the reason, if it pushes, deletes a branch, changes a git remote or git's own config, reads credentials or SSH
+  keys, touches sshd, asks for more rights, or changes agent-bridge itself. The sandbox enforces the same things
+  besides; the rules say why at once.
+- **Secrets never leave in a message.** What matches `lib/msg/secrets.txt` in a message's subject, text or data is
+  replaced by `[REDACTED]` before it is queued, and the sender is told. That covers private keys, AWS, GitHub,
+  Slack, Stripe and Google keys, `sk-` API keys, and `password=`/`token:` values.
+- **An audit log of what peers asked for.** Every request to `serve` (both tiers) is a line in the state folder's
+  `audit/<day>.jsonl`. It records when, which machine, the operation, a hash of what it was given (never the content),
+  the decision, the exit code and the time taken. Each line carries the hash of the one before it, each day's last
+  hash is signed with a key of its own (`ssh-keygen -Y sign`), and days older than 30 go. It is written by installed
+  code the peer can't skip.
+- **An A2A Agent Card** (`.claude-plugin/agent-card.json`) describes the `ssh-mailbox` binding, its skills and the task
+  state mapping. It is a file only: nothing listens.
+
 ## Considered, and decided
 
 | Idea | Decision |
 |---|---|
 | Pin the post-quantum key exchange in `~/.ssh/config` | No. One file is read by every OpenSSH on a machine (Windows can have three), and a name one of them doesn't know breaks them all for that host. Instead the best build is picked by itself, and `require_pq` adds the setting on the command line. A downgrade isn't the risk: the key exchange's hash covers both sides' lists, signed by the pinned host key. |
 | sshd's `ClientAliveInterval` to end stray peer processes | Not relied on: sshd drops a dead connection but doesn't reliably end what it ran. The hold ends itself instead. The setup scripts still set it, and it applies the next time they run; nothing asks for an extra run. |
-| A forced-command "gate" that logs, then runs whatever was sent | Superseded by allowlisted operations (0.10). A full key is a shell login, so the peer could rewrite any log it writes; what is needed is that only known operations run at all. |
+| A forced-command "gate" that logs, then runs whatever was sent | Superseded by the safe tier (0.10): only known operations run, through installed code, in a sandbox, and the audit log is written by that code. A full key stays a shell login, by design, for machines trusted that much. |
+| Allowlisted operations alone (build, test, git-sync, logs, status) as the boundary | No. Build and test run what the synced repo's config says, and the peer wrote that repo. The boundary is the sandbox; the allowlist makes sure the sandbox can't be skipped. Ad-hoc scripts stay possible on the safe tier, inside the sandbox without network, after the deny rules. |
+| bubblewrap, firejail or a container for Linux jobs | No: they need installing. `unshare` (util-linux) is on every distribution. |
 | An "observe" tier (messages plus status and logs) | No. Jobs are scoped to the machine that asks, and an observe-only peer can't start any, so it would see almost nothing beyond what messages-only and `ping` already give. |
 | Capability tokens (Biscuit, macaroons, UCAN) | No. The machine that issues a right and the one that checks it belong to the same owner, so the key's own line and `serve` give the same guarantee. Narrower, delegated rights come in 1.0 as short-lived SSH certificates, made by OpenSSH's own `ssh-keygen`. |
 | An A2A (Agent2Agent) server | No. A2A is for agents of different organizations over HTTP, and running one would open a port for a problem agent-bridge doesn't have. Task states map onto A2A's (below), and 0.10 writes a static Agent Card file describing the link, with no listener. |

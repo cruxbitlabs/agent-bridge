@@ -82,6 +82,11 @@ agent-bridge buildbox job tests -f ci.sh                                        
 agent-bridge buildbox job tests --bg --preset check                              # in the background
 ```
 
+`job <name> --op build` (or `--op test`) runs the repo's own build or test command, found on the peer: `package.json`'s
+script (npm, pnpm, yarn or bun, by its lock file), `cargo`, a `Makefile` target, `go`, `swift`, or `pytest`. On a
+[safe link](security.md#the-safe-tier-jobs-from-a-machine-you-trust-less) every step runs in the peer's sandbox, a
+script you wrote has no network, and the peer's deny rules are checked first.
+
 In the foreground the log streams to your terminal and the command returns the job's exit code: the first failing
 step's. `--fail-fast` skips the remaining steps after a failure. `--bg` returns at once with the job running
 detached on the peer; a done message comes to [your inbox](messages-and-tasks.md) when it ends (within a second or

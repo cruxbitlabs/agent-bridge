@@ -181,8 +181,10 @@ No script it sends is run; no job, `sync`, `run`, `fetch` or `status`. Each side
 - **On the other machine** the first `agent-bridge <this machine> ping` (pairing runs one) notes
   `"link": "messages"` for this machine in its config. From then on `msg`, `task`, `inbox`, `watch`, `sessions`,
   `wait-idle` and `ping` work over the link, and anything else says that this peer takes only messages.
-- **Changing it later, without pairing again:** `agent-bridge pair <peer> --limit messages` and
-  `agent-bridge pair <peer> --limit full` rewrite that machine's line in `authorized_keys`.
+- **Changing it later, without pairing again:** `agent-bridge pair <peer> --limit messages`,
+  `agent-bridge pair <peer> --limit safe` and `agent-bridge pair <peer> --limit full` rewrite that machine's line in
+  `authorized_keys`. **safe** (macOS and Linux) adds jobs to messages: sync, jobs in this machine's sandbox, logs,
+  fetch and get, never `run`; see [Security](security.md#the-safe-tier-jobs-from-a-machine-you-trust-less).
 - On Windows the key's line runs this machine's own `serve.ps1`, found through `%LOCALAPPDATA%\agent-bridge\current.txt`
   (`agent-bridge install-cli` writes it), so it keeps working across plugin updates; the setup script, elevated,
   writes that line (an administrator's keys are in a file only an elevated shell may change) and takes no other

@@ -30,6 +30,9 @@ function QPs([string]$s) { "'" + ($s -replace "['‘’‚‛]", '$0$0') + "'" }
 
 $peer = ''
 for ($i = 0; $i -lt $args.Count; $i++) { if ([string]$args[$i] -ceq '--peer' -and $i + 1 -lt $args.Count) { $peer = [string]$args[$i + 1]; $i++ } }
+# --safe (0.10): the safe tier says so; its jobs need a sandbox, which on Windows is a bridge user of its own, so for now
+# a safe key here takes messages, as a messages-only one does, and says why for the rest
+$tier = if ($args -ccontains '--safe') { 'safe' } else { 'messages' }
 if ($peer -cnotmatch '\A[a-z0-9][a-z0-9-]{0,30}\z') { Stop-Serve 'sshd runs this, as the command of a key paired with --messages-only (serve --peer <name>)' }
 $cfgFile = if ($env:AGENT_BRIDGE_CONFIG) { $env:AGENT_BRIDGE_CONFIG } else { Join-Path (Join-Path $(if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HOME '.config' }) 'agent-bridge') 'peers.json' }
 $cfg = try { [IO.File]::ReadAllText($cfgFile) | ConvertFrom-Json -AsHashtable } catch { @{} }
@@ -41,7 +44,7 @@ $req = [Console]::In.ReadToEnd()
 if ($req.Length -gt 67108864) { Stop-Serve 'the request is larger than 64 MB' }
 $lines = $req -split "`n" | ForEach-Object { $_.TrimEnd("`r") }
 if ($lines[0] -cne 'agent-bridge-serve/1') {
-    [Console]::Out.Write("SERVE_ONLY=1`nSELF=$self`n")
+    [Console]::Out.Write("SERVE_ONLY=1`nTIER=$tier`nSELF=$self`n")
     [Console]::Error.WriteLine("agent-bridge: $self takes only messages from $peer (it is paired messages-only): messages, tasks, sessions and ping work; jobs, sync, run and the rest don't. Run 'agent-bridge <this peer> ping' once on ${peer}: it notes that.")
     exit 78
 }
@@ -53,7 +56,10 @@ foreach ($l in ($lines | Select-Object -Skip 1)) {
 }
 if (-not $ended) { Stop-Serve 'the request is cut short (no END)' }
 $op = $q.OP
-if ($op -cnotin 'ping', 'exchange', 'confirm', 'activity') { Stop-Serve "'$op' isn't offered to a machine paired messages-only (ping, exchange, confirm, activity are)" 78 }
+if ($op -cnotin 'ping', 'exchange', 'confirm', 'activity') {
+    if ($tier -ceq 'safe') { Stop-Serve "'$op' isn't offered by this Windows machine yet: its safe tier runs jobs as a bridge user of its own, which comes after agent-bridge's first real-machine tests (messages, tasks, sessions and ping work now)" 78 }
+    Stop-Serve "'$op' isn't offered to a machine paired messages-only (ping, exchange, confirm, activity are)" 78
+}
 if ($q.PROJECT -cnotmatch '\A[A-Za-z0-9._-]{0,64}\z') { Stop-Serve "a project's name is letters, digits, . _ -" }
 if ($q.ROOT -cnotmatch '\A([0-9a-f]{40,64})?\z') { Stop-Serve 'ROOT is a commit id' }
 if ($q.SESSION -cnotmatch '\A[A-Za-z0-9._/-]{0,64}\z') { $q.SESSION = '' }

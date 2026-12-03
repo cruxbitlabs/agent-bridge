@@ -1,0 +1,35 @@
+{
+  "protocolVersion": "1.0",
+  "name": "agent-bridge",
+  "description": "Agents on one owner's paired machines (macOS, Linux, Windows) exchange messages and tasks, and run jobs on each other, over SSH. This card describes that binding; nothing listens for A2A over HTTP.",
+  "version": "0.10.0",
+  "provider": { "organization": "Cruxbit Labs", "url": "https://github.com/cruxbitlabs/agent-bridge" },
+  "supportedInterfaces": [
+    {
+      "protocolBinding": "ssh-mailbox",
+      "url": "ssh://<paired machine>",
+      "description": "Store and forward over SSH between paired machines: each machine's outbox for a peer is taken by that peer's long poll (agent-bridge watch); messages are JSON (protocol agent-bridge/3), checked against one rule (lib/msg/check.jq), signed with ssh-keygen -Y (namespace agent-bridge) and verified against allowed_signers written at pairing. Pairing is the only way in: commit-then-reveal with a 6-digit code the owner types on each machine."
+    }
+  ],
+  "capabilities": { "streaming": false, "pushNotifications": false, "stateTransitionHistory": true },
+  "securitySchemes": {
+    "paired-ssh-key": { "type": "mutualTLS", "description": "Not TLS: an SSH key per peer, pinned host keys, and a forced command per tier (full, safe, messages). Listed as the nearest A2A scheme." }
+  },
+  "defaultInputModes": ["text/plain", "application/json"],
+  "defaultOutputModes": ["text/plain", "application/json"],
+  "skills": [
+    { "id": "message", "name": "Messages", "description": "A note, request or reply to an agent session on a paired machine (agent-bridge msg / reply).", "tags": ["messaging"] },
+    { "id": "task", "name": "Tasks", "description": "A task for an agent on a paired machine, with its lifecycle (created, accepted, started, blocked, done, failed, cancelled, declined).", "tags": ["tasks"] },
+    { "id": "job", "name": "Jobs", "description": "Sync a branch as a git bundle and run a build or test on a paired machine, in a sandbox on the safe tier.", "tags": ["build", "test"] }
+  ],
+  "taskStateMapping": {
+    "created": "TASK_STATE_SUBMITTED",
+    "accepted": "TASK_STATE_WORKING",
+    "started": "TASK_STATE_WORKING",
+    "blocked": "TASK_STATE_INPUT_REQUIRED",
+    "done": "TASK_STATE_COMPLETED",
+    "failed": "TASK_STATE_FAILED",
+    "cancelled": "TASK_STATE_CANCELED",
+    "declined": "TASK_STATE_REJECTED"
+  }
+}

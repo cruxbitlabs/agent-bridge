@@ -108,7 +108,10 @@ while IFS= read -r s; do
   fi
   sstart=$(date +%s); sample
   jj running step "$s" steps "$nsteps" started "$start"
-  "$job_shell" -l "$jd/step.sh" "$jd" "$jd/steps/$s.sh" < /dev/null 2>&1 | tee "$jd/steps/$s.log" >> "$jd/log.txt"
+  # (the safe tier: each step inside this machine's sandbox, lib/job/sandbox.sh)
+  if [ "${job_sandbox:-}" = 1 ]; then set -- bash "$jd/sandbox.sh" "$jd" "$job_shell" -l "$jd/step.sh" "$jd" "$jd/steps/$s.sh"
+  else set -- "$job_shell" -l "$jd/step.sh" "$jd" "$jd/steps/$s.sh"; fi
+  "$@" < /dev/null 2>&1 | tee "$jd/steps/$s.log" >> "$jd/log.txt"
   code=${PIPESTATUS[0]}
   [ -e "$jd/stopped" ] && exit 143
   echo "$code" > "$jd/steps/$s.exit"

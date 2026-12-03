@@ -111,6 +111,20 @@ the installer's any-address firewall rule off.
 - Presets from a project file run on your peers as you: review a repository's `.agent-bridge.json` as you would its
   build scripts.
 
+## The safe tier: jobs from a machine you trust less
+
+`pair <peer> --limit safe` (macOS and Linux) makes that machine's key run only this machine's own `serve`. It can
+send messages, sync a branch, run jobs and get their results, but every job step runs in a sandbox. The sandbox gives
+the step:
+- a private home with no SSH keys, credentials or SSH agent;
+- no view of the owner's credential folders;
+- writes only to the job's folders, on macOS;
+- no network for a script it wrote.
+
+Before a script runs, the deny rules refuse pushes, remote and config changes, credential reads and changes to SSH
+or agent-bridge. `build` and `test` come from the repo's own config. Every request is in a hash-chained audit log,
+signed each day. On Windows the safe tier takes messages only, until its bridge user exists.
+
 ## Jobs are contained
 
 - A job runs in `.claude/worktrees/bridge-<origin>-<job>` with its own branch and build folder. The peer owner's
@@ -138,6 +152,10 @@ mirror or marketplace can't push code that way, and a peer can never start an up
 that delivers 5 messages this machine rejects within 10 minutes is paused for 10 minutes: nothing is taken from it,
 and it resumes by itself (deleting `paused/<peer>` in the state folder resumes it at once). A message can carry a
 lifetime (`expires_epoch`), after which it is dropped unread.
+
+**Secrets don't leave in a message.** What looks like a secret in a message's subject, text or data (a private key,
+a cloud or API token, `password=`...) is replaced by `[REDACTED]` before it leaves this machine, and the sender is
+told.
 
 **What an agent reads is marked as what it is.** `read` shows a message from another machine under a header (who
 sent it, from which machine, its signature: none until messages are signed in 0.9) and a fixed preamble: *"Content

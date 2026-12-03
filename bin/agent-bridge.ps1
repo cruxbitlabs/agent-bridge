@@ -94,7 +94,7 @@
 $ErrorActionPreference = 'Stop'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
-$AbVersion = '0.9.0'
+$AbVersion = '0.10.0'
 $Plugin = Split-Path -Parent $PSScriptRoot
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('agent-bridge-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -274,8 +274,9 @@ function Get-PeerMap([string]$n) {
     # "link": "messages": that machine takes only messages from this one (its key there runs `agent-bridge serve`), and
     # finds its clone of the project itself
     $link = [string]$x.link
-    if ($link -cnotin '', 'messages') { Stop-Usage "peer '$n': `"link`" is `"messages`" or absent (has '$link')" }
-    if ($link -ceq 'messages' -and -not $repo) { $repo = '(its own clone)' }
+    # "link": "safe": its key there runs `agent-bridge serve --safe`: messages, and jobs in that machine's sandbox
+    if ($link -cnotin '', 'messages', 'safe') { Stop-Usage "peer '$n': `"link`" is `"messages`", `"safe`" or absent (has '$link')" }
+    if ($link -and -not $repo) { $repo = '(its own clone)' }
     if ($script:Machine -and -not $repo) { $repo = '(the machine mailbox)' }   # (no clone is needed for mail that isn't about a project)
     $envMap = Merge-Map $(if ($Cfg.env) { $Cfg.env } else { [ordered]@{} }) $(if ($x.env) { $x.env } else { [ordered]@{} })
     $presets = Merge-Map $(if ($Cfg.presets) { $Cfg.presets } else { [ordered]@{} }) $(if ($x.presets) { $x.presets } else { [ordered]@{} })
@@ -535,6 +536,15 @@ function Get-StreamCmd([string]$Way, [string]$Path) {
 }
 function Invoke-Scp([string]$From, [string]$To, [int]$TimeoutSec = 600) {
     if (Test-LocalMode) { Copy-Item -LiteralPath ($From -replace '^@:', '') -Destination ($To -replace '^@:', '') -Force; return 0 }
+    if ($P.Link -ceq 'safe') {   # (a safe link: only bundles, through the peer's serve, which picks the path itself)
+        if ($To -cmatch "/bundles/$([regex]::Escape($Self))-([a-z0-9-]+)\.bundle\z") { return (Invoke-ServeFile put ([ordered]@{ AB_KIND = 'bundle'; AB_NAME = $Matches[1] }) -InFile $From -Timeout $TimeoutSec).Code }
+        if ($From -cmatch "/bundles/$([regex]::Escape($Self))-([a-z0-9-]+)-back\.bundle\z") {
+            $r = Invoke-ServeFile get ([ordered]@{ AB_KIND = 'back'; AB_NAME = $Matches[1] }) -OutFile "$To.part" -Timeout $TimeoutSec
+            if ($r.Code -eq 0) { Move-Item -LiteralPath "$To.part" -Destination $To -Force } else { Remove-Item -LiteralPath "$To.part" -Force -ErrorAction SilentlyContinue }
+            return $r.Code
+        }
+        Stop-Usage "$Peer is a safe link: only a job's bundles go over it (get files with agent-bridge $Peer get <job> <path>)"
+    }
     if ($To.StartsWith('@:')) {
         $script:TraceOp = 'put'
         $r = Invoke-Ssh (Get-StreamCmd put $To.Substring(2)) '' $TimeoutSec -InFile $From
@@ -770,29 +780,43 @@ function Invoke-ServeOp([string]$Op, [System.Collections.IDictionary]$Vars, [int
 }
 function Get-ServeCall([string]$Op, [System.Collections.IDictionary]$Vars) {
     if ($Machine -and $Op -cne 'ping') { Stop-Usage "the machine's mailbox isn't carried over a messages-only link ($Peer): write to its agents in a project you both have" }
-    if ($Op -cnotin 'ping', 'exchange', 'confirm', 'activity') { Stop-Usage "$Peer takes only messages from this machine (`"link`": `"messages`" in its entry): messages, tasks, sessions and ping work over this link, '$(if ($Command) { $Command } else { $Op })' doesn't" }
+    $safeOps = 'status', 'ls', 'logs', 'wait', 'stop', 'result', 'sync_prep', 'sync', 'job_start', 'fetch_prep', 'rm_bundles', 'locate', 'put', 'get'
+    if ($P.Link -ceq 'safe' -and $Op -cnotin @('ping', 'exchange', 'confirm', 'activity') + $safeOps) { Stop-Usage "$Peer runs only safe jobs for this machine (`"link`": `"safe`"): messages, sync, jobs in its sandbox, logs, fetch and get work over this link, '$(if ($Command) { $Command } else { $Op })' doesn't" }
+    if ($P.Link -cne 'safe' -and $Op -cnotin 'ping', 'exchange', 'confirm', 'activity') { Stop-Usage "$Peer takes only messages from this machine (`"link`": `"messages`" in its entry): messages, tasks, sessions and ping work over this link, '$(if ($Command) { $Command } else { $Op })' doesn't" }
     $ids = (([string]$Vars['AB_IDS']) -replace ' +', ' ').Trim(); $ref = (([string]$Vars['AB_REFUSED']) -replace ' +', ' ').Trim()
     $since = if ($Vars.Contains('AB_SINCE') -and [string]$Vars['AB_SINCE']) { [string]$Vars['AB_SINCE'] } else { '0' }
     $wait = if ($Vars.Contains('AB_WAIT') -and [string]$Vars['AB_WAIT'] -match '^\d{1,2}$') { [string]$Vars['AB_WAIT'] } else { '0' }
-    $req = "agent-bridge-serve/1`nOP $Op`nPROJECT $Project`nROOT $(if ($Here) { Get-RootCommit })`nSESSION $Session`nSINCE $since`nWAIT $wait`nIDS $ids`nREFUSED $ref`nINCOMING $([string]$Vars['AB_INCOMING'])`nEND`n"
+    $varl = -join @(foreach ($k in $Vars.Keys) { if ($k -cnotin 'AB_INCOMING', 'AB_IDS', 'AB_REFUSED', 'AB_SINCE', 'AB_WAIT' -and -not $k.StartsWith('AB_F_')) { "VAR $k $(B64 ([string]$Vars[$k]))`n" } })
+    $req = "agent-bridge-serve/1`nOP $Op`nPROJECT $Project`nROOT $(if ($Here) { Get-RootCommit })`nSESSION $Session`nSINCE $since`nWAIT $wait`n$varl" + "IDS $ids`nREFUSED $ref`nINCOMING $([string]$Vars['AB_INCOMING'])`nEND`n"
     @{ Cmd = 'agent-bridge serve'; In = $req }
 }
-function Save-PeerLink {   # this peer's "link": "messages" into the user config (ping found that its key there is a messages-only one)
-    $done = $false
+# A request to the peer's serve with a file after it (put), or its answer into a file (get): the safe link's bundles
+function Invoke-ServeFile([string]$Op, [System.Collections.Specialized.OrderedDictionary]$Vars, [string]$InFile = '', [string]$OutFile = '', [int]$Timeout = 600) {
+    $c = Get-ServeCall $Op $Vars; $script:TraceOp = "serve:$Op"
+    $f = Join-Path $Tmp "serve-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+    $fs = [IO.File]::Create($f)
+    try {
+        $h = [Text.Encoding]::UTF8.GetBytes($c.In); $fs.Write($h, 0, $h.Length)
+        if ($InFile) { $in = [IO.File]::OpenRead($InFile); try { $in.CopyTo($fs) } finally { $in.Close() } }
+    } finally { $fs.Close() }
+    try { Invoke-Ssh $c.Cmd '' $Timeout -InFile $f -OutFile $OutFile } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+}
+function Save-PeerLink([string]$L = 'messages') {   # this peer's "link" into the user config (ping found that its key there runs serve)
+    $done = $false; $what = if ($L -ceq 'safe') { 'messages and safe jobs' } else { 'messages' }
     try {
         $c = if (Test-Path -LiteralPath $UserCfg) { Read-Json $UserCfg } else { $null }
         if ($c -and $c.peers -and $c.peers.Contains($Peer)) {
-            $c.peers[$Peer].link = 'messages'
+            $c.peers[$Peer].link = $L
             $t = "$UserCfg.tmp-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
             [IO.File]::WriteAllText($t, ($c | ConvertTo-Json -Depth 20)); Move-Item -Force $t $UserCfg; $done = $true
         }
     } catch { }
-    if ($done) { Say "$Peer takes only messages from this machine: noted as `"link`": `"messages`" for it in $UserCfg" }
-    else { Say "$Peer takes only messages from this machine (set `"link`": `"messages`" for it in your config: $UserCfg couldn't be changed)" }
-    $script:P.Link = 'messages'; if ($Peers.Contains($Peer)) { $Peers[$Peer].link = 'messages' }
+    if ($done) { Say "$Peer takes only $what from this machine: noted as `"link`": `"$L`" for it in $UserCfg" }
+    else { Say "$Peer takes only $what from this machine (set `"link`": `"$L`" for it in your config: $UserCfg couldn't be changed)" }
+    $script:P.Link = $L; if ($Peers.Contains($Peer)) { $Peers[$Peer].link = $L }
 }
 function Invoke-PeerOp([string]$Op, [System.Collections.Specialized.OrderedDictionary]$Vars = [ordered]@{}, [int]$Timeout = 90, [switch]$Capture, [switch]$Quiet) {
-    if ($P.Link -ceq 'messages') { return Invoke-ServeOp $Op $Vars $Timeout -Capture:$Capture -Quiet:$Quiet }
+    if ($P.Link) { return Invoke-ServeOp $Op $Vars $Timeout -Capture:$Capture -Quiet:$Quiet }   # (messages or safe: that peer's own serve)
     $c = Get-PeerOpCall $Op $Vars; $script:TraceOp = $Op
     $r = Invoke-Ssh $c.Cmd $c.In $Timeout -Capture:$Capture -Quiet:$Quiet
     # This machine starts work there (started-on\<peer>): with what the peer starts here (used-by\), it tells which way
@@ -808,7 +832,7 @@ function Invoke-PeerOp([string]$Op, [System.Collections.Specialized.OrderedDicti
 # The remote command and the input for one operation (Cmd, In): for Invoke-PeerOp, and for a call started in the
 # background (Start-SshCall)
 function Get-PeerOpCall([string]$Op, [System.Collections.Specialized.OrderedDictionary]$Vars = [ordered]@{}) {
-    if ($P.Link -ceq 'messages') { return Get-ServeCall $Op $Vars }
+    if ($P.Link) { return Get-ServeCall $Op $Vars }
     $all = [ordered]@{ AB_REPO = $(if ($Machine) { '' } else { $P.Repo }); AB_MACHINE = $(if ($Machine) { '1' } else { '' }); AB_ORIGIN = $Self; AB_PEER = $Peer; AB_NAME = $script:Name; AB_SESSION = $Session; AB_SHELL = $P.Shell
         AB_BUILD_ROOT = $P.Build; AB_JOBS = $P.Jobs; AB_MAX_JOBS = $(if ($Peers[$Peer].max_jobs) { [string]$Peers[$Peer].max_jobs } else { '' }); AB_CARGO_TARGET = $P.CargoTarget; AB_FETCH = $P.Fetch; AB_ENV_B64 = (B64 $P.Env)
         AB_FORCE = $(if ($Opt.force) { '1' } else { '' }) }
@@ -974,6 +998,14 @@ function New-MsgJson([string]$Id, [string]$Kind, [string]$To, [string]$Body, [st
     $data = if ($X.ContainsKey('Data')) { $X.Data } else { $script:MsgData }
     if ($null -ne $data) { $m.data = $data }
     if ($script:MsgAtt.Count) { $m.attachments = @($script:MsgAtt) }
+    # Secrets never leave in a message (the bash client's redact_msg: lib/msg/secrets.txt, the same expressions): what
+    # matches in its subject, text or data becomes [REDACTED] before it is queued, and the sender is told
+    $pats = @(try { [IO.File]::ReadAllLines("$Plugin/lib/msg/secrets.txt") | Where-Object { $_ } } catch { @() })
+    $script:Redacted = 0
+    $red = { param([string]$t) foreach ($r in $pats) { $t = [regex]::Replace($t, $r, { $script:Redacted++; '[REDACTED]' }) }; $t }
+    $m.subject = & $red ([string]$m.subject); $m.body = & $red ([string]$m.body)
+    if ($null -ne $m.data) { $m.data = ((& $red ($m.data | ConvertTo-Json -Depth 12 -Compress)) | ConvertFrom-Json) }
+    if ($script:Redacted) { Say "redacted what looked like a secret from the message ($($script:Redacted) place(s)): it was replaced by [REDACTED] before it left this machine" }
     $m | ConvertTo-Json -Depth 12
 }
 # Push this machine's outbox for the peer and pull its outbox for this machine, in one call (two when something came
@@ -1066,7 +1098,7 @@ function Complete-ExchangeOnce($r) {
         if (@($waits).Count -or ((Test-Path -LiteralPath $wf) -and (Get-Item -LiteralPath $wf -Force).Length)) { Write-Atomic $wf ((@($waits) -join "`n") + $(if (@($waits).Count) { "`n" } else { '' })) }
     }
     if ($script:ExNoRepo) {
-        $r.Code = 3; $r | Add-Member -NotePropertyName Reason -NotePropertyValue "$Peer has no clone of '$Project'$(if ($P.Link -cne 'messages') { " at $($P.Repo)" }): nothing can be delivered there yet" -Force
+        $r.Code = 3; $r | Add-Member -NotePropertyName Reason -NotePropertyValue "$Peer has no clone of '$Project'$(if (-not $P.Link) { " at $($P.Repo)" }): nothing can be delivered there yet" -Force
         return $r
     }
     if ($got) { try { [void](Invoke-PeerOp confirm ([ordered]@{ AB_IDS = ($got -join ' '); AB_REFUSED = ($bad -join ' ') }) 60 -Capture -Quiet) } catch { } }
@@ -1105,7 +1137,7 @@ function Invoke-ExchangeAll([int]$Throttle = 0) { # with the chosen peer, or eve
         if (Test-ExchangedLately $n $Throttle) { if ($script:SkipDown) { $down += $script:SkipDown }; if (Test-Path -LiteralPath "$Mail/.nobox-$n") { $script:ExNoBox += $n }; continue }
         $script:Peer = $n; $script:P = Get-PeerMap $n
         if (-not $P.Repo -and -not $Machine) { $script:ExNoBox += $n; continue }
-        if ($Machine -and $P.Link -ceq 'messages') { continue }   # (a messages-only link carries a project's mail only)
+        if ($Machine -and $P.Link) { continue }   # (a messages-only or safe link carries a project's mail only)
         $x = Invoke-Exchange -Quiet
         $line = Save-ExchangeState $n $x
         if ($line) { $down += $line }
@@ -1173,7 +1205,7 @@ function Start-Poll([string]$n, [int]$Interval, [int]$Throttle) {
     if (-not $hold -and (Test-ExchangedLately $n $(if ($script:PollWait -gt 0) { 999999999 } else { $Throttle }))) { $s.Down = $script:SkipDown; $s.NoBox = Test-Path -LiteralPath "$Mail/.nobox-$n"; return $true }
     $script:Peer = $n; $script:P = Get-PeerMap $n
     if (-not $P.Repo -and -not $Machine) { $s.NoBox = $true; $s.Down = ''; return $true }
-    if ($Machine -and $P.Link -ceq 'messages') { return $false }   # (a messages-only link carries a project's mail only)
+    if ($Machine -and $P.Link) { return $false }   # (a messages-only or safe link carries a project's mail only)
     $out = @(Get-ChildItem -LiteralPath "$Mail/outbox/$n" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
     if ($hold -and -not $out) {
         Update-PollLock $n
@@ -1653,7 +1685,7 @@ $Pos = @()
 $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' = 'step'; '-f' = 'f'; '-n' = 'n'; '--timeout' = 'timeout'; '--kind' = 'kind'
     '--subject' = 'subject'; '--reply-to' = 'replyto'; '--job' = 'job'; '--branch' = 'branch'; '--to' = 'to'; '--interval' = 'interval'; '--set' = 'set'
     '--stale-days' = 'staledays'; '--value' = 'value'; '--lcov' = 'lcov'; '--max-drop' = 'maxdrop'; '--peer' = 'peer'; '--save' = 'save'
-    '--priority' = 'priority'; '--due' = 'due'; '--expires' = 'expires'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--body-file' = 'bodyfile'; '--prune' = 'prune'; '--out' = 'out'; '--task' = 'task'
+    '--priority' = 'priority'; '--due' = 'due'; '--expires' = 'expires'; '--op' = 'op'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--body-file' = 'bodyfile'; '--prune' = 'prune'; '--out' = 'out'; '--task' = 'task'
     '--exit' = 'exit'; '--parent' = 'parent'; '--after' = 'after'; '--state' = 'state'; '-d' = 'details'; '--details' = 'details'
     '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since' }
 $flags = @{ '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
@@ -1727,7 +1759,8 @@ try {
         $t0 = Get-NowMs
         $r = Invoke-PeerOp ping -Timeout 25 -Capture -Quiet
         # Its key there is a messages-only one (it answered a script with SERVE_ONLY=1): noted, and asked again its way
-        if ($r.Code -eq 78 -and $P.Link -cne 'messages' -and (Get-KV SERVE_ONLY $r.Out) -eq '1') { Save-PeerLink; $t0 = Get-NowMs; $r = Invoke-PeerOp ping -Timeout 25 -Capture -Quiet }
+        $tierSaid = if ((Get-KV TIER $r.Out) -ceq 'safe') { 'safe' } else { 'messages' }
+        if ($r.Code -eq 78 -and $P.Link -cne $tierSaid -and (Get-KV SERVE_ONLY $r.Out) -eq '1') { Save-PeerLink $tierSaid; $t0 = Get-NowMs; $r = Invoke-PeerOp ping -Timeout 25 -Capture -Quiet }
         $t1 = Get-NowMs
         if ($r.Code -or (Get-KV PONG $r.Out) -ne '1') { $why = if ($r.Reason) { $r.Reason -replace '^ssh [^ ]+ failed: ', '' } else { "the peer side failed (exit $($r.Code))" }; return "$Peer down $why" }
         # The answer is data: its numbers are checked before they're used as numbers, its words before they're printed
@@ -1800,7 +1833,7 @@ try {
                 # column (or the id) is what msg and task new --to take.
                 # (a project is its clone's folder on each machine: this one's here, the peer's "repo" there)
                 $M = & $fetch; $proj = if ($Opt.all -or -not $Main) { '' } else { Split-Path -Leaf $Main }; $projOf = @{}
-                if ($proj) { $projOf[$Self] = $proj; foreach ($n in $names) { $pm = Get-PeerMap $n; $r = ([string]$pm.Repo).TrimEnd('/', '\'); if ($pm.Link -ceq 'messages') { $projOf[$n] = '*' } elseif ($r) { $projOf[$n] = ($r -split '[/\\]')[-1] } } }   # (a messages-only peer lists this project's sessions only)
+                if ($proj) { $projOf[$Self] = $proj; foreach ($n in $names) { $pm = Get-PeerMap $n; $r = ([string]$pm.Repo).TrimEnd('/', '\'); if ($pm.Link) { $projOf[$n] = '*' } elseif ($r) { $projOf[$n] = ($r -split '[/\\]')[-1] } } }   # (a messages-only peer lists this project's sessions only)
                 $ss = @($M.sessions | Where-Object { $_.state -cne 'ended' -and (-not $proj -or [string]$projOf[[string]$_.machine] -ceq '*' -or [string]$_.project -ceq [string]$projOf[[string]$_.machine]) })
                 if ($Opt.json) { ConvertTo-Json -InputObject $ss -Depth 6; break }
                 if (-not $ss.Count) { "No live agent sessions$(if ($proj) { " in $proj" }) (they show up once the agent-bridge hooks run in them)." }
@@ -2110,14 +2143,15 @@ try {
         }
         'job' {
             Select-Peer; Test-JobName $Name; Assert-Expect
-            $code = Get-UserCode
-            if ($null -eq $code) { Stop-Usage "job <name> [--bg] [--fail-fast] [--preset P] -c '<command>' [-c ...] | -f <file>" }
+            if ($Opt.op -and $Opt.op -cnotin 'build', 'test') { Stop-Usage '--op is build or test' }
+            $code = if ($Opt.op) { "# step: $($Opt.op)" } else { Get-UserCode }   # (--op: the repo's own build or test command, found there)
+            if ($null -eq $code) { Stop-Usage "job <name> [--bg] [--fail-fast] [--preset P] -c '<command>' [-c ...] | -f <file> | --op build|test" }
             if ($Opt.task) {
                 Initialize-LocalBridge; Import-Received; $Opt.task = Resolve-Task $Opt.task
                 $ta = ([string](Get-TaskState $Opt.task).assignee -split '/')[0]
                 if ($ta -ne $Peer) { Stop-Usage "task $($Opt.task) is assigned to $ta, not ${Peer}: its events would be rejected" }
             }
-            $vars = [ordered]@{ AB_TASK = $Opt.task; AB_TASK_FLOOR = $(if ($Opt.task) { [string](Get-TaskNewest (Get-TaskState $Opt.task)) } else { '0' }); AB_USER_B64 = (B64 (($code -replace "`r", '') + "`n")); AB_REPLY_TO = $Opt.replyto; AB_FAIL_FAST = $(if ($Opt.failfast) { '1' } else { '0' })
+            $vars = [ordered]@{ AB_TASK = $Opt.task; AB_TASK_FLOOR = $(if ($Opt.task) { [string](Get-TaskNewest (Get-TaskState $Opt.task)) } else { '0' }); AB_USER_B64 = (B64 (($code -replace "`r", '') + "`n")); AB_OPNAME = [string]$Opt.op; AB_REPLY_TO = $Opt.replyto; AB_FAIL_FAST = $(if ($Opt.failfast) { '1' } else { '0' })
                 AB_BG = $(if ($Opt.bg) { '1' } else { '0' }); AB_EXPECT_B64 = (B64 (($Opt.expect -join "`n") + "`n")) }
             $jf = Get-JobFiles; foreach ($k in $jf.Keys) { $vars[$k] = $jf[$k] }
             $key = Get-JobKey $code; $kf = Get-JobKeyFile $Peer $Name; [void](New-Item -ItemType Directory -Force (Split-Path $kf)); [IO.File]::WriteAllText($kf, $key)
@@ -2166,7 +2200,11 @@ try {
             $found = Get-KV FOUND $r.Out
             if (-not $found) { Stop-Usage "$Peer has no $(Get-KV MISSING $r.Out) (did the job make it? agent-bridge $Peer wait $Name)" }
             if (Test-Path -LiteralPath $lp -PathType Leaf) { Remove-Item -LiteralPath $lp -Force }
-            $rc = Invoke-Scp "@:$found" $lp; if ($rc) { break }
+            if ($P.Link -ceq 'safe') {
+                $sr = Invoke-ServeFile get ([ordered]@{ AB_KIND = 'file'; AB_NAME = $Name; AB_PATH = $rp }) -OutFile "$lp.part" -Timeout 600
+                if ($sr.Code) { Remove-Item -LiteralPath "$lp.part" -Force -ErrorAction SilentlyContinue; $rc = $sr.Code; break }
+                Move-Item -LiteralPath "$lp.part" -Destination $lp -Force
+            } else { $rc = Invoke-Scp "@:$found" $lp; if ($rc) { break } }
             if ((Get-KV SIZE $r.Out) -ne '0' -and -not ((Test-Path -LiteralPath $lp) -and [IO.FileInfo]::new((Resolve-Path -LiteralPath $lp).Path).Length -gt 0)) { Say "copying $found gave an empty file"; $rc = 2; break }
             "Copied $found ($(Get-KV SIZE $r.Out) bytes) to $lp"
         }
