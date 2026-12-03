@@ -19,11 +19,21 @@ quiet=""; [ "${1:-}" != --quiet ] || quiet=1
 state="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge"
 cfg="${AGENT_BRIDGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/peers.json}"
 ak="${AGENT_BRIDGE_SSH_DIR:-$HOME/.ssh}/authorized_keys"
-[ -d "$state/started-on" ] && [ -f "$ak" ] || exit 0
+[ -f "$ak" ] || exit 0
 jq="$(command -v jq || echo /usr/bin/jq)"; [ -x "$jq" ] || exit 0
 self="$("$jq" -r '.self // empty' "$cfg" 2>/dev/null)"
 [[ $self =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || exit 0
 log() { printf '%s %s\n' "$(date +%s)" "$*" >> "$state/trust.log" 2>/dev/null; [ -n "$quiet" ] || echo "$*"; }
+# First, each paired machine's key as a signer of its messages (allowed_signers, next to peers.json), for machines
+# paired before 0.9 (pairing writes it since): taken from the key that lets it in here, before any key goes below
+signers="$(dirname "$cfg")/allowed_signers"
+while read -r p k; do
+  [[ $p =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] && [[ $k =~ ^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}=*$ ]] || continue
+  [ -f "$signers" ] && awk -v p="$p" '$1 == p { f = 1 } END { exit !f }' "$signers" && continue
+  mkdir -p "$(dirname "$signers")" && printf '%s namespaces="agent-bridge" ssh-ed25519 %s\n' "$p" "$k" >> "$signers" && chmod 600 "$signers"
+done < <(awk -v s=" to $self" '{ for (i = 1; i < NF; i++) if ($i == "ssh-ed25519") { k = $(i + 1); break } }
+  $(NF - 3) == "agent-bridge" && " " $(NF - 1) " " $NF == s && k != "" { print $(NF - 2), k; k = "" }' "$ak")
+[ -d "$state/started-on" ] || exit 0
 for f in "$state"/started-on/*; do
   [ -f "$f" ] || continue
   p="${f##*/}"; [[ $p =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || continue

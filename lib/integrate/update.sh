@@ -12,16 +12,42 @@
 #
 # Works from a plain terminal, so a machine where nobody opens Claude Code (a build server) keeps up too. It never
 # updates another machine: a peer updates itself (`agent-bridge update` there, or its own auto-update).
+#
+#   update --self     what each session's start runs, in the background, at most once a day: the same as update for a
+#                     plugin from a marketplace, quietly (a git clone, a developer's copy, is left to its developer)
+#
+# Only a release is installed: a commit that a tag signed by a key in .claude-plugin/release-signers points at (git's
+# own SSH signing; tools/release.sh makes them). That file is read from the copy installed now, so a release can't
+# vouch for itself. Without it (a copy from before 0.9), update installs as before, and --self installs nothing.
 set -o pipefail
 here_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"; plugin="$(cd "$here_dir/../.." && pwd -P)"
 die() { echo "agent-bridge: $*" >&2; exit 2; }
 mode=update
-while (( $# )); do case $1 in --check) mode=check ;; --auto) mode=auto ;; *) die "update [--check | --auto]" ;; esac; shift; done
+while (( $# )); do case $1 in --check) mode=check ;; --auto) mode=auto ;; --self) mode=self ;; *) die "update [--check | --auto]" ;; esac; shift; done
 
 ver_of() { sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "$1/.claude-plugin/plugin.json" 2>/dev/null | head -1; }
 ver_lt() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | head -1)" = "$1" ]; }
 real() { local p=$1; command -v cygpath >/dev/null 2>&1 && p="$(cygpath -u "$p")"; (cd "$p" 2>/dev/null && pwd -P); }
 mine="$(ver_of "$plugin")"
+pinned="$plugin/.claude-plugin/release-signers"
+# A release: a tag on <commit> signed by a key in this copy's release-signers (0 when one verifies)
+verified_release() { # <git folder> <commit>
+  local t
+  [ -s "$pinned" ] || return 2
+  for t in $(git -C "$1" tag --points-at "$2" 'v*' 2>/dev/null); do
+    git -C "$1" -c gpg.ssh.allowedSignersFile="$pinned" verify-tag "$t" > /dev/null 2>&1 && return 0
+  done
+  return 1
+}
+if [ "$mode" = self ]; then
+  # (at most once a day, and never in the way: a quiet run whose output goes to the state folder's update.log)
+  st="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge"; mkdir -p "$st"
+  [ ! -e "$plugin/.git" ] || exit 0
+  [ -s "$pinned" ] || exit 0
+  if [ -f "$st/update-checked" ] && (( $(date +%s) - $(head -1 "$st/update-checked" 2>/dev/null || echo 0) < 86400 )); then exit 0; fi
+  date +%s > "$st/update-checked"
+  exec >> "$st/update.log" 2>&1; echo "--- $(date '+%Y-%m-%d %H:%M:%S') update --self"
+fi
 # One-way trust, kept by itself: a key here that only served as a way back goes (lib/pair/trust.sh says which)
 [ "$mode" != update ] || bash "$plugin/lib/pair/trust.sh" || true
 
@@ -42,6 +68,10 @@ if [ -e "$plugin/.git" ]; then
   (( behind )) || { echo "agent-bridge $mine is up to date with $up."; exit 0; }
   [ -z "$(git -C "$plugin" status --porcelain --untracked-files=no)" ] || die "$plugin has changes of its own: nothing updated (commit or stash them, then agent-bridge update)"
   (( ahead == 0 )) || die "branch $br has $ahead commit(s) $up doesn't: nothing updated (merge or rebase it yourself)"
+  if [ -s "$pinned" ]; then
+    git -C "$plugin" fetch -q --tags 2>/dev/null || true
+    verified_release "$plugin" '@{u}' || die "the newest commit on $up isn't a signed release (no tag on it that release-signers verifies): nothing updated"
+  fi
   git -C "$plugin" merge -q --ff-only '@{u}' || die "the fast-forward from $up failed: nothing updated"
   echo "Updated: agent-bridge $mine -> $(ver_of "$plugin") ($behind commit(s) from $up). Claude Code sessions open now load it after /reload-plugins."
   exit 0
@@ -104,6 +134,12 @@ if [ "$mode" = check ]; then
   exit 0
 fi
 if [ -n "$latest" ] && ! ver_lt "$mine" "$latest"; then echo "agent-bridge $mine is up to date ($id)."; exit 0; fi
+# Only a release: the marketplace's clone must sit on a commit a signed tag points at
+if [ -s "$pinned" ]; then
+  [ -n "$loc" ] && git -C "$loc" rev-parse -q --verify HEAD > /dev/null 2>&1 || die "the $mkt marketplace isn't a git clone here, so its release can't be verified: nothing updated"
+  git -C "$loc" fetch -q --tags 2>/dev/null || true
+  verified_release "$loc" HEAD || die "the $mkt marketplace's newest commit isn't a signed release (no tag on it that release-signers verifies): nothing updated"
+fi
 # No -y: a marketplace-declared install command is shown to a person and confirmed, never accepted for them
 out="$(claude plugin update "$id" --scope "$scope" 2>&1)" || die "claude plugin update $id failed: $(grep -v '^$' <<< "$out" | tail -1)"
 new="$(claude plugin list --json 2>/dev/null | "$jq" -r --arg i "$id" --arg s "$scope" '[.[] | select(.id == $i)] | (map(select(.scope == $s)) + .)[0].installPath // empty')"

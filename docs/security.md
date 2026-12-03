@@ -124,6 +124,15 @@ the installer's any-address firewall rule off.
 
 ## Messages: checked before anything reads them
 
+**Messages are signed (0.9).** The machine that sends a message signs it with the key it uses for the machine it
+sends to (`ssh-keygen -Y sign`). The receiving client checks the signature against `allowed_signers` (each peer's key,
+written at pairing) before it uses the message. A peer whose key is on record can't be impersonated by another one:
+a message it didn't sign goes to `quarantine/`, and counts for the circuit breaker.
+
+**Only signed releases are installed.** `agent-bridge update`, and the daily self-update, install a commit only when a
+tag on it is signed by a key in `.claude-plugin/release-signers`, read from the copy installed now. A compromised
+mirror or marketplace can't push code that way, and a peer can never start an update.
+
 **A peer can't flood or poison the mailbox.** Messages from one peer are taken at most 60 a minute (`"inbox":
 {"max_per_minute": N}` in this user's own config); beyond that they wait in its outbox for the next exchange. A peer
 that delivers 5 messages this machine rejects within 10 minutes is paused for 10 minutes: nothing is taken from it,

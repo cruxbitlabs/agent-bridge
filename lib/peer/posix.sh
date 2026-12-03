@@ -731,15 +731,17 @@ op_exchange() {
   if [ -z "${AB_MACHINE:-}" ] && ! { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; }; then echo NOREPO; return 0; fi
   ab_init
   ab_live
-  local id b64 out="$mail/outbox/$pfx" f b n=0 paused=""
+  local id b64 sig out="$mail/outbox/$pfx" f b n=0 paused="" key
   ab_paused "$pfx" && paused=1
-  while IFS="$(printf '\t')" read -r id b64; do
+  while IFS="$(printf '\t')" read -r id b64 sig; do
     case $id in ''|*[!A-Za-z0-9-]*) continue ;; esac
     n=$((n + 1))
     [ -z "$paused" ] || continue   # (not taken, not acknowledged: it comes again once the pause is over)
     if [ -e "$mail/rejected/$id.json" ]; then echo "REJECTED $id it was rejected before (see rejected.log there)"
     elif [ ! -e "$mail/inbox/$id.json" ] && [ ! -e "$mail/archive/$id.json" ]; then
       ab_unb64 "$b64" > "$mail/inbox/.tmp-$id-$$" || : > "$mail/inbox/.tmp-$id-$$"   # (not base64: an empty file, rejected)
+      # (its signature, kept next to it: this machine's own client checks it before it uses the message)
+      case $sig in ''|*[!A-Za-z0-9+/=]*) ;; *) mkdir -p "$mail/sigs" && ab_unb64 "$sig" > "$mail/sigs/$id.sig" ;; esac
       ab_accept "$mail/inbox/.tmp-$id-$$" "$id"
       rm -f "$mail/inbox/.tmp-$id-$$"
     fi
@@ -748,7 +750,12 @@ op_exchange() {
 $(ab_unb64 "${AB_INCOMING:-}")
 EOF
   (( n > 0 )) || ab_hold "$out"
-  for f in "$out"/*.json; do b="${f##*/}"; echo "MSG ${b%.json} $(base64 < "$f" | tr -d '\n')"; done
+  # Each message with this machine's signature (made with the key it uses for the asking machine), when it has one
+  key="$HOME/.ssh/agent_bridge_${pfx}_ed25519"; [ -f "$key" ] || key=""
+  for f in "$out"/*.json; do
+    b="${f##*/}"
+    echo "MSG ${b%.json} $(base64 < "$f" | tr -d '\n')$( [ -z "$key" ] || printf ' %s' "$(ssh-keygen -Y sign -q -f "$key" -n agent-bridge < "$f" 2>/dev/null | base64 | tr -d '\n')")"
+  done
 }
 # A long poll: when the asking machine brought nothing (the caller checks that) and nothing waits for it here, hold
 # the answer up to AB_WAIT seconds (45 at most) until a message for it lands in <outbox> (every writer renames a whole

@@ -68,6 +68,32 @@ next. The aim is that the next change starts from the same reasoning instead of 
   for a peer refuses anything else.
 - **Messages-only pairing works with a Windows machine** too.
 
+## What 0.9 changed (the security release)
+
+- **Messages are signed.**
+  - **Signing:** whichever machine sends a message signs it as it goes (`ssh-keygen -Y sign`, namespace
+    `agent-bridge`), with the key it already uses for the machine it sends to. The signature travels next to the
+    message and is kept as `sigs/<id>.sig`.
+  - **Checking:** this machine's own client checks the signature before it uses the message, against
+    `allowed_signers` next to `peers.json`. Pairing writes the peer's key there, and `unpair` removes it. For
+    machines paired before, the key is taken from `authorized_keys` before the one-way-trust tidy can remove it.
+  - **What fails:** a peer whose key is on record must sign. A message it didn't sign, or signed with another key,
+    goes to `quarantine/`, is shown by `watch` as a rejected line, and counts for the circuit breaker.
+  - **Unsigned peers:** a peer with no key on record is read as unsigned, and `read`'s header says so.
+- **Releases are signed, and only a release is installed.** `tools/release.sh` tags a release with git's own SSH
+  signing, using a release key made once on the machine releases come from; its public half is
+  `.claude-plugin/release-signers`. `agent-bridge update` installs a commit only when a tag on it verifies against
+  that file, read from the copy installed now, so a release can't vouch for itself. This holds both for a git clone
+  and for a marketplace's clone.
+- **Each machine keeps itself up to date.** At a session's start, in the background and at most once a day,
+  `update --self` installs a newer signed release for a plugin from a marketplace (a git clone, a developer's copy,
+  is left to its developer). It writes to `update.log` in the state folder. A peer can never start an update.
+  Claude Code's own auto-update doesn't go through this check, so with this one there is no need to turn that on.
+- **An MCP server comes with the plugin** (`.mcp.json`): four tools. `send_message`, `read_inbox`, `submit_task`
+  and `task_status` each run the CLI once, and nothing is kept between calls. There is no tool that runs a command.
+- **Pairing binds the tier.** What each side lets the other do (full, messages, or nothing) is in the commitment and
+  the code (`agent-bridge-pair/2`). If the two sides don't agree on it, the owners see two different codes.
+
 ## Considered, and decided
 
 | Idea | Decision |
@@ -81,6 +107,9 @@ next. The aim is that the next change starts from the same reasoning instead of 
 | An MCP tool server | Yes, as a stateless shim in 0.9: four tools (send a message, read the inbox, submit a task, a task's status) and no run-command tool. It runs inside Claude Code, which is already there, and it calls the CLI once per request. |
 | UUIDv7 message ids | No. Ids are already unique and time-ordered (`<time>-<machine>-<random>`), and every machine drops a repeat by id. A new format would add churn for nothing. |
 | A 256 KB cap per message | No. Attachments are already capped at 256 KB in all; a message (text, data and attachments together) stays capped at 1 MB. |
+| Keys that expire after 90 days and rotate every 30 | Folded into 1.0's owner certificate authority. Rotating raw keys means editing `authorized_keys` on both sides on a schedule, where one failed step locks a machine out, and on Windows an administrator's key file needs elevation. Short-lived certificates renew by themselves and need neither. Expiry without rotation would only lock machines out. |
+| A non-admin bridge user on Windows, now | After the first round of real-machine tests. It changes which account runs a peer's builds, and whether that account can use the owner's toolchains (PATH, SDKs) has to be seen on the machine first. |
+| A 2-minute pairing window | No. Each code is bound to this attempt's nonces and dies at the first wrong entry, so the window's length doesn't add safety, and on Windows the owner's confirmation can include a UAC prompt. |
 
 ## Task states and A2A
 
@@ -99,15 +128,8 @@ agent-bridge's task states map onto A2A v1.0's, several onto one, and A2A has st
 
 ## Next
 
-- **0.9, the security release.**
-  - **Signed messages:** made with `ssh-keygen -Y sign` using the machine key already there, and verified against an
-    `allowed_signers` file written at pairing. Unsigned or bad messages go to `quarantine/`.
-  - **Keys that expire and rotate:** silently, over the existing link.
-  - **Signed releases:** git's own SSH signing, verified by `update` before it replaces any files.
-  - **A non-admin bridge user on Windows:** the one elevation prompt, once, on that machine.
-  - **The MCP shim.**
-  - **Pairing that binds its version and tier,** in a window that closes after 2 minutes.
-  - **Self-update:** each machine updates itself, at most once a day.
+- **After the first real-machine tests:** a non-admin bridge user on Windows, made with the one elevation prompt,
+  once, on that machine.
 - **0.10, safe jobs.**
   - **Allowlisted operations,** pinned by hash.
   - **A sandbox with the OS's own tools:** `sandbox-exec` on macOS, `unshare` on Linux, the bridge user on Windows.

@@ -108,6 +108,8 @@ if [ "$what" = install-cli ]; then
     auto)   # from the plugin's session hook: quiet, and never in the owner's way
       # (one-way trust, kept by itself: a key here that only served as a way back goes; lib/pair/trust.sh, logged)
       bash "$(cd "$(dirname "${BASH_SOURCE[0]}")/../pair" && pwd)/trust.sh" --quiet > /dev/null 2>&1 || true
+      # (each machine keeps itself up to date: a signed release at most once a day, in the background; update.sh --self)
+      ( nohup bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/update.sh" --self < /dev/null > /dev/null 2>&1 & ) || true
       [ ! -e "$no_cli" ] || exit 0
       [ ! -e "$wrapper" ] || [ -L "$wrapper" ] || is_ours "$wrapper" || exit 0
       cli_install > /dev/null 2>&1 || true ;;

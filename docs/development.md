@@ -132,5 +132,8 @@ output for the same log. To teach them a new tool:
 
 The version is in three places, which must agree (the tests check it): `.claude-plugin/plugin.json` (`version`, what Claude Code compares
 to offer an update), `AB_VERSION` in `bin/agent-bridge`, and `$AbVersion` in `bin/agent-bridge.ps1` (what
-`agent-bridge version` prints). Bump all three in one commit, run `tests/smoke.sh`, and push: the marketplace serves
-the repository's default branch.
+`agent-bridge version` prints). Bump all three in one commit, run `tests/smoke.sh`, then `tools/release.sh`: it checks
+that the three agree and the tree is clean, and tags the commit `v<version>`, signed with the release key
+(`~/.ssh/agent_bridge_release_ed25519` on the machine releases come from; its public half is
+`.claude-plugin/release-signers`). Push with `git push --follow-tags`: the marketplace serves the repository's default
+branch, and `agent-bridge update` installs only a commit a verified release tag points at, so push the tag with it.

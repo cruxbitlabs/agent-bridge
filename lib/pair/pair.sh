@@ -70,7 +70,7 @@ fi
 
 PT=_agent-bridge-pair._tcp   # pairing announcements (only while pairing)
 AT=_agent-bridge._tcp        # presence (advertise)
-PROTO=agent-bridge-pair/1
+PROTO=agent-bridge-pair/2   # (2: the tier each side grants is in the commitment and the code)
 user_cfg="${AGENT_BRIDGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/peers.json}"
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/agent-bridge"
 ssh_dir="${AGENT_BRIDGE_SSH_DIR:-$HOME/.ssh}"
@@ -157,7 +157,9 @@ write_atomic() { local t="$1.tmp-$$"; cat > "$t" && chmod "${2:-600}" "$t" && mv
 write_json() { local t="$1.tmp-$$"; cat > "$t"; if "$jq" -e 'type == "object"' "$t" >/dev/null 2>&1; then chmod "${2:-600}" "$t" && mv -f "$t" "$1"; else rm -f "$t"; die "couldn't update $1 (nothing changed there)"; fi; }
 
 # The fields one side announces, in a fixed order: the commitment covers them, and the code covers both sides'
-side_str() { printf 'name=%s;os=%s;user=%s;host=%s;ip=%s;hk=%s;ck=%s;n=%s' "$@"; }
+# tr: what that side lets the other do (full, messages, or none: it lets nobody in), so a pairing whose two sides
+# don't agree on it shows two different codes
+side_str() { printf 'name=%s;os=%s;user=%s;host=%s;ip=%s;hk=%s;ck=%s;tr=%s;n=%s' "$@"; }
 commit_of() { printf '%s commit %s' "$PROTO" "$1" | sha256; }
 code_of() { # <side a> <side b>: the 6-digit code (sides in name order, so both machines compute the same)
   local a=$1 b=$2 h
@@ -326,6 +328,13 @@ do_limit() {
 }
 ak_rm() { local f t; f="$(ak_file)"; [ -f "$f" ] || return 0; t=" $(ak_tag "$1")"; awk -v t="$t" 'substr($0, length($0) - length(t) + 1) != t' "$f" | write_atomic "$f" 600; }
 
+# The peer's key as a signer of its messages (allowed_signers next to peers.json: "<peer> namespaces=... <key>"),
+# written at pairing whichever way the link goes, and gone at unpair
+signers_file() { printf '%s/allowed_signers' "$(dirname "$user_cfg")"; }
+signer_set() { # <peer> <its client key> (empty: remove)
+  local f t; f="$(signers_file)"; mkdir -p "$(dirname "$f")"; t="$f.tmp-$$"
+  { [ ! -f "$f" ] || awk -v p="$1" '$1 != p' "$f"; [ -z "${2:-}" ] || printf '%s namespaces="agent-bridge" ssh-ed25519 %s\n' "$1" "$2"; } > "$t" && chmod 600 "$t" && mv -f "$t" "$f" || rm -f "$t"
+}
 cfg_set_peer() { # <peer> <os> <host> <ips> <unused> <allowed_from or "">
   mkdir -p "$(dirname "$user_cfg")"
   [ ! -f "$user_cfg" ] || CFG="$(cat "$user_cfg")"   # what's there now (another command may have changed it meanwhile)
@@ -896,9 +905,10 @@ pair_run() {
   if [ ! -f "$kf" ]; then ssh-keygen -q -t ed25519 -N '' -C "agent-bridge $self to $peer" -f "$kf" || fail "ssh-keygen failed"; NEW_KEY="$kf"; fi
   local ck; ck="$(awk '{ print $2 }' "$kf.pub")"; valid_key "$ck" || fail "$kf.pub isn't an ssh-ed25519 key"
   local nonce; nonce="$(rand_hex 16)"
-  local mine; mine="$(side_str "$self" "$my_os" "$my_user" "$my_host" "$ips" "$hk" "$ck" "$nonce")"
+  local tier=full; [ -z "$MESSAGES_ONLY" ] || tier=messages; [ "$hk" != - ] || tier=none
+  local mine; mine="$(side_str "$self" "$my_os" "$my_user" "$my_host" "$ips" "$hk" "$ck" "$tier" "$nonce")"
   local my_c; my_c="$(commit_of "$mine")"
-  PUBS+=("$(ds_publish "${self}_c" "$PT" 22 v=1 "name=$self" "to=$peer" "os=$my_os" "user=$my_user" "host=$my_host" "ip=$ips" "hk=$hk" "ck=$ck" "c=$my_c" ${my_ab:+"ab=$my_ab"} ${fl:+"fl=$fl"})")
+  PUBS+=("$(ds_publish "${self}_c" "$PT" 22 v=1 "name=$self" "to=$peer" "os=$my_os" "user=$my_user" "host=$my_host" "ip=$ips" "hk=$hk" "ck=$ck" "tr=$tier" "c=$my_c" ${my_ab:+"ab=$my_ab"} ${fl:+"fl=$fl"})")
   [ -n "${PUBS[${#PUBS[@]}-1]}" ] || fail "couldn't announce this machine on the LAN (the line above says why)"
 
   local pc_line p_os p_user p_host p_ip p_hk p_ck p_c
@@ -909,7 +919,7 @@ pair_run() {
     sleep 1
   done
   p_os="$(ds_get "$pc_line" os)"; p_user="$(ds_get "$pc_line" user)"; p_host="$(ds_get "$pc_line" host)"; p_ip="$(ds_get "$pc_line" ip)"
-  p_hk="$(ds_get "$pc_line" hk)"; p_ck="$(ds_get "$pc_line" ck)"; p_c="$(ds_get "$pc_line" c)"
+  p_hk="$(ds_get "$pc_line" hk)"; p_ck="$(ds_get "$pc_line" ck)"; p_c="$(ds_get "$pc_line" c)"; p_tr="$(ds_get "$pc_line" tr)"
   case $p_os in macos|linux|windows) ;; *) fail "$peer's announcement has no usable os" ;; esac
   [[ $p_user =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail "$peer's announcement has no usable user"
   [[ $p_host =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] || fail "$peer's announcement has no usable host name"
@@ -935,7 +945,8 @@ pair_run() {
   done
   p_n="$(ds_get "$pr_line" n)"
   [[ $p_n =~ ^[0-9a-f]{32}$ ]] || fail "$peer's reveal has no usable nonce"
-  local theirs; theirs="$(side_str "$peer" "$p_os" "$p_user" "$p_host" "$p_ip" "$p_hk" "$p_ck" "$p_n")"
+  case $p_tr in full|messages|none) ;; *) fail "$peer announces no tier (it runs an agent-bridge before 0.9, whose pairing differs: agent-bridge update there)" ;; esac
+  local theirs; theirs="$(side_str "$peer" "$p_os" "$p_user" "$p_host" "$p_ip" "$p_hk" "$p_ck" "$p_tr" "$p_n")"
   [ "$(commit_of "$theirs")" = "$p_c" ] || fail "$peer's reveal doesn't match its commitment: something on the network is interfering. Nothing was written"
 
   # 4. The fleet key, when both hold the same one: each proves it with an HMAC over both sides; then no code is needed
@@ -1026,6 +1037,7 @@ pair_run() {
   st applying "peer=$peer"
   APPLIED=1
   local sshd_line=""
+  valid_key "$p_ck" && signer_set "$peer" "$p_ck"   # (its messages are signed with that key)
   if [ "$p_hk" != - ]; then
     kh_set "$peer" "$p_hk"; sc_set "$peer" "$p_user" "$p_host"
     cfg_set_peer "$peer" "$p_os" "$p_host" "$p_ip" "$( [ "$hk" != - ] && echo "bridge-$self")" "$ips"
@@ -1089,7 +1101,7 @@ do_unpair() {
     printf 'Remove them? [y/N] ' > /dev/tty; local ans; read -r ans < /dev/tty
     case $ans in y|Y|yes) ;; *) echo "Nothing removed."; exit 0 ;; esac
   fi
-  kh_rm "$p"; sc_rm "$p"; ak_rm "$p"; cfg_rm_peer "$p"
+  kh_rm "$p"; sc_rm "$p"; ak_rm "$p"; cfg_rm_peer "$p"; signer_set "$p" ""
   rm -f "$(key_file "$p")" "$(key_file "$p").pub" "$cache_dir/$p.addr"
   echo "Unpaired $p here. Run 'agent-bridge unpair $self' on $p too."
 }

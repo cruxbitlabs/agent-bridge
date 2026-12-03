@@ -133,6 +133,8 @@ if ($what -eq 'install-cli') {
         'auto' {   # from the plugin's session hook: quiet, and never in the owner's way
             # (one-way trust, kept by itself: a key here that only served as a way back goes; lib/pair/trust.ps1, logged)
             try { & (Join-Path $Plugin 'lib/pair/trust.ps1') --quiet *> $null } catch { }
+            # (each machine keeps itself up to date: a signed release at most once a day, in the background; update.ps1 --self)
+            try { Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Plugin 'lib/integrate/update.ps1'), '--self') -WindowStyle Hidden | Out-Null } catch { }
             if (Test-Path -LiteralPath $NoCli) { exit 0 }
             if ((Test-Path -LiteralPath $Wrapper) -and -not (Get-Item -LiteralPath $Wrapper -Force).LinkType -and -not (Test-Ours $Wrapper) -and -not ($OnWindows -and [IO.File]::ReadAllText($Wrapper).Contains('agent-bridge.ps1'))) { exit 0 }
             try { [void](Install-Cli *>&1) } catch { }

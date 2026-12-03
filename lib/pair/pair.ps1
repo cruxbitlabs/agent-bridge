@@ -38,7 +38,7 @@ function Get-VerHint([string]$Peer, [string]$V) {
 }
 $Mdns = Join-Path $Root 'lib/discovery/mdns.ps1'
 $Pwsh = (Get-Process -Id $PID).Path
-$PT = '_agent-bridge-pair._tcp'; $AT = '_agent-bridge._tcp'; $Proto = 'agent-bridge-pair/1'
+$PT = '_agent-bridge-pair._tcp'; $AT = '_agent-bridge._tcp'; $Proto = 'agent-bridge-pair/2'   # (2: the tier each side grants is in the commitment and the code)
 . (Join-Path $PSScriptRoot 'ssh.ps1')
 $SshExe = Get-SshTool 'ssh'; $KeygenExe = Get-SshTool 'ssh-keygen'
 
@@ -203,7 +203,9 @@ function Write-Atomic([string]$Path, [string]$Text) {
 }
 function Read-Lines([string]$Path) { if (Test-Path -LiteralPath $Path) { @([IO.File]::ReadAllLines($Path)) } else { @() } }
 function Save-Backup([string]$Path) { if ((Test-Path -LiteralPath $Path) -and (Get-Item -LiteralPath $Path).Length -gt 0 -and -not (Test-Path -LiteralPath "$Path.agent-bridge.bak")) { Copy-Item -LiteralPath $Path "$Path.agent-bridge.bak" } }
-function Get-SideStr($n, $os, $u, $h, $ip, $hk, $ck, $nonce) { "name=$n;os=$os;user=$u;host=$h;ip=$ip;hk=$hk;ck=$ck;n=$nonce" }
+# tr: what that side lets the other do (full, messages, or none: it lets nobody in), so a pairing whose two sides
+# don't agree on it shows two different codes
+function Get-SideStr($n, $os, $u, $h, $ip, $hk, $ck, $tr, $nonce) { "name=$n;os=$os;user=$u;host=$h;ip=$ip;hk=$hk;ck=$ck;tr=$tr;n=$nonce" }
 function Get-Commit([string]$Side) { Get-Sha256 "$Proto commit $Side" }
 function Get-Code([string]$A, [string]$B) {
     if ([string]::CompareOrdinal($B, $A) -lt 0) { $t = $A; $A = $B; $B = $t }
@@ -323,6 +325,15 @@ function Set-Config([string]$p, [string]$os, [string]$h, [string]$ips, [string]$
     if ($af) { $x.allowed_from = @($af -split ',' | Where-Object { $_ }) }
     $c.peers[$p] = $x
     Write-Atomic $UserCfg ($c | ConvertTo-Json -Depth 20)
+}
+# The peer's key as a signer of its messages (allowed_signers next to peers.json: "<peer> namespaces=... <key>"),
+# written at pairing whichever way the link goes, and gone at unpair
+function Set-Signer([string]$p, [string]$ck) {
+    $f = Join-Path (Split-Path -Parent $UserCfg) 'allowed_signers'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $f) | Out-Null
+    $keep = @(if (Test-Path -LiteralPath $f) { [IO.File]::ReadAllLines($f) | Where-Object { $_ -and ($_ -split '\s+', 2)[0] -cne $p } })
+    if ($ck) { $keep += "$p namespaces=`"agent-bridge`" ssh-ed25519 $ck" }
+    Write-Atomic $f ((($keep -join "`n") + $(if ($keep.Count) { "`n" })))
 }
 function Remove-Config([string]$p) {
     if (-not (Test-Path -LiteralPath $UserCfg)) { return }
@@ -942,9 +953,10 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     $ck = ((Get-Content -LiteralPath "$kf.pub" -TotalCount 1) -split ' ')[1]
     if (-not (Test-Key $ck)) { Stop-Failed "$kf.pub isn't an ssh-ed25519 key" }
     $nonce = Get-RandHex 16
-    $mine = Get-SideStr $Self $MyOs $MyUser $MyHost $ips $hk $ck $nonce
+    $tier = if ($hk -eq '-') { 'none' } elseif ($script:MessagesOnly) { 'messages' } else { 'full' }
+    $mine = Get-SideStr $Self $MyOs $MyUser $MyHost $ips $hk $ck $tier $nonce
     $myC = Get-Commit $mine
-    $script:Pubs += Start-Publish "${Self}_c" $PT (@('v=1', "name=$Self", "to=$peer", "os=$MyOs", "user=$MyUser", "host=$MyHost", "ip=$ips", "hk=$hk", "ck=$ck", "c=$myC") + @(if ($MyAb) { "ab=$MyAb" }) + @(if ($fl) { "fl=$fl" })) $life
+    $script:Pubs += Start-Publish "${Self}_c" $PT (@('v=1', "name=$Self", "to=$peer", "os=$MyOs", "user=$MyUser", "host=$MyHost", "ip=$ips", "hk=$hk", "ck=$ck", "tr=$tier", "c=$myC") + @(if ($MyAb) { "ab=$MyAb" }) + @(if ($fl) { "fl=$fl" })) $life
 
     while ($true) {
         Assert-NotCancelled; if ([DateTime]::UtcNow -gt $deadline) { Stop-Failed "$peer didn't get as far as committing" }
@@ -974,7 +986,8 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     }
     $pN = [string]$pr.Txt.n
     if ($pN -cnotmatch '^[0-9a-f]{32}$') { Stop-Failed "$peer's reveal has no usable nonce" }
-    $theirs = Get-SideStr $peer $t.os $t.user $t.host $t.ip $t.hk $t.ck $pN
+    if ([string]$t.tr -cnotin 'full', 'messages', 'none') { Stop-Failed "$peer announces no tier (it runs an agent-bridge before 0.9, whose pairing differs: agent-bridge update there)" }
+    $theirs = Get-SideStr $peer $t.os $t.user $t.host $t.ip $t.hk $t.ck ([string]$t.tr) $pN
     if ((Get-Commit $theirs) -ne $pC) { Stop-Failed "$peer's reveal doesn't match its commitment: something on the network is interfering. Nothing was written" }
 
     # The fleet key, when both hold the same one: each proves it with an HMAC over both sides; then no code is needed
@@ -1048,6 +1061,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     Set-State 'applying' @("peer=$peer")
     $script:Applied = $true
     $sshdLine = ''
+    if ([string]$t.ck -cmatch '\AAAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]{40,80}=*\z') { Set-Signer $peer ([string]$t.ck) }   # (its messages are signed with that key)
     if ($t.hk -ne '-') {
         Set-Pin $peer $t.hk; Set-ScBlock $peer $t.user $t.host
         Set-Config $peer $t.os $t.host $t.ip $(if ($hk -ne '-') { "bridge-$Self" } else { '' }) $ips
@@ -1106,7 +1120,7 @@ function Invoke-Unpair([string[]]$A) {
         if (-not (Test-Tty)) { Stop-Usage 'add --yes to remove them (the owner''s decision)' }
         if ((Read-Host 'Remove them? [y/N]') -notin 'y', 'Y', 'yes') { Out-Line 'Nothing removed.'; return }
     }
-    Remove-Pin $p; Remove-ScBlock $p; Remove-Config $p
+    Remove-Pin $p; Remove-ScBlock $p; Remove-Config $p; Set-Signer $p ''
     $left = Revoke-Peer $p
     Remove-Item -LiteralPath (Get-KeyFile $p), "$(Get-KeyFile $p).pub", (Join-Path $CacheDir "$p.addr") -ErrorAction SilentlyContinue
     foreach ($f in $left) { Out-Line "Couldn't edit $f`: remove the line ending in '$(Get-AkTag $p)' there." }

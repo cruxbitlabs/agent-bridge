@@ -12,8 +12,8 @@
 $ErrorActionPreference = 'Stop'
 $Plugin = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 function Stop-Usage([string]$m) { [Console]::Error.WriteLine("agent-bridge: $m"); exit 2 }
-$mode = 'update'
-foreach ($a in $args) { switch ($a) { '--check' { $mode = 'check' } '--auto' { $mode = 'auto' } default { Stop-Usage 'update [--check | --auto]' } } }
+$mode = 'update'; $selfRun = $false
+foreach ($a in $args) { switch ($a) { '--check' { $mode = 'check' } '--auto' { $mode = 'auto' } '--self' { $mode = 'self' } '--self-run' { $mode = 'update'; $selfRun = $true } default { Stop-Usage 'update [--check | --auto]' } } }
 
 function Get-Ver([string]$root) {
     try { $j = Get-Content -LiteralPath (Join-Path $root '.claude-plugin/plugin.json') -Raw | ConvertFrom-Json; if ("$($j.version)" -match '^\d+(\.\d+){1,3}$') { [string]$j.version } } catch { $null }
@@ -21,6 +21,31 @@ function Get-Ver([string]$root) {
 function Test-Older([string]$a, [string]$b) { $a -and $b -and ([version]$a -lt [version]$b) }
 function Get-Real([string]$p) { try { (Get-Item -LiteralPath $p -ErrorAction Stop).FullName.TrimEnd('\', '/') } catch { $null } }
 $mine = Get-Ver $Plugin
+# Only a release is installed: a commit that a tag signed by a key in this copy's .claude-plugin/release-signers points
+# at (git's own SSH signing), read from the copy installed now so a release can't vouch for itself (update.sh's header)
+$Pinned = Join-Path $Plugin '.claude-plugin/release-signers'
+$HasPinned = (Test-Path -LiteralPath $Pinned) -and (Get-Item -LiteralPath $Pinned).Length -gt 0
+function Test-Release([string]$Dir, [string]$Rev) {
+    foreach ($t in @(git -C $Dir tag --points-at $Rev 'v*' 2>$null)) {
+        git -C $Dir -c "gpg.ssh.allowedSignersFile=$Pinned" verify-tag $t *> $null
+        if ($LASTEXITCODE -eq 0) { return $true }
+    }
+    $false
+}
+if ($mode -eq 'self') {
+    # (at most once a day, and never in the way: a quiet run whose output goes to the state folder's update.log)
+    $st = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }
+    [void](New-Item -ItemType Directory -Force $st)
+    if ((Test-Path -LiteralPath (Join-Path $Plugin '.git')) -or -not $HasPinned) { exit 0 }
+    $stamp = Join-Path $st 'update-checked'
+    $last = try { [long]([IO.File]::ReadAllLines($stamp)[0]) } catch { 0 }
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $last -lt 86400) { exit 0 }
+    [IO.File]::WriteAllText($stamp, "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n")
+    $log = Join-Path $st 'update.log'
+    & pwsh -NoProfile -File $PSCommandPath --self-run *>> $log
+    exit 0
+}
+if ($selfRun) { "--- $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') update --self" }
 # One-way trust, kept by itself: a key here that only served as a way back goes (lib/pair/trust.ps1 says which)
 if ($mode -eq 'update') { try { & (Join-Path $Plugin 'lib/pair/trust.ps1') } catch { } }
 
@@ -41,6 +66,10 @@ if (Test-Path -LiteralPath (Join-Path $Plugin '.git')) {
     if (-not $behind) { "agent-bridge $mine is up to date with $up."; exit 0 }
     if (git -C $Plugin status --porcelain --untracked-files=no) { Stop-Usage "$Plugin has changes of its own: nothing updated (commit or stash them, then agent-bridge update)" }
     if ($ahead) { Stop-Usage "branch $br has $ahead commit(s) $up doesn't: nothing updated (merge or rebase it yourself)" }
+    if ($HasPinned) {
+        git -C $Plugin fetch -q --tags 2>$null
+        if (-not (Test-Release $Plugin '@{u}')) { Stop-Usage "the newest commit on $up isn't a signed release (no tag on it that release-signers verifies): nothing updated" }
+    }
     git -C $Plugin merge -q --ff-only '@{u}'; if ($LASTEXITCODE) { Stop-Usage "the fast-forward from $up failed: nothing updated" }
     "Updated: agent-bridge $mine -> $(Get-Ver $Plugin) ($behind commit(s) from $up). Claude Code sessions open now load it after /reload-plugins."
     exit 0
@@ -92,6 +121,12 @@ if ($mode -eq 'check') {
     exit 0
 }
 if ($latest -and -not (Test-Older $mine $latest)) { "agent-bridge $mine is up to date ($id)."; exit 0 }
+# Only a release: the marketplace's clone must sit on a commit a signed tag points at
+if ($HasPinned) {
+    if (-not $loc -or -not (Test-Path -LiteralPath (Join-Path $loc '.git'))) { Stop-Usage "the $mkt marketplace isn't a git clone here, so its release can't be verified: nothing updated" }
+    git -C $loc fetch -q --tags 2>$null
+    if (-not (Test-Release $loc 'HEAD')) { Stop-Usage "the $mkt marketplace's newest commit isn't a signed release (no tag on it that release-signers verifies): nothing updated" }
+}
 # No -y: a marketplace-declared install command is shown to a person and confirmed, never accepted for them
 $out = @(claude plugin update $id --scope $scope 2>&1)
 if ($LASTEXITCODE) { Stop-Usage "claude plugin update $id failed: $(@($out | Where-Object { "$_".Trim() }) | Select-Object -Last 1)" }

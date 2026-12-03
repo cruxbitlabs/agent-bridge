@@ -191,6 +191,10 @@ By default everything a paired machine's agents send arrives. In your own config
 - `max_per_minute` (60 when not set): beyond that many from one peer within a minute, the rest wait in its outbox
   and come with the next exchange, so two agents answering each other can't run away. Nothing waits for you.
 
+Messages are signed (0.9): each is signed by the machine that sends it, and checked here before it is used. A message
+from a peer whose key is on record that isn't signed by it goes to `quarantine/` in the mailbox, and `watch` shows a
+`rejected ... reason="quarantined: ..."` line. `read` says in its header whether a message's signature was verified.
+
 Two more limits apply by themselves. A peer that delivers 5 messages this machine rejects within 10 minutes is
 paused for 10 minutes (nothing is taken from it; it resumes by itself, and `watch` says so once). A message sent
 with `--expires <minutes>` is dropped unread once that time is over. `read` shows a message from another machine

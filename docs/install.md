@@ -105,6 +105,8 @@ Nothing touches the network or another machine until you pair. From the moment i
   of each prompt. `"activity": {"level": "off"}` in `~/.config/agent-bridge/peers.json` turns them off. One more
   hook runs at a session's start, before its first answer: it gives the session one line when unread messages from
   other machines wait in the project's mailbox (their count, never their text).
+- **An MCP server** (`.mcp.json`): four tools for the session's agent: `send_message`, `read_inbox`, `submit_task`,
+  `task_status`. Each runs the CLI once; none runs a command.
 - **A monitor** (`monitors/monitors.json`) runs `agent-bridge watch --new --quiet` in each session, which delivers
   [messages and task events](messages-and-tasks.md) from other machines into the session as they arrive. Outside a
   git repository, with no peers, or with `"watch": {"auto": false}`, it stays silent.
@@ -124,6 +126,13 @@ Three ways, on each machine:
   over SSH. For a git clone of agent-bridge it fast-forwards the branch from its upstream instead, and only when the
   clone has no changes of its own.
 - From `/plugin` in Claude Code.
+- **By itself, from 0.9.** At a session's start, in the background and at most once a day, a plugin installed from a
+  marketplace updates itself to a newer *signed* release (`update --self`; its log is `update.log` in the state
+  folder). A git clone, a developer's copy, is left to its developer.
+
+Only a release is installed: `agent-bridge update` (and the daily `--self`) installs a commit only when a tag on it is
+signed by a key in `.claude-plugin/release-signers`, read from the copy installed now. Claude Code's own auto-update
+doesn't make that check.
 
 Sessions open during an update load the new version after `/reload-plugins` (or in their next session).
 

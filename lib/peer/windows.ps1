@@ -719,7 +719,7 @@ function Op-Exchange {
     Get-LiveLines
     $brought = 0; $paused = Test-AbPaused $Pfx
     foreach ($line in ((Get-Unb64 $AB_INCOMING) -split "`n")) {
-        $parts = $line.Trim() -split "`t", 2
+        $parts = $line.Trim() -split "`t", 3
         if ($parts[0] -notmatch '^[A-Za-z0-9-]+$') { continue }
         $brought++
         if ($paused) { continue }   # (not taken, not acknowledged: it comes again once the pause is over)
@@ -728,6 +728,8 @@ function Op-Exchange {
         elseif (-not (Test-Path -LiteralPath $dst) -and -not (Test-Path -LiteralPath "$Mail/archive/$id.json")) {
             $t = "$Mail/inbox/.tmp-$id-$PID"
             try { [IO.File]::WriteAllBytes($t, [Convert]::FromBase64String($b)) } catch { [IO.File]::WriteAllText($t, '') }   # (not base64: an empty file, rejected)
+            # (its signature, kept next to it: this machine's own client checks it before it uses the message)
+            if ($parts.Count -eq 3 -and $parts[2] -match '^[A-Za-z0-9+/=]+$') { try { [void](New-Item -ItemType Directory -Force "$Mail/sigs"); [IO.File]::WriteAllBytes("$Mail/sigs/$id.sig", [Convert]::FromBase64String($parts[2])) } catch { } }
             $why = Test-Msg $t $id $Pfx $AB_PEER
             # The first one wins: a move that never replaces a file that is there
             if ($why -eq 'ok') { try { [IO.File]::Move($t, $dst, $false) } catch { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue } }
@@ -736,8 +738,21 @@ function Op-Exchange {
         "ACK $id"
     }
     if (-not $brought) { Wait-Outbox "$Mail/outbox/$Pfx" }
+    # Each message with this machine's signature (made with the key it uses for the asking machine), when it has one
+    $key = Join-Path (Join-Path $HOME '.ssh') "agent_bridge_${Pfx}_ed25519"
+    $kg = if (Test-Path -LiteralPath $key) { (Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source } else { $null }
     foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/outbox/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
-        "MSG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+        $sig = ''
+        if ($kg) {
+            try {
+                $psi = [Diagnostics.ProcessStartInfo]::new($kg); foreach ($a in '-Y', 'sign', '-q', '-f', $key, '-n', 'agent-bridge') { $psi.ArgumentList.Add($a) }
+                $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+                $pr = [Diagnostics.Process]::Start($psi); $rd = $pr.StandardOutput.ReadToEndAsync()
+                $in = [IO.File]::OpenRead($f.FullName); try { $in.CopyTo($pr.StandardInput.BaseStream) } finally { $in.Close() }; $pr.StandardInput.Close()
+                if ($pr.WaitForExit(15000) -and $pr.ExitCode -eq 0) { $sig = ' ' + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($rd.GetAwaiter().GetResult())) }
+            } catch { }
+        }
+        "MSG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) + $sig
     }
 }
 # What the client took goes to sent/; what it wouldn't take (AB_REFUSED) goes to refused/, with a line in refused.log
