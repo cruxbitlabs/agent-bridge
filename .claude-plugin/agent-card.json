@@ -22,6 +22,9 @@
     { "id": "project-log", "name": "Project log", "description": "A log shared by every machine with the project: what agents decided or found, written once (agent-bridge log).", "tags": ["coordination", "memory"] },
     { "id": "digest", "name": "Digest", "description": "What needs someone, one line each: urgent mail, tasks blocked or waiting, paused threads, sessions waiting for their owner (agent-bridge digest).", "tags": ["coordination"] },
     { "id": "idle-notice", "name": "Idle notices", "description": "One notice back when an agent session on a paired machine next goes idle or ends (agent-bridge notify-idle).", "tags": ["messaging", "coordination"] },
+    { "id": "pool", "name": "Task pool", "description": "A task offered to every paired machine (optionally only those with given capabilities, or to a role): the first claim gets it, and an assignee that goes quiet for its lease gives it back (agent-bridge task new --pool, task claim).", "tags": ["tasks", "coordination"] },
+    { "id": "role", "name": "Roles", "description": "Messages and tasks addressed to <machine>/@<role>: every session started with AGENT_BRIDGE_ROLE=<role> there.", "tags": ["messaging"] },
+    { "id": "capabilities", "name": "Capabilities", "description": "Which toolchains a paired machine has (cargo, go, node, dotnet, docker, python, xcode, nvidia, metal), reported by that machine on request, for pick --has and pool --needs.", "tags": ["machines"] },
     { "id": "task", "name": "Tasks", "description": "A task for an agent on a paired machine, with its lifecycle (created, accepted, started, blocked, done, failed, cancelled, declined).", "tags": ["tasks"] },
     { "id": "job", "name": "Jobs", "description": "Sync a branch as a git bundle and run a build or test on a paired machine, in a sandbox on the safe tier.", "tags": ["build", "test"] }
   ],

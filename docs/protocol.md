@@ -214,14 +214,19 @@ agent-bridge's task states map onto A2A v1.0's, several onto one, and A2A has st
 
 | agent-bridge | A2A v1.0 |
 |---|---|
-| created | SUBMITTED |
-| accepted, started | WORKING |
+| created, waiting (`--after`, not sent yet), open (a pool task) | SUBMITTED |
+| accepted, assigned (a pool task), started | WORKING |
 | blocked | INPUT_REQUIRED |
 | done | COMPLETED |
 | failed | FAILED |
 | cancelled | CANCELED |
 | declined | REJECTED |
 | (none) | AUTH_REQUIRED, UNSPECIFIED |
+
+A pool task's `claimed` changes no state (it stays SUBMITTED until `assigned`), and `reopened` takes it back to
+SUBMITTED. The Agent Card lists what a machine *can* do as skills; what each machine *has* (its capabilities: `pick
+--has`) and which sessions hold a role (`@<role>`) change from hour to hour, so they are asked of the peer, not
+written in the card.
 
 ## The message, on the wire
 
