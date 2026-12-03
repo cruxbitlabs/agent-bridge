@@ -141,7 +141,7 @@
 set -eo pipefail
 shopt -s nullglob
 
-AB_VERSION=0.6.2
+AB_VERSION=0.6.3
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
 plugin="$(cd "$(dirname "$src")/.." && pwd -P)"   # the plugin's real folder (not install-cli's link to it, which can move)

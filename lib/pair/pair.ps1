@@ -76,6 +76,29 @@ function Test-Tty { -not [Console]::IsInputRedirected -and -not $env:PAIR_BG }
 $Disc = if ($env:AGENT_BRIDGE_DISCOVERY) { $env:AGENT_BRIDGE_DISCOVERY } else { 'pwsh' }
 if ($Disc -ne 'pwsh' -and -not $Disc.StartsWith('dir:') -and $Disc -ne 'off') { Stop-Usage "AGENT_BRIDGE_DISCOVERY is pwsh, off or dir:<path> here (has '$Disc')" }
 function Test-Txt([string]$t) { $t -cmatch '^[a-z]{1,8}=[A-Za-z0-9+/=.,:_@-]{0,240}$' }
+# A background child that redirects a stream. On Windows, Start-Process then creates it with every inheritable handle
+# of this process, this process's own stdout and stderr among them: a caller reading those (an agent running
+# `pair --bg`, whose output is a pipe) would wait for the child to end, for a pairing worker the whole pairing. They're
+# made not inheritable for the moment of the launch (they're the only inheritable handles a pwsh process has: .NET
+# opens its own files not inheritable), so the child holds only the streams it was given.
+function Start-Detached([hashtable]$Sp) {
+    if (-not $IsWindows) { return Start-Process @Sp }
+    if (-not ('AgentBridge.StdHandles' -as [type])) {
+        Add-Type -Namespace AgentBridge -Name StdHandles -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
+[DllImport("kernel32.dll")] public static extern bool GetHandleInformation(IntPtr h, out uint flags);
+[DllImport("kernel32.dll")] public static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
+'@
+    }
+    $T = [AgentBridge.StdHandles]; $off = @()
+    foreach ($n in -11, -12) {   # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+        $h = $T::GetStdHandle($n); [uint32]$f = 0
+        if ($h -ne [IntPtr]::Zero -and $h -ne [IntPtr]::new(-1) -and $T::GetHandleInformation($h, [ref]$f) -and ($f -band 1)) {
+            if ($T::SetHandleInformation($h, 1, 0)) { $off += $h }   # HANDLE_FLAG_INHERIT
+        }
+    }
+    try { Start-Process @Sp } finally { foreach ($h in $off) { [void]$T::SetHandleInformation($h, 1, 1) } }
+}
 # Start-Process joins its arguments with spaces: quote the ones that hold spaces or quotes (paths under "C:\Users\Jane Doe")
 function ConvertTo-ArgList([string[]]$A) { @($A | ForEach-Object { if ($_ -eq '' -or $_ -match '[\s"]') { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $_ } }) }
 function Start-Publish([string]$Inst, [string]$Type, [string[]]$Txt, [int]$Seconds = 0) {
@@ -105,7 +128,7 @@ function Start-Watch([string]$Type, [string]$Raw) {
     [IO.File]::WriteAllText($Raw, '')
     $sp = @{ FilePath = $Pwsh; ArgumentList = (ConvertTo-ArgList @('-NoProfile', '-NonInteractive', '-File', $Mdns, '-Browse', '-Type', $Type, '-Parent', "$PID")); PassThru = $true; RedirectStandardOutput = $Raw }
     if ($IsWindows) { $sp.WindowStyle = 'Hidden' }
-    @{ Proc = (Start-Process @sp); Raw = $Raw }
+    @{ Proc = (Start-Detached $sp); Raw = $Raw }
 }
 function Stop-Watch($w) { if ($w -and $w.Proc) { try { $w.Proc.Kill() } catch { } } }
 # Records seen so far: the latest of each instance, as @{ Inst; Host; Port; Txt = @{k = v} }; malformed ones dropped
@@ -779,7 +802,7 @@ function Invoke-Pair([string[]]$A) {
         $env:PAIR_BG = '1'
         $sp = @{ FilePath = $Pwsh; ArgumentList = (ConvertTo-ArgList $wa); PassThru = $true; RedirectStandardOutput = (Join-Path $StateDir 'log'); RedirectStandardError = (Join-Path $StateDir 'log.err') }
         if ($IsWindows) { $sp.WindowStyle = 'Hidden' }
-        $proc = Start-Process @sp
+        $proc = Start-Detached $sp
         Remove-Item Env:PAIR_BG
         [IO.File]::WriteAllText((Join-Path $StateDir 'pid'), "$($proc.Id)")
         $bgWait = if ($env:PAIR_BG_WAIT -match '^\d+$') { [int]$env:PAIR_BG_WAIT } else { 60 }

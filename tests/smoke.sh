@@ -86,6 +86,8 @@ check "frontmatter values with ': ' are quoted" sh -c "! awk 'FNR == 1 { fm = 1;
 check "slash commands name the peer with --peer, after the command" sh -c "! grep -n '\$ARGUMENTS [a-z]' '$root'/commands/*.md"
 check "enable-ssh-windows.ps1 refuses Windows PowerShell 5.1 (#Requires 7.4)" grep -qx '#Requires -Version 7.4' "$root/setup/enable-ssh-windows.ps1"
 check "enable-ssh-windows.ps1 turns the installer's any-address rule off before sshd first starts" awk '/Disable-NetFirewallRule/ && !d { d = NR } /^Start-Sshd/ && !t { t = NR } END { exit !(d && t && d < t) }' "$root/setup/enable-ssh-windows.ps1"
+# Windows: a background child that redirects a stream would inherit the caller's stdout (an agent's pipe never closes)
+check "pair.ps1 starts the pairing worker and the mDNS browser with Start-Detached" sh -c "[ \"\$(grep -cF 'Start-Detached \$sp' '$root/lib/pair/pair.ps1')\" = 2 ]"
 check "help: pair --confirm takes no code (bash)" sh -c "! '$AB' help | grep -q 'confirm <code>'"
 [ -z "$have_pwsh" ] || check "help: pair --confirm takes no code (PowerShell)" sh -c "! pwsh -NoProfile -File '$root/bin/agent-bridge.ps1' help | grep -q 'confirm <code>'"
 if command -v claude >/dev/null 2>&1; then check "claude plugin validate" claude plugin validate "$root"; fi
