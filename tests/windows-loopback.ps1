@@ -57,10 +57,11 @@ try {
     # 1. The launchers: bin/agent-bridge from Git Bash (what Claude Code's hooks run, with a Windows path), and the .cmd
     $bash = @(Get-Command bash -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object Source | Where-Object { $_ -notmatch '\\(System32|WindowsApps)\\' })[0]
     $ver = (AB version) -join ''
+    # (alpha's config: every section below uses it, with Git Bash here or not)
+    [IO.File]::WriteAllText("$d\a.json", '{"self":"alpha","peers":{"beta":{"ssh":"lb-full","os":"windows","repo":"' + "$dd/peer" + '"}}}')
+    $env:AGENT_BRIDGE_CONFIG = "$d\a.json"
     if ($bash) {
         $o = & $bash -c "`"$root\bin/agent-bridge`" version" 2>&1; Test-Out 'bin/agent-bridge from Git Bash, the plugin given as a Windows path (as hooks.json gets it)' $ver $o
-        [IO.File]::WriteAllText("$d\a.json", '{"self":"alpha","peers":{"beta":{"ssh":"lb-full","os":"windows","repo":"' + "$dd/peer" + '"}}}')
-        $env:AGENT_BRIDGE_CONFIG = "$d\a.json"
         $o = '{"session_id":"lb-1","cwd":"' + $dd + '","prompt":"caf' + [char]0xe9 + ' ' + [char]0x4e2d + '"}' | & $bash -c "`"$root\bin/agent-bridge`" hook prompt --agent claude" 2>&1
         $sf = "$d\a-local\agent-bridge\activity\sessions\claude-lb-1.json"
         $got = if (Test-Path -LiteralPath $sf) { ([IO.File]::ReadAllText($sf) | ConvertFrom-Json).prompt } else { '(no session file)' }
