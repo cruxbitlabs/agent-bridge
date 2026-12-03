@@ -1612,11 +1612,22 @@ run_flow() { # <label> <client a: sh|ps>
   if [ "$2" = ps ]; then C=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else C=("$AB"); fi
   git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/here" 2>/dev/null
   ( cd "$D/here" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main ); git clone -q -b main "$D/o.git" "$D/peer" 2>/dev/null
-  printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/peer"}}}' "$os" "$D" > "$D/a.json"
-  mkdir -p "$D/data/agent-bridge/current/.claude-plugin" "$D/state" "$D/bin" "$D/home"
+  printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s","repo":"%s/peer","shell":"/bin/bash"}}}' "$os" "$D" > "$D/a.json"
+  mkdir -p "$D/data/agent-bridge/current/.claude-plugin" "$D/state" "$D/bin" "$D/home" "$D/shadow"
   printf '{\n  "version": "%s"\n}\n' "$v_plugin" > "$D/data/agent-bridge/current/.claude-plugin/plugin.json"
   printf '#!/bin/sh\ncat > agent-did.txt\necho "stand-in agent: done"\n' > "$D/bin/claude"; chmod +x "$D/bin/claude"
-  printf 'export PATH="%s/bin:$PATH"\n' "$D" > "$D/home/.bash_profile"
+  # The peer's PATH set outright, never the login shell's: a folder that holds a real claude or codex (Homebrew's, on a Mac)
+  # is replaced by links to the rest of it, so a test can never start the owner's own agent CLI
+  local pd pp="" sh_in="" f b
+  local IFS=:; for pd in $PATH; do
+    [ -n "$pd" ] && [ -d "$pd" ] || continue
+    if [ -e "$pd/claude" ] || [ -e "$pd/codex" ]; then
+      for f in "$pd"/*; do b="${f##*/}"; case $b in (claude|codex) ;; (*) [ -e "$D/shadow/$b" ] || ln -s "$f" "$D/shadow/$b" 2>/dev/null ;; esac; done
+      [ -n "$sh_in" ] || { pp="$pp:$D/shadow"; sh_in=1; }
+    else pp="$pp:$pd"; fi
+  done; unset IFS
+  printf 'export PATH="%s/bin%s"\n' "$D" "$pp" > "$D/home/.bash_profile"; cp "$D/home/.bash_profile" "$D/home/.profile"
+  if PATH="$D/bin$pp" command -v codex > /dev/null || [ "$(PATH="$D/bin$pp" command -v claude)" != "$D/bin/claude" ]; then bad "$L: a real agent CLI is still on the test peer's PATH: not running this flow"; return; fi
   A() { ( cd "$D/here" && export HOME="$D/home" SHELL=/bin/bash XDG_DATA_HOME="$D/data" XDG_STATE_HOME="$D/state" AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead && "${C[@]}" "$@" < /dev/null ) 2>&1; }
   ha="$D/here/.git/agent-bridge-mail"
   A beta exchange > /dev/null
