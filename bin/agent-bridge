@@ -871,7 +871,7 @@ loop_guard() { # <file> <id>: 0 when it is shown; 1 when it is a repeat or its t
   IFS=$'\t' read -r kind from th < <("$jq" -r '[.kind, (.from | split("/")[0]), ((.thread // .id) | tostring | gsub("[^A-Za-z0-9-]"; "-") | .[0:128])] | @tsv' "$1" 2>/dev/null) || return 0
   case $kind in note|request|reply|status|done) ;; *) return 0 ;; esac
   now=$(date +%s); mkdir -p "$mail/chains"
-  key="$("$jq" -j '.from, "|", .to, "|", .kind, "|", .body' "$1" 2>/dev/null | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | cut -c1-64)"
+  key="$("$jq" -j '.from, "|", .to, "|", .kind, "|", .body' "$1" 2>/dev/null | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256 2>/dev/null; fi; } | cut -c1-64)"
   if [ -n "$key" ]; then
     r="$mail/chains/.recent"
     if [ -f "$r" ] && awk -v k="$key" -v i="$2" -v t=$(( now - 600 )) '$1 >= t && $2 == k && $3 != i { f = 1 } END { exit !f }' "$r"; then
@@ -1174,7 +1174,7 @@ show_msg() {
 }
 # The next sequence number for messages from this machine to the chosen peer (gaps show a lost message)
 next_seq() { local f="$mail/seq/$peer" n=0; mkdir -p "$mail/seq"; [ -s "$f" ] && n="$(head -c 32 "$f" | head -1)"; is_num "$n" || n=0; n=$(( 10#$n + 1 )); echo "$n" > "$f"; echo "$n"; }
-sha256_of() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 < "$1" | cut -d' ' -f1; else sha256sum < "$1" | cut -d' ' -f1; fi; }
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1" | cut -d' ' -f1; else shasum -a 256 < "$1" 2>/dev/null | cut -d' ' -f1; fi; }   # (sha256sum first: on Debian shasum is perl, which warns into the output when the locale is missing)
 # Attachments (--attach, 256 KB in all) and data (--data, a JSON object, 64 KB at most) as JSON, checked once
 # (the attachments go through a file: a Linux command line holds at most 128 KB per argument)
 MSG_ATT_FILE=""; MSG_DATA_OPT='null'
@@ -1331,7 +1331,7 @@ EX_MORE=""
 # (lib/peer/posix.sh's ab_sync answers: the keys, digests and lines are the same there.) What the peer lacks goes to it
 # with its author's event signature; what this machine lacks comes the same way, and is folded only when that
 # signature checks out against its author's key on record here, never on the word of the machine it came through.
-sha16() { if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c1-16; }
+sha16() { if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a 256 2>/dev/null; fi | cut -c1-16; }
 ev_ids() { awk '{ if (match($0, /"id": *"[A-Za-z0-9-]+"/)) { s = substr($0, RSTART, RLENGTH); sub(/^"id": *"/, "", s); sub(/"$/, "", s); print s } }' "$@" 2>/dev/null; }
 sync_keys() { # <machine>: "<key> <ids...>" for each log shared with it
   local f k ids
@@ -1902,7 +1902,7 @@ MON_EVENT_JQ='def s: if . == null then "" else tostring end;
 history_file="$cache_dir/history.jsonl"
 job_key() { # what a job runs: its presets ("test", "lint+test"), else a hash of its commands
   if (( ${#opt_presets[@]} )); then local IFS=+; printf '%s' "${opt_presets[*]}"
-  else printf 'cmd-%s' "$(printf '%s' "$1" | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-8)"; fi
+  else printf 'cmd-%s' "$(printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256 2>/dev/null; } | cut -c1-8)"; fi
 }
 job_key_file() { printf '%s/jobs/%s/%s-%s.key' "$cache_dir" "$project" "$1" "$2"; }
 history_add() { # <id> <peer> <key> <duration_s> <exit> [<peak cpu>]
@@ -2343,7 +2343,7 @@ do_pick() {
 
 now_ms() {
   if [ -n "${EPOCHREALTIME:-}" ]; then local t="${EPOCHREALTIME/[.,]/}"; echo $(( ${t:0:13} ))   # bash 5
-  elif command -v perl >/dev/null 2>&1; then perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'
+  elif command -v perl >/dev/null 2>&1; then perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000' 2>/dev/null
   else echo $(( $(date +%s) * 1000 )); fi
 }
 # What a peer can build with (its own probe, E1): asked only over a full link (a safe link's serve answers for its
