@@ -1417,8 +1417,8 @@ chan_flow() { # <label> <client a (the session's side): sh|ps> <client b: sh|ps>
   chan "$D/a.json" 16 > "$D/out" &
   sleep 7; m1="$(B alpha msg any --request "through the channel" | grep -E '^[0-9]{8}T[0-9]{6}-' | head -1)"
   wait
-  check "$L: the channel says what it is (claude/channel, one way)" jq -e -s 'any(.[]; .id == 1 and (.result.capabilities.experimental | has("claude/channel")) and (.result.capabilities | has("tools") | not))' "$D/out"
-  check "$L: nothing in it can be called" jq -e -s 'any(.[]; .id == 2 and .error.code == -32601)' "$D/out"
+  check "$L: the channel says what it is (claude/channel, two-way since 0.12: tools too, no permission relay)" jq -e -s 'any(.[]; .id == 1 and (.result.capabilities.experimental | has("claude/channel") and (has("claude/channel/permission") | not)) and (.result.capabilities | has("tools")))' "$D/out"
+  check "$L: its tools answer messages and none runs a command" jq -e -s 'any(.[]; .id == 2 and (.result.tools | map(.name) | index("reply") != null and all(.[]; test("run|exec|job|sync|release") | not)))' "$D/out"
   if jq -e -s --arg id "$m1" 'any(.[]; .method == "notifications/claude/channel" and (.params.content | startswith("msg id=" + $id)) and .params.meta.event == "msg" and .params.meta.id == $id)' "$D/out" > /dev/null 2>&1; then
     ok "$L: a message that arrives is pushed as a channel event, as watch prints it"
   else bad "$L: no channel event for $m1"; sed 's/^/      /' "$D/out" | cut -c1-200 | tail -5; fi
@@ -1507,12 +1507,13 @@ coord_flow() { # <label> <client a: sh|ps>
   expect_rc "$L: with 0.12.0 there, notify-idle goes" 0 A beta notify-idle someone
   # The session-start line: the urgent message, and log entries newer than this branch's session last read the log
   br="$(git -C "$D/here" symbolic-ref --short HEAD)"
-  hm() { ( cd "$D/here" && printf '{"cwd":"%s"}' "$D/here" | XDG_STATE_HOME="$D/state" AGENT_BRIDGE_CONFIG="$D/a.json" "${C[@]}" hook mail --agent claude ) 2>&1; }
-  touch -t 202001010000 "$ha/log/.seen-$br"
+  # (the session is named as the client names it: AGENT_BRIDGE_SESSION here, else the branch)
+  hm() { ( cd "$D/here" && printf '{"cwd":"%s"}' "$D/here" | XDG_STATE_HOME="$D/state" AGENT_BRIDGE_CONFIG="$D/a.json" AGENT_BRIDGE_SESSION=lead "${C[@]}" hook mail --agent claude ) 2>&1; }
+  touch -t 202001010000 "$ha/log/.seen-lead"
   x="$(hm)"
   expect_out "$L: the session-start line says one is urgent" "1 urgent" echo "$x"
   expect_out "$L: and that the project log has new entries" "new entr" echo "$x"
-  touch -t 202001010000 "$ha"/log/*.json; touch "$ha/log/.seen-$br"
+  touch -t 202001010000 "$ha"/log/*.json; touch "$ha/log/.seen-lead"
   x="$(hm)"; case $x in *"new entr"*) bad "$L: log entries announced after the session read them: $x" ;; *) ok "$L: and not once they are read" ;; esac
 }
 coord_flow coord-bash sh

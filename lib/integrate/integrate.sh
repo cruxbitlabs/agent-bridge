@@ -196,7 +196,7 @@ if [ "$mode" = uninstall ]; then
 fi
 
 # 1. On PATH (install-cli: the wrapper, and the link to the plugin's current folder)
-cli_install; on_path_note
+cli_install   # (and ~/.local/bin on PATH: cli_install's cli_path)
 # 2. The skill, through that link
 if [ "$(readlink "$sd/agent-bridge" 2>/dev/null)" != "$cur/skills/agent-bridge" ]; then
   [ ! -e "$sd/agent-bridge" ] || [ -L "$sd/agent-bridge" ] || die "$sd/agent-bridge exists and isn't a link: move it away first"
