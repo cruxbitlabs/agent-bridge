@@ -70,6 +70,9 @@
     monitor [<peer>] [--once] [--json] [--events] [--interval S]   every machine at once: machines, agent sessions,
                                               who is connected where, jobs, the latest events (works outside a repo)
     install-cli [--dry-run|--uninstall|--status]   put agent-bridge on your PATH, kept on the plugin's current folder
+    setup [--yes] | setup --status | setup --forget <cli>   for each agent CLI here (Claude Code, Codex, Gemini CLI,
+                                              Grok Build, Antigravity), ask once whether to wire agent-bridge in
+    uninstall [--yes] [--dry-run] [--purge]   take back what setup, install-cli and install.ps1 put in place
     link id | listen | status                 the off-LAN path through ab-link, experimental (docs/protocol.md)
     update [--check | --auto]                 this machine's agent-bridge, up to date from its marketplace (Claude
                                               Code's commands) or its git clone; --check only says; --auto says whether
@@ -189,6 +192,7 @@ if ($Command -eq 'is-job') {
 }
 if ($Command -in 'integrate', 'install-cli') { & "$Plugin/lib/integrate/integrate.ps1" @args; exit $LASTEXITCODE }   # PATH, other agent CLIs
 if ($Command -eq 'update') { $ua = @($args | Select-Object -Skip 1); & "$Plugin/lib/integrate/update.ps1" @ua; exit $LASTEXITCODE }   # this machine's agent-bridge, up to date
+if ($Command -in 'setup', 'uninstall') { & "$Plugin/lib/integrate/setup.ps1" @args; exit $LASTEXITCODE }   # the agent CLIs here, wired in or taken back
 if ($Command -eq 'link') { $la = @($args | Select-Object -Skip 1); & "$Plugin/lib/link/link.ps1" @la; exit $LASTEXITCODE }   # the off-LAN path (experimental)
 if ($Command -eq 'hook') { $hookArgs = @($args | Select-Object -Skip 1); & "$Plugin/lib/activity/hook.ps1" @hookArgs; exit 0 }   # an agent CLI's hook: into the activity journal
 # (what sshd runs for a machine paired messages-only: this machine's own code, never a script that machine sent)

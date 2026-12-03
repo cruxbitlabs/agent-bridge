@@ -2001,7 +2001,9 @@ for c in sh ${have_pwsh:+ps}; do
   expect_out "install-cli ($c): agent-bridge runs from any folder" "$abv" ic sh -c 'cd / && agent-bridge version'
   check "install-cli ($c): again, nothing to do" test -z "$(ic "${IC[@]}" install-cli | grep -E '^(write|link) ')"
   # A plugin update moves its folder: the next Claude Code session's hook (from the new folder) points the link there
-  V2="$T/cli-$c-v2/plugin"; mkdir -p "$V2"; cp -R "$root/bin" "$root/lib" "$root/skills" "$root/commands" "$root/setup" "$V2/"; V2="$(cd "$V2" && pwd -P)"
+  # (a newer version, as an update is: the link leaves a git clone only for a newer copy, lib/activity/hook.sh)
+  V2="$T/cli-$c-v2/plugin"; mkdir -p "$V2"; cp -R "$root/bin" "$root/lib" "$root/skills" "$root/commands" "$root/setup" "$root/.claude-plugin" "$V2/"; V2="$(cd "$V2" && pwd -P)"
+  sed -i.bak 's/"version": *"\([0-9]*\)\.\([0-9]*\)\.[0-9]*"/"version": "\1.\2.999"/' "$V2/.claude-plugin/plugin.json" && rm -f "$V2/.claude-plugin/plugin.json.bak"
   if [ "$c" = ps ]; then echo '{}' | ic pwsh -NoProfile -File "$V2/bin/agent-bridge.ps1" hook session-start --agent claude; else echo '{}' | ic "$V2/bin/agent-bridge" hook session-start --agent claude; fi
   check "install-cli ($c): a session from the moved plugin points the link at it" test "$(readlink "$cur")" = "$V2"
   expect_out "install-cli ($c): and the command follows it" "plugin: $V2" ic sh -c "cd '$T/here' && agent-bridge config"
@@ -2028,6 +2030,29 @@ for c in sh ${have_pwsh:+ps}; do
   A="$T/auto-$c-foreign"; mkdir -p "$A/.local/bin"; echo mine > "$A/.local/bin/agent-bridge"; hk "$A"
   check "auto ($c): a file that isn't agent-bridge's stays as it is" test "$(cat "$A/.local/bin/agent-bridge")" = mine -a ! -e "$A/.local/share/agent-bridge/current" -a ! -e "$A/.zprofile"
 done
+
+# setup and uninstall (lib/integrate/setup.sh): stand-in CLIs that only log, a temp HOME, and AGENT_BRIDGE_SETUP_PATH so
+# that nothing on this machine's PATH (or a login shell's) is found or run
+SU="$T/setup"; mkdir -p "$SU/home" "$SU/bin"
+for b in claude codex agy; do printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n' "$b" "$SU" > "$SU/bin/$b"; chmod +x "$SU/bin/$b"; done
+su_() { env -u AGENT_BRIDGE_CLI HOME="$SU/home" XDG_CONFIG_HOME= XDG_DATA_HOME= XDG_STATE_HOME= CLAUDE_CONFIG_DIR="$SU/home/.claude" \
+  AGENT_BRIDGE_CONFIG= AGENT_BRIDGE_SETUP_PATH="$SU/bin" AGENT_BRIDGE_SETUP_INPUT=- "$@"; }
+SJ="$SU/home/.config/agent-bridge/setup.json"
+expect_out "setup: asks about each CLI found (Claude Code first)" "Install the agent-bridge plugin in Claude Code" su_ sh -c "printf 'y\nn\nn\n' | '$AB' setup"
+check "setup: a yes for Claude Code adds the marketplace and installs the plugin" sh -c "grep -qx 'claude plugin marketplace add cruxbitlabs/agent-bridge' '$SU/calls' && grep -qx 'claude plugin install agent-bridge@cruxbitlabs' '$SU/calls'"
+check "setup: the answers are kept, only for what was found" test "$(jq -c . "$SJ")" = '{"claude":"yes","codex":"no","antigravity":"no"}'
+check "setup: a second run asks nothing" sh -c "! { printf 'y\n' | env HOME='$SU/home' XDG_CONFIG_HOME= CLAUDE_CONFIG_DIR='$SU/home/.claude' AGENT_BRIDGE_SETUP_PATH='$SU/bin' AGENT_BRIDGE_SETUP_INPUT=- '$AB' setup 2>&1; } | grep -q 'Y/n'"
+su_ "$AB" setup --forget codex > /dev/null
+expect_out "setup --forget: asks again" "Wire agent-bridge into Codex" su_ sh -c "printf 'y\n' | '$AB' setup"
+check "setup: a yes runs integrate (Codex's skill is linked)" test -L "$SU/home/.agents/skills/agent-bridge"
+expect_out "setup --status: what's found, the answer, what's wired" "answer: yes" su_ sh -c "'$AB' setup --status | grep '^codex .*skill: yes'"
+expect_out "uninstall: says what it takes back" "integrate codex --uninstall" su_ sh -c "printf 'n\n' | '$AB' uninstall"
+check "uninstall: a no removes nothing" test -L "$SU/home/.agents/skills/agent-bridge" -a -f "$SJ"
+su_ "$AB" uninstall --yes > /dev/null 2>&1
+check "uninstall --yes: Codex's wiring and the answers are gone" test ! -e "$SU/home/.agents/skills/agent-bridge" -a ! -e "$SJ"
+mkdir -p "$SU/home/.config/agent-bridge"; echo '{"peers":{"mac":{}}}' > "$SU/home/.config/agent-bridge/peers.json"
+expect_out "uninstall --purge: stops while there are peers (unpair them first)" "agent-bridge unpair mac" su_ sh -c "'$AB' uninstall --purge --yes 2>&1; true"
+check "uninstall --purge: and removed nothing" test -f "$SU/home/.config/agent-bridge/peers.json"
 
 fi
 

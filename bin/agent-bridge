@@ -132,6 +132,9 @@
 #                                             who is connected where, jobs, the latest events (works outside a repo)
 #   install-cli [--dry-run|--uninstall|--status]   put agent-bridge on your shell's PATH (~/.local/bin), kept on the
 #                                             plugin's current folder when Claude Code updates it
+#   setup [--yes] | setup --status | setup --forget <cli>   for each agent CLI here (Claude Code, Codex, Gemini CLI,
+#                                             Grok Build, Antigravity), ask once whether to wire agent-bridge in
+#   uninstall [--yes] [--dry-run] [--purge]   take back what setup, install-cli and install.sh put in place
 #   link id | listen | status                 the off-LAN path through ab-link, experimental (docs/protocol.md)
 #   update [--check | --auto]                 this machine's agent-bridge, up to date from its marketplace (Claude
 #                                             Code's commands) or its git clone; --check only says; --auto says whether
@@ -262,6 +265,7 @@ case "${1:-}" in discover|pair|unpair|advertise|fleet|lookup) rm -rf "$tmpd"; ex
 [ "${1:-}" != serve ] || { shift; rm -rf "$tmpd"; exec bash "$plugin/lib/peer/serve.sh" "$@"; }
 case "${1:-}" in integrate|install-cli) rm -rf "$tmpd"; exec bash "$plugin/lib/integrate/integrate.sh" "$@" ;; esac   # PATH, other agent CLIs
 case "${1:-}" in update) shift; rm -rf "$tmpd"; exec bash "$plugin/lib/integrate/update.sh" "$@" ;; esac   # this machine's agent-bridge, up to date
+case "${1:-}" in setup|uninstall) rm -rf "$tmpd"; exec bash "$plugin/lib/integrate/setup.sh" "$@" ;; esac   # the agent CLIs here, wired in or taken back
 case "${1:-}" in link) shift; rm -rf "$tmpd"; exec bash "$plugin/lib/link/link.sh" "$@" ;; esac   # the off-LAN path (experimental)
 # The plugin's monitor (watch --quiet) runs in every session: without jq there's nothing it can watch, so it stays silent
 case " $* " in *" watch "*) case " $* " in *" --quiet "*) [ -n "$jq" ] && [ -x "$jq" ] || exit 0 ;; esac ;; esac
