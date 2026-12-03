@@ -1375,7 +1375,8 @@ function Start-Poll([string]$n, [int]$Interval, [int]$Throttle) {
     if (-not $P.Repo -and -not $Machine) { $s.NoBox = $true; $s.Down = ''; return $true }
     if ($Machine -and $P.Link) { return $false }   # (a messages-only or safe link carries a project's mail only)
     $out = @(Get-ChildItem -LiteralPath "$Mail/outbox/$n" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
-    if ($hold -and -not $out) {
+    # (a peer that was down: first an exchange that doesn't hold, so its coming back is said at once)
+    if ($hold -and -not $out -and -not $s.Down) {
         Update-PollLock $n
         if ($s.Addr) { $P.CurAddr = $s.Addr }
         $script:ExWait = $script:PollWait; $x = Get-ExchangeVars; $script:ExWait = 0

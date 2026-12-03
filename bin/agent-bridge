@@ -2971,6 +2971,8 @@ case "$cmd" in
       # throttle it never reaches, unless there is no stamp yet)
       if (( poll_wait > 0 )); then
         if poll_lock "$p"; then thr=""; wait=$poll_wait; poll_renew "$p"; else thr=999999999; fi
+        # (a peer that was down: first an exchange that doesn't hold, so its coming back is said at once)
+        [ ! -s "$pf.down" ] || wait=0
       fi
       ( trap - EXIT; tmpd="$pf.d"; rm -rf "$tmpd"; mkdir -p "$tmpd"
         t0=$(date +%s); peer="$p"; LINK_DOWN=""
