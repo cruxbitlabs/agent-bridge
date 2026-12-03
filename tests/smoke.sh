@@ -571,8 +571,8 @@ net_code() { # <net dir>
   local d="$1/_agent-bridge-pair._tcp" i
   for i in $(seq 1 30); do [ -f "$d/alpha_r" ] && [ -f "$d/beta_r" ] && break; sleep 1; done
   g() { tr '\t ' '\n\n' < "$2" | sed -n "s/^$1=//p" | head -1; }
-  sd() { printf 'name=%s;os=%s;user=%s;host=%s;ip=%s;hk=%s;ck=%s;n=%s' "$(g name "$d/$1_c")" "$(g os "$d/$1_c")" "$(g user "$d/$1_c")" "$(g host "$d/$1_c")" \
-    "$(g ip "$d/$1_c")" "$(g hk "$d/$1_c")" "$(g ck "$d/$1_c")" "$(g n "$d/$1_r")"; }
+  sd() { printf 'name=%s;os=%s;user=%s;host=%s;ip=%s;hk=%s;ck=%s;tr=%s;n=%s' "$(g name "$d/$1_c")" "$(g os "$d/$1_c")" "$(g user "$d/$1_c")" "$(g host "$d/$1_c")" \
+    "$(g ip "$d/$1_c")" "$(g hk "$d/$1_c")" "$(g ck "$d/$1_c")" "$(g tr "$d/$1_c")" "$(g n "$d/$1_r")"; }   # (pair/2: each side's tier is in the code)
   AGENT_BRIDGE_SELF=x bash "$root/lib/pair/pair.sh" _crypto code "$(sd alpha)" "$(sd beta)"
 }
 pair_flow() { # <label> <client a> <client b> [wrong]
