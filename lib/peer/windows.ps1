@@ -870,14 +870,13 @@ function Op-Exchange {
     $kg = if (Test-Path -LiteralPath $key) { (Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source } else { $null }
     foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/outbox/$Pfx" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
         $sig = ''
-        if ($kg) {
+        if ($kg) {   # (a copy signed as a file, not through stdin: under an sshd logon, Windows' ssh-keygen never sees the end of a pipe)
+            $c = Join-Path ([IO.Path]::GetTempPath()) "ab-msig-$PID-$($f.Name)"
             try {
-                $psi = [Diagnostics.ProcessStartInfo]::new($kg); $psi.CreateNoWindow = $true; foreach ($a in '-Y', 'sign', '-q', '-f', $key, '-n', 'agent-bridge') { $psi.ArgumentList.Add($a) }
-                $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-                $pr = [Diagnostics.Process]::Start($psi); $rd = $pr.StandardOutput.ReadToEndAsync()
-                $in = [IO.File]::OpenRead($f.FullName); try { $in.CopyTo($pr.StandardInput.BaseStream) } finally { $in.Close() }; $pr.StandardInput.Close()
-                if ($pr.WaitForExit(15000) -and $pr.ExitCode -eq 0) { $sig = ' ' + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($rd.GetAwaiter().GetResult())) }
-            } catch { }
+                [IO.File]::Copy($f.FullName, $c, $true); Remove-Item -LiteralPath "$c.sig" -Force -ErrorAction SilentlyContinue
+                [void](Invoke-AbKeygen @('-Y', 'sign', '-q', '-f', $key, '-n', 'agent-bridge', $c))
+                if ((Test-Path -LiteralPath "$c.sig") -and (Get-Item -LiteralPath "$c.sig").Length) { $sig = ' ' + [Convert]::ToBase64String([IO.File]::ReadAllBytes("$c.sig")) }
+            } catch { } finally { Remove-Item -LiteralPath $c, "$c.sig" -Force -ErrorAction SilentlyContinue }
         }
         "MSG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) + $sig
         # (a task event or log entry: its author's event signature too, made here when this machine wrote it: D2)
@@ -906,8 +905,16 @@ function Invoke-AbKeygen([string[]]$KgArgs, [string]$InFile = '') {   # ssh-keyg
     } catch { }
     $null
 }
+function Protect-KeyFile([string]$Path) {   # this user (and SYSTEM) alone: OpenSSH on Windows won't use a key others can read, and under an ssh logon it then waits for a passphrase
+    if (-not $IsWindows -or -not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        $a = [Security.AccessControl.FileSecurity]::new(); $a.SetAccessRuleProtection($true, $false)
+        foreach ($s in [Security.Principal.WindowsIdentity]::GetCurrent().User, [Security.Principal.SecurityIdentifier]::new('S-1-5-18')) { $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($s, 'FullControl', 'Allow')) }
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($Path), $a)
+    } catch { }
+}
 function Write-AbSignKey {
-    if (-not (Test-Path -LiteralPath "$AbSignKey.pub")) { [void](New-Item -ItemType Directory -Force (Split-Path -Parent $AbSignKey)); [void](Invoke-AbKeygen @('-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge-sign $AB_PEER", '-f', $AbSignKey)) }
+    if (-not (Test-Path -LiteralPath "$AbSignKey.pub")) { [void](New-Item -ItemType Directory -Force (Split-Path -Parent $AbSignKey)); [void](Invoke-AbKeygen @('-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge-sign $AB_PEER", '-f', $AbSignKey)); Protect-KeyFile $AbSignKey }
     if (Test-Path -LiteralPath "$AbSignKey.pub") { $p = ([IO.File]::ReadAllText("$AbSignKey.pub").Trim() -split ' '); "SIGNKEY $AB_PEER $($p[0]) $($p[1])" }
     $sk = [string](Get-Variable AB_SIGNKEY -ValueOnly -ErrorAction SilentlyContinue)
     if ($Pfx -cnotmatch '\A[a-z0-9][a-z0-9-]{0,30}\z' -or $sk -cnotmatch '\Assh-ed25519 (AAAA[A-Za-z0-9+/]{20,100}=*)\z') { return }
@@ -919,8 +926,13 @@ function Write-AbSignKey {
 function New-AbEsig([string]$File, [string]$Sig) {   # when it is a task event or log entry this machine wrote
     $t = try { [IO.File]::ReadAllText($File) } catch { return }
     if ($t -notmatch '"kind": *"(task|log)"' -or $t -notmatch "`"from`": *`"$([regex]::Escape($AB_PEER))/" -or -not (Test-Path -LiteralPath $AbSignKey)) { return }
-    $o = Invoke-AbKeygen @('-Y', 'sign', '-q', '-f', $AbSignKey, '-n', 'agent-bridge-event') $File
-    if ($o) { [void](New-Item -ItemType Directory -Force (Split-Path -Parent $Sig)); [IO.File]::WriteAllText($Sig, $o) }
+    # (a copy signed as a file, not through stdin: under an sshd logon, Windows' ssh-keygen never sees the end of a pipe)
+    $c = Join-Path ([IO.Path]::GetTempPath()) "ab-esig-$PID-$([IO.Path]::GetFileName($File))"
+    try {
+        [IO.File]::Copy($File, $c, $true); Remove-Item -LiteralPath "$c.sig" -Force -ErrorAction SilentlyContinue
+        [void](Invoke-AbKeygen @('-Y', 'sign', '-q', '-f', $AbSignKey, '-n', 'agent-bridge-event', $c))
+        if ((Test-Path -LiteralPath "$c.sig") -and (Get-Item -LiteralPath "$c.sig").Length) { [void](New-Item -ItemType Directory -Force (Split-Path -Parent $Sig)); [IO.File]::Copy("$c.sig", $Sig, $true) }
+    } catch { } finally { Remove-Item -LiteralPath $c, "$c.sig" -Force -ErrorAction SilentlyContinue }
 }
 # --- Replicated logs (D2): the twin of posix.sh's ab_sync (the same keys, digests and lines) ---
 function Get-AbSha16([string[]]$Ids) { $a = [string[]]@($Ids); [Array]::Sort($a, [StringComparer]::Ordinal); $b = [Text.Encoding]::UTF8.GetBytes((@($a) | ForEach-Object { "$_`n" }) -join '');   # (ordinal, as LC_ALL=C sort)

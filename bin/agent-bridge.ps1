@@ -746,13 +746,21 @@ function Invoke-Keygen([string[]]$KgArgs, [string]$InFile) {
 # --- One signing key per machine, for events that travel on (D2, D3): the bash client's sign_pub, learn_signkey,
 # esig_for and esig_ok (read them)
 $SignKey = if ($env:AGENT_BRIDGE_SIGN_KEY) { $env:AGENT_BRIDGE_SIGN_KEY } else { Join-Path (Join-Path $HOME '.ssh') 'agent_bridge_sign_ed25519' }   # (AGENT_BRIDGE_SIGN_KEY: another, for the tests)
+function Protect-KeyFile([string]$Path) {   # this user (and SYSTEM) alone: OpenSSH on Windows won't use a key others can read, and under an ssh logon it then waits for a passphrase
+    if (-not $IsWindows -or -not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        $a = [Security.AccessControl.FileSecurity]::new(); $a.SetAccessRuleProtection($true, $false)
+        foreach ($s in [Security.Principal.WindowsIdentity]::GetCurrent().User, [Security.Principal.SecurityIdentifier]::new('S-1-5-18')) { $a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($s, 'FullControl', 'Allow')) }
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($Path), $a)
+    } catch { }
+}
 function Get-SignPub {
     if (-not (Test-Path -LiteralPath "$SignKey.pub") -and $KeygenExe) {
         try {
             [void](New-Item -ItemType Directory -Force (Split-Path $SignKey))
             $psi = [Diagnostics.ProcessStartInfo]::new($KeygenExe); $psi.CreateNoWindow = $true; foreach ($a in '-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge-sign $Self", '-f', $SignKey) { $psi.ArgumentList.Add($a) }
             $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-            $pr = [Diagnostics.Process]::Start($psi); $pr.StandardInput.Close(); [void]$pr.WaitForExit(15000)
+            $pr = [Diagnostics.Process]::Start($psi); $pr.StandardInput.Close(); [void]$pr.WaitForExit(15000); Protect-KeyFile $SignKey
         } catch { }
     }
     if (Test-Path -LiteralPath "$SignKey.pub") { $f = ([IO.File]::ReadAllText("$SignKey.pub").Trim() -split '\s+'); if ($f.Count -ge 2) { return "$($f[0]) $($f[1])" } }
