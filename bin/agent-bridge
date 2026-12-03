@@ -3114,7 +3114,18 @@ case "$cmd" in
           reassign) [ -n "$opt_to" ] || die "task reassign <task> --to <session>"; [[ $opt_to =~ ^[A-Za-z0-9._-]+$ ]] || die "--to takes a session name on the same machine"
                     st="$(task_state "$t")"; a="$("$jq" -r .assignee <<< "$st")"
                     extra="$("$jq" -cn --arg a "${a%%/*}/$opt_to" '{assignee: $a}')"; ev=reassigned ;;
-          accept) ev=accepted ;; decline) ev=declined ;; start) ev=started ;; block) ev=blocked ;; cancel) ev=cancelled ;; note) ev=note ;; claim) ev=claimed ;;
+          accept) ev=accepted ;; decline) ev=declined ;; start) ev=started ;; block) ev=blocked ;; cancel) ev=cancelled ;; note) ev=note ;;
+          claim) ev=claimed
+                 # (a budget: how many pool tasks this session may hold at once, claimed or given to it; "pool":
+                 # {"max_claims": N} in your own config, 3 by default, 0 for no limit)
+                 mc="$("$jq" -r '.pool.max_claims | numbers | floor' <<< "$CFG" 2>/dev/null)"; is_num "$mc" || mc=3
+                 if (( 10#$mc > 0 )); then
+                   held="$(for f in "$mail"/tasks/*.events; do grep -q '"pool":true' "$f" 2>/dev/null && { task_fold "$f" 2>/dev/null || true; }; done \
+                     | "$jq" -s --arg me "$self/$session" --arg t "$t" '[.[] | select(.pool == true and .id != $t and ((.state == "open" and any(.claims[]?; .from == $me))
+                         or (.assignee == $me and (.state | IN("accepted", "running", "blocked")))))] | length' 2>/dev/null)" || held=0
+                   is_num "$held" || held=0
+                   (( 10#$held < 10#$mc )) || die "this session holds $held pool task(s) already (\"pool\": {\"max_claims\": $mc}): finish one first"
+                 fi ;;
         esac
         [ "$ev" != note ] || [ -n "$text" ] || die 'task note <task> "<text>"'
         if wf="$(waiting_file "$t")"; then   # (not sent yet: the peer doesn't know it, so only this machine's copy changes)

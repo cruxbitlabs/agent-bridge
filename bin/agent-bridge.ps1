@@ -3109,6 +3109,17 @@ try {
                     if (-not $arg) { Stop-Usage "task $sub <task> [`"<text>`"]" }
                     $t = Resolve-Task $arg; $extra = @{}
                     $ev = @{ accept = 'accepted'; decline = 'declined'; start = 'started'; block = 'blocked'; done = 'done'; fail = 'failed'; cancel = 'cancelled'; note = 'note'; progress = 'progress'; reassign = 'reassigned'; claim = 'claimed' }[$sub]
+                    if ($sub -eq 'claim') {   # (a budget: the bash client's max_claims, read it)
+                        $mc = if ($Cfg.pool -is [Collections.IDictionary] -and $Cfg.pool.max_claims -is [ValueType] -and [double]$Cfg.pool.max_claims -ge 0) { [long][Math]::Floor([double]$Cfg.pool.max_claims) } else { 3 }
+                        if ($mc -gt 0) {
+                            $me = "$Self/$Session"
+                            $held = @(foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/tasks" -Filter '*.events' -File -ErrorAction SilentlyContinue)) {
+                                    if ($f.BaseName -ceq $t -or -not ([IO.File]::ReadAllText($f.FullName)).Contains('"pool":true')) { continue }
+                                    $s = Get-TaskState $f.BaseName
+                                    if ($s.pool -and (($s.state -eq 'open' -and @($s.claims | Where-Object { $_.from -ceq $me }).Count) -or ($s.assignee -ceq $me -and $s.state -in 'accepted', 'running', 'blocked'))) { $s } }).Count
+                            if ($held -ge $mc) { Stop-Usage "this session holds $held pool task(s) already (`"pool`": {`"max_claims`": $mc}): finish one first" }
+                        }
+                    }
                     if ($sub -eq 'progress') {
                         if ($text -notmatch '^\d+$' -or [int]$text -gt 100) { Stop-Usage 'task progress <task> <0-100> ["<text>"]' }
                         $extra.pct = [int]$text; $text = if ($Pos.Count -gt 3) { [string]$Pos[3] } else { '' }
