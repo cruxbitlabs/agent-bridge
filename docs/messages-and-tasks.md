@@ -415,7 +415,9 @@ command, with one line saying so. In it: `outbox/<peer>/`,
 other machines waiting for a notice from one here), `deferred/` with `deferred.log` (threads the loop guard paused),
 `repeats/` with `repeats.log` and `chains/` (the loop guard's counts), `log/` (the project log, and each session's
 `.seen-<session>` marker), `waiting/<peer>/` with `waiting.log` (tasks waiting for others to be done) and
-`.ver-<peer>` (the version each peer's last exchange reported). Job logs, bundles in transit
+`.ver-<peer>` (the version each peer's last exchange reported). Once a day, mail filed away or sent more than 30
+days ago is packed one line each into `archive/<YYYYMM>.jsonl` and `sent/<YYYYMM>.jsonl` (its bytes as they were, so
+its signature still checks; `read <id>` still finds it), so the folders don't grow without end. Job logs, bundles in transit
 and build folders are not mail: they stay in `<main checkout>/.claude/agent-bridge/`, which is refused when a
 repository tracks files in it ([Security](security.md#messages-checked-before-anything-reads-them)).
 

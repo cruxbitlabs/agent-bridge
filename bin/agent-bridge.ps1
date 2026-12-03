@@ -1055,7 +1055,43 @@ function Read-Msg([string]$Path) { $t = [IO.File]::ReadAllText($Path); try { $t 
 function Find-Msg([string]$Id) {
     foreach ($d in 'inbox', 'archive', 'sent') { $p = "$Mail/$d/$Id.json"; if (Test-Path -LiteralPath $p) { return $p } }
     $o = @(Get-ChildItem -LiteralPath "$Mail/outbox" -Recurse -Filter "$Id.json" -File -ErrorAction SilentlyContinue); if ($o) { return $o[0].FullName }
+    Get-CompactedMsg $Mail $Id
+}
+# Compaction (D4): the bash client's compacted_msg, compact_box and compact_daily (read them)
+function Get-CompactedMsg([string]$Box, [string]$Id) {
+    if ($Id -cnotmatch '\A[A-Za-z0-9-]{1,128}\z') { return $null }
+    foreach ($f in @(Get-ChildItem -Path "$Box/archive/*.jsonl", "$Box/sent/*.jsonl" -File -ErrorAction SilentlyContinue)) {
+        foreach ($l in [IO.File]::ReadLines($f.FullName)) {
+            if (-not $l.Contains("`"id`":`"$Id`"")) { continue }
+            $m = try { $l | ConvertFrom-Json } catch { $null }
+            if ($m -and [string]$m.id -ceq $Id -and $m.raw) { $p = Join-Path $Tmp "compacted-$Id.json"; [IO.File]::WriteAllBytes($p, [Convert]::FromBase64String([string]$m.raw)); return $p }
+        }
+    }
     $null
+}
+function Invoke-CompactBox([int]$Days) {
+    $lk = "$Mail/.compact.lock"; try { [void](New-Item -ItemType Directory -Path $lk -ErrorAction Stop) } catch { return 0 }
+    $n = 0; $cut = (Get-Date).AddDays(-$Days)
+    try {
+        foreach ($d in 'archive', 'sent') {
+            foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/$d" -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq '.json' -and $_.LastWriteTime -lt $cut })) {
+                $id = $f.BaseName; if ($id -cnotmatch '\A[A-Za-z0-9-]{1,128}\z') { continue }
+                $bytes = try { [IO.File]::ReadAllBytes($f.FullName) } catch { continue }
+                $node = $null; try { $node = [System.Text.Json.Nodes.JsonNode]::Parse([Text.Encoding]::UTF8.GetString($bytes)) } catch { }; if ($null -eq $node) { continue }   # (assigned inside: a JsonObject in a pipeline would be unrolled)
+                $ep = 0L; try { $ep = [long][Math]::Floor([double]$node['created_epoch'].ToString()) } catch { $ep = 0L }
+                $mo = [DateTimeOffset]::FromUnixTimeSeconds($ep).UtcDateTime.ToString('yyyyMM')
+                # (its bytes as they were, so its signature still checks)
+                [IO.File]::AppendAllText("$Mail/$d/$mo.jsonl", "{`"id`":`"$id`",`"raw`":`"$([Convert]::ToBase64String($bytes))`"}`n")
+                Remove-Item -LiteralPath $f.FullName, "$Mail/read/$id", "$Mail/acked/$id", "$Mail/shown/$id" -Force -ErrorAction SilentlyContinue; $n++
+            }
+        }
+        [IO.File]::WriteAllText("$Mail/.compacted", (Get-Date).ToString('yyyyMMdd') + "`n")
+    } finally { Remove-Item -LiteralPath $lk -Recurse -Force -ErrorAction SilentlyContinue }
+    $n
+}
+function Invoke-CompactDaily {
+    $t = if (Test-Path -LiteralPath "$Mail/.compacted") { ([IO.File]::ReadAllText("$Mail/.compacted")).Trim() } else { '' }
+    if ($t -ne (Get-Date).ToString('yyyyMMdd')) { [void](Invoke-CompactBox 30) }
 }
 function Get-InboxFiles { @(Get-ChildItem -LiteralPath "$Mail/inbox" -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object Name -NotLike '.tmp-*') }
 function Test-Read([string]$Id) { Test-Path -LiteralPath "$Mail/read/$Id" }
@@ -1701,6 +1737,7 @@ function Import-Received {
     if (Test-Path -LiteralPath "$Mail/deferred") { Invoke-ReleaseDeferred }
     if (Test-Path -LiteralPath "$Mail/waiting") { Invoke-ReleaseWaiting }
     if (Test-Path -LiteralPath "$Mail/pool") { Invoke-PoolTick }
+    if (-not $Opt.compact) { Invoke-CompactDaily }   # (archive --compact does it itself, and counts it)
 }
 function Import-ReceivedLocked {
     foreach ($f in Get-InboxFiles) {
@@ -2335,7 +2372,7 @@ $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' 
     '--priority' = 'priority'; '--due' = 'due'; '--expires' = 'expires'; '--op' = 'op'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--body-file' = 'bodyfile'; '--prune' = 'prune'; '--out' = 'out'; '--task' = 'task'
     '--exit' = 'exit'; '--parent' = 'parent'; '--after' = 'after'; '--state' = 'state'; '-d' = 'details'; '--details' = 'details'
     '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since'; '--lease' = 'lease'; '--has' = 'has'; '--needs' = 'has'; '--agent-cli' = 'agentcli' }
-$flags = @{ '--pool' = 'pool'; '--run' = 'run'; '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
+$flags = @{ '--compact' = 'compact'; '--pool' = 'pool'; '--run' = 'run'; '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
     '--machine' = 'machine'; '--unread' = 'unread'; '--held' = 'held'; '--release' = 'release'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun'; '--quick' = 'quick'; '--events' = 'events'; '--quiet' = 'quiet' }
 $rc = 0
 try {
@@ -2425,7 +2462,7 @@ try {
     }
     # A message or task that is in the machine's mailbox and not in this project's: the command is about that one
     if (-not $Machine -and $Mail -and $Command -in 'read', 'reply', 'wait-reply', 'archive', 'task') {
-        $boxHas = { param($b, $i) foreach ($x in "inbox/$i.json", "archive/$i.json", "sent/$i.json", "tasks/$i.events", "held/$i.json") { if (Test-Path -LiteralPath "$b/$x") { return $true } }; $false }
+        $boxHas = { param($b, $i) foreach ($x in "inbox/$i.json", "archive/$i.json", "sent/$i.json", "tasks/$i.events", "held/$i.json") { if (Test-Path -LiteralPath "$b/$x") { return $true } }; [bool](Get-CompactedMsg $b $i) }
         $first = @($Pos | Where-Object { $_ -cmatch '\A[0-9]{8}T[0-9]{6}-[A-Za-z0-9-]+\z' }) | Select-Object -First 1
         if ($first -and -not (& $boxHas $Mail $first) -and (& $boxHas $MBox $first)) { Use-MachineBox }
     }
@@ -3195,6 +3232,7 @@ try {
                 }
                 "Pruned $n file(s) older than $([int]$Opt.prune) days from archive/, sent/, rejected/, refused/ and their markers."; break
             }
+            if ($Opt.compact) { "Compacted $(Invoke-CompactBox 30) message(s) filed away or sent more than 30 days ago into archive/ and sent/<YYYYMM>.jsonl (read <id> still finds them)."; break }
             $ids = if ($Pos.Count) { $Pos } else { @(Get-InboxFiles | Where-Object { $Opt.all -or (Test-Read $_.BaseName) } | ForEach-Object BaseName) }
             $n = 0
             foreach ($id in $ids) {

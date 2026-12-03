@@ -1004,7 +1004,40 @@ rand_hex() { od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | grep -E '^
 new_id() { printf '%s-%s-%s' "$(date +%Y%m%dT%H%M%S)" "$self" "$(rand_hex)"; }   # 32 random bits: ids are deduplicated, so a collision would lose one
 check_kind() { case "$1" in note|request|reply|status|done|task|ack|subscribe|log) ;; *) die "a message kind is note, request, reply, status or done: '$1'" ;; esac; }
 find_msg() { local d f; for d in inbox archive sent; do [ -f "$mail/$d/$1.json" ] && { echo "$mail/$d/$1.json"; return 0; }; done
-  for f in "$mail"/outbox/*/"$1.json"; do echo "$f"; return 0; done; return 1; }
+  for f in "$mail"/outbox/*/"$1.json"; do echo "$f"; return 0; done
+  f="$(compacted_msg "$mail" "$1")" && { echo "$f"; return 0; }; return 1; }
+# --- Compaction (D4): mail filed away or sent more than 30 days ago is kept one line each in a file a month
+# (archive/<YYYYMM>.jsonl, sent/<YYYYMM>.jsonl, by its created_epoch: {"id", "raw": its bytes in base64, so its
+# signature still checks}), its markers (read/, acked/, shown/) go, and read <id> still finds it. Once a day by itself
+# (the first ingest of the day), or archive --compact. Tasks and the project log keep their own files.
+compacted_msg() { # <mailbox> <id>: the message as a file of its own again, from the monthly files
+  local f l jl=( "$1"/archive/*.jsonl "$1"/sent/*.jsonl )
+  (( ${#jl[@]} )) || return 1
+  [[ $2 =~ ^[A-Za-z0-9-]{1,128}$ ]] || return 1
+  l="$(grep -hF "\"id\":\"$2\"" "${jl[@]}" 2>/dev/null | "$jq" -r --arg i "$2" 'select(.id == $i) | .raw' 2>/dev/null | head -1)" || true
+  [ -n "$l" ] || return 1
+  f="$tmpd/compacted-$2.json"; printf '%s' "$l" | base64 --decode > "$f" 2>/dev/null || return 1
+  echo "$f"
+}
+compact_box() { # <days>: archive/ and sent/ files older than that, into their month's file
+  local days=$1 d f m id n=0
+  mkdir "$mail/.compact.lock" 2>/dev/null || return 0
+  for d in archive sent; do
+    [ -d "$mail/$d" ] || continue
+    while IFS= read -r f; do
+      [ -f "$f" ] || continue
+      id="${f##*/}"; id="${id%.json}"; [[ $id =~ ^[A-Za-z0-9-]{1,128}$ ]] || continue
+      m="$("$jq" -r '(.created_epoch // 0) | floor | todate | .[0:4] + .[5:7]' "$f" 2>/dev/null)" || continue
+      [[ $m =~ ^[0-9]{6}$ ]] || continue
+      printf '{"id":"%s","raw":"%s"}\n' "$id" "$(base64 < "$f" | tr -d '\n')" >> "$mail/$d/$m.jsonl" || continue
+      rm -f "$f" "$mail/read/$id" "$mail/acked/$id" "$mail/shown/$id"; n=$((n + 1))
+    done < <(find "$mail/$d" -maxdepth 1 -type f -name '*.json' -mtime "+$(( 10#$days ))" 2>/dev/null)
+  done
+  date +%Y%m%d > "$mail/.compacted"
+  rm -rf "$mail/.compact.lock"
+  COMPACTED=$n
+}
+compact_daily() { [ -z "${opt_compact:-}" ] || return 0; [ "$(head -c 8 "$mail/.compacted" 2>/dev/null)" = "$(date +%Y%m%d)" ] || compact_box 30; }
 EVENT_JQ='"msg id=\(.id) kind=\(.kind) from=\(.from) to=\(.to) reply_to=\(.reply_to // "-") subject=\(.subject | .[0:200] | @json)"
   + (if .priority and .priority != "normal" then " priority=\(.priority)" else "" end)
   + (if .task then " task=\(.task) event=\(.data.event // "-")" + (if .data.pct != null then " pct=\(.data.pct)" else "" end) else "" end)'
@@ -1490,7 +1523,7 @@ ingest() {
   init_bridge
   local f id k x st why files=( "$mail"/inbox/*.json )
   INGESTED=""
-  (( ${#files[@]} )) || { INGESTED=1; [ ! -d "$mail/deferred" ] || release_deferred; [ ! -d "$mail/waiting" ] || release_waiting; [ ! -d "$mail/pool" ] || pool_tick; return 0; }   # (grep with no file would read stdin)
+  (( ${#files[@]} )) || { INGESTED=1; [ ! -d "$mail/deferred" ] || release_deferred; [ ! -d "$mail/waiting" ] || release_waiting; [ ! -d "$mail/pool" ] || pool_tick; compact_daily; return 0; }   # (grep with no file would read stdin)
   ingest_lock || return 0
   while IFS= read -r f; do
     [ -f "$f" ] || continue
@@ -1521,6 +1554,7 @@ ingest() {
   [ ! -d "$mail/deferred" ] || release_deferred
   [ ! -d "$mail/waiting" ] || release_waiting
   [ ! -d "$mail/pool" ] || pool_tick
+  compact_daily
   INGESTED=1
   return 0
 }
@@ -1990,7 +2024,7 @@ digest() { # the digest of this project's mailbox (when in one) and the machine'
 # --- Options ---
 POS=()
 opt_cs=(); opt_presets=(); opt_expect=(); opt_f=""; opt_fail_fast=""; opt_step=""; opt_bg=""; opt_n=40; opt_follow=""
-opt_held=""; opt_release=""; opt_prune=""; opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
+opt_held=""; opt_release=""; opt_prune=""; opt_compact=""; opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
 opt_branch=""; opt_json=""; opt_unread=""; opt_to=""; opt_pull=""; opt_once=""; opt_new=""; opt_interval=15; opt_all=""; opt_save=""
 opt_body_file=""; opt_priority=""; opt_due=""; opt_expires=""; opt_op=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""; opt_pool=""; opt_lease=""; opt_has=""; opt_agent_cli=""; opt_run=""
 opt_state=""; opt_details=""; opt_mine=""; opt_theirs=""; opt_os=""; opt_need_ram=""; opt_need_disk=""; opt_allow_battery=""; opt_agent=""
@@ -2051,6 +2085,7 @@ while (( $# )); do
     --unread) opt_unread=1; shift ;;
     --held) opt_held=1; shift ;;
     --prune) need "$@"; opt_prune="$2"; shift 2 ;;
+    --compact) opt_compact=1; shift ;;
     --release) opt_release=1; shift ;;
     --pull) opt_pull=1; shift ;;
     --once) opt_once=1; shift ;;
@@ -2233,7 +2268,7 @@ ping_line() {
 }
 
 # A message or task that is in the machine's mailbox and not in this project's: the command is about that one
-box_has() { [ -e "$1/inbox/$2.json" ] || [ -e "$1/archive/$2.json" ] || [ -e "$1/sent/$2.json" ] || [ -e "$1/tasks/$2.events" ] || [ -e "$1/held/$2.json" ]; }
+box_has() { [ -e "$1/inbox/$2.json" ] || [ -e "$1/archive/$2.json" ] || [ -e "$1/sent/$2.json" ] || [ -e "$1/tasks/$2.events" ] || [ -e "$1/held/$2.json" ] || compacted_msg "$1" "$2" > /dev/null; }
 if [ -z "$machine" ] && [ -n "${mail:-}" ]; then
   case $cmd in read|reply|wait-reply|archive|task)
     for a in ${POS[@]+"${POS[@]}"}; do
@@ -3015,6 +3050,10 @@ case "$cmd" in
         n=$(( n + $(find "$mail/$d" -type f -mtime "+$(( 10#$opt_prune ))" -print -delete 2>/dev/null | wc -l | tr -d ' ') ))
       done
       echo "Pruned $n file(s) older than $(( 10#$opt_prune )) days from archive/, sent/, rejected/, refused/ and their markers."; exit 0
+    fi
+    if [ -n "$opt_compact" ]; then   # (now, instead of at the first ingest of the day)
+      COMPACTED=0; compact_box 30
+      echo "Compacted $COMPACTED message(s) filed away or sent more than 30 days ago into archive/ and sent/<YYYYMM>.jsonl (read <id> still finds them)."; exit 0
     fi
     ids=()
     if (( ${#POS[@]} )); then ids=("${POS[@]}")
