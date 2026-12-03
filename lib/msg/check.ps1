@@ -15,7 +15,7 @@ function Get-AbMsgReason([string]$Text, [string]$Id = '', [string]$From = '', [s
     function Whole($e, [double]$lo, [double]$hi) { $d = 0.0; $null -ne $e -and $e.ValueKind -eq 'Number' -and $e.TryGetDouble([ref]$d) -and $d -eq [Math]::Floor($d) -and $d -ge $lo -and $d -le $hi }
     function Mach($e) { $s = S $e; if ($null -ne $s -and $s.Length) { ($s -split '/', 2)[0] } }
     function Claimed($e) { $m = Mach $e; if ($null -ne $m -and $m -cmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,40}\z') { $m } else { 'something else' } }
-    function Addr($e) { $s = S $e; $null -ne $s -and $s -cmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,40}/[A-Za-z0-9._/-]{1,200}\z' }
+    function Addr($e) { $s = S $e; $null -ne $s -and $s -cmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,40}/(@[A-Za-z0-9._-]{1,40}|[A-Za-z0-9._/-]{1,200})\z' }
     function Word($e, [int]$n) { $s = S $e; $null -ne $s -and $s -cmatch "\A[^\x00-\x20\x7f]{1,$n}\z" }
     function Line($e, [int]$n) { $s = S $e; $null -ne $s -and $s -cmatch "\A[^\x00-\x1f\x7f]{0,$n}\z" }
     function KeysOk($e) {
@@ -66,6 +66,12 @@ function Get-AbMsgReason([string]$Text, [string]$Id = '', [string]$From = '', [s
                 if ($a.ValueKind -ne 'Object' -or -not (IsStr (G $a 'name')) -or -not (IsStr (G $a 'b64')) -or -not (IsStr (G $a 'sha256')) -or $null -eq $num -or $num.ValueKind -ne 'Number') { return 'attachments is not a list of files' }
             }
         }
+        $e = G $r 'sender'
+        if ($null -ne $e) {
+            if ($e.ValueKind -ne 'Object') { return 'sender is not {agent, mode}' }
+            $x = G $e 'agent'; if ($null -ne $x -and -not (Word $x 20)) { return 'sender is not {agent, mode}' }
+            $x = G $e 'mode'; if ($null -ne $x -and -not (Word $x 32)) { return 'sender is not {agent, mode}' }
+        }
         if ($kind -ceq 'task') {
             $ev = S (G $data 'event')
             if (-not (IsId (G $r 'task')) -or $null -eq $data -or $null -eq $ev -or $ev -cnotmatch '\A[a-z_]{1,32}\z') { return 'a task event needs task and data.event' }
@@ -84,6 +90,8 @@ function Get-AbMsgReason([string]$Text, [string]$Id = '', [string]$From = '', [s
             $e = G $data 'branch'; if ($null -ne $e -and -not (Word $e 200)) { return 'data.branch is not one word' }
         }
         if ($kind -ceq 'ack' -and -not (IsId (G $r 'reply_to'))) { return 'an ack needs reply_to' }
+        if ($kind -ceq 'log') { $x = S (G $data 'type'); if ($null -eq $data -or $null -eq $x -or $x -cnotin 'decision', 'finding', 'warning', 'note') { return 'a log entry needs data.type: decision, finding, warning or note' } }
+        if ($kind -ceq 'subscribe') { $x = S (G $data 'session'); if ($null -eq $data -or $null -eq $x -or $x -cnotmatch '\A[A-Za-z0-9._/-]{1,200}\z') { return 'a subscribe needs data.session' } }
         if (-not (KeysOk $r)) { return 'a key is empty, or two keys differ only by case' }
         'ok'
     } catch { 'not JSON' } finally { if ($doc) { $doc.Dispose() } }

@@ -15,7 +15,7 @@ def isid: type == "string" and test("\\A[A-Za-z0-9-]{1,128}\\z");
 def whole($lo; $hi): type == "number" and . == floor and . >= $lo and . <= $hi;
 def mach: if type == "string" and length > 0 then split("/")[0] else null end;
 def claimed: mach | if type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,40}\\z") then . else "something else" end;
-def addr: type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,40}/[A-Za-z0-9._/-]{1,200}\\z");
+def addr: type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,40}/(@[A-Za-z0-9._-]{1,40}|[A-Za-z0-9._/-]{1,200})\\z");
 def word($n): type == "string" and test("\\A[^\\x00-\\x20\\x7f]{1,\($n)}\\z");
 def line($n): type == "string" and test("\\A[^\\x00-\\x1f\\x7f]{0,\($n)}\\z");
 def keys_ok: [.. | objects | keys_unsorted | (all(.[]; length > 0) and ((map(ascii_downcase) | unique | length) == length))] | all;
@@ -43,6 +43,7 @@ def msg_reason($id; $from; $to):
   elif (.data | opt(type == "object") | not) then "data is not an object"
   elif (.refs | opt(type == "object") | not) then "refs is not an object"
   elif (.attachments | opt(type == "array" and all(.[]; type == "object" and (.name | type) == "string" and (.b64 | type) == "string" and (.sha256 | type) == "string" and (.size | type) == "number")) | not) then "attachments is not a list of files"
+  elif (.sender | opt(type == "object" and (.agent | opt(word(20))) and (.mode | opt(word(32)))) | not) then "sender is not {agent, mode}"
   elif .kind == "task" and ((.task | isid | not) or (.data | type) != "object" or (.data.event | (type == "string" and test("\\A[a-z_]{1,32}\\z")) | not)) then "a task event needs task and data.event"
   elif .kind == "task" and (.data.pct | opt(type == "number" and . >= 0 and . <= 100) | not) then "data.pct is not 0 to 100"
   elif .kind == "task" and (.data.exit | opt(whole(-2147483648; 4294967295)) | not) then "data.exit is not a whole number"
@@ -53,5 +54,7 @@ def msg_reason($id; $from; $to):
   elif .kind == "task" and (.data.job | opt(word(64)) | not) then "data.job is not one word"
   elif .kind == "task" and (.data.branch | opt(word(200)) | not) then "data.branch is not one word"
   elif .kind == "ack" and (.reply_to | isid | not) then "an ack needs reply_to"
+  elif .kind == "log" and ((.data | type) != "object" or (.data.type | IN("decision", "finding", "warning", "note") | not)) then "a log entry needs data.type: decision, finding, warning or note"
+  elif .kind == "subscribe" and ((.data | type) != "object" or (.data.session | (type == "string" and test("\\A[A-Za-z0-9._/-]{1,200}\\z")) | not)) then "a subscribe needs data.session"
   elif (keys_ok | not) then "a key is empty, or two keys differ only by case"
   else "ok" end;

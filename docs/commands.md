@@ -56,18 +56,22 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 
 | Command | What it does |
 |---|---|
-| `msg <to> [--request] ("<text>" \| - \| --body-file <file>)` | A message to session `<to>` on the peer (or `any`); prints its id. `-` takes the text from stdin. Options: `--kind note\|request\|reply\|status\|done`, `--reply-to <id>`, `--priority low\|normal\|high\|urgent`, `--due <ISO>`, `--data '<JSON>'`, `--attach <file>`, `--thread <id>`, `--subject`, `--job`, `--branch`, `--all` (every peer). Exit 2 when the peer won't take it (it goes to `refused/`). |
+| `msg <to> [--request] ("<text>" \| - \| --body-file <file>)` | A message to session `<to>` on the peer (or `any`, or `@<role>`: every session there started with `AGENT_BRIDGE_ROLE=<role>`); prints its id. `-` takes the text from stdin. Options: `--kind note\|request\|reply\|status\|done`, `--reply-to <id>`, `--priority low\|normal\|high\|urgent`, `--due <ISO>`, `--data '<JSON>'`, `--attach <file>`, `--thread <id>`, `--subject`, `--job`, `--branch`, `--all` (every peer). Exit 2 when the peer won't take it (it goes to `refused/`). |
 | `reply <id> ("<text>" \| - \| --body-file <file>) [--kind status\|done]` | Answer a message. |
 | `wait-reply <id> [--timeout S] [--kind done\|any]` | Wait for the answer. |
+| `log add [--kind decision\|finding\|warning\|note] ("<text>" \| -)` | An entry in the project log, kept here and sent to every peer: what was decided or found, written once for every agent on the project. |
+| `log [ls] [--since 2h\|3d\|<epoch>] [-n N] [--json]` | The project log, oldest first; marks it seen for this session. |
+| `digest [--json]` | What needs someone, one line each, newest first: unread and urgent messages, tasks blocked, to accept, waiting on others, overdue or stale, paused threads, held, rejected and refused mail, sessions waiting for their owner. Read-only; works anywhere. |
+| `notify-idle <session> [--timeout S]` | One notice back (a `status` message) when that session on the peer next goes idle or ends; returns at once. 12 hours at most unless `--timeout` says otherwise. |
 | `inbox [--unread] [--kind K] [--to S] [--thread ID] [--json] [--pull]` | The local mailbox. |
-| `channel` | Not run by hand: a [Claude Code channel](messages-and-tasks.md#as-a-claude-code-channel-preview) server on stdin and stdout, which pushes what `watch` prints into the session. |
+| `channel` | Not run by hand: the plugin's MCP server, its tools and its [Claude Code channel](messages-and-tasks.md#tools-and-a-two-way-claude-code-channel); the name stays for registrations made before 0.12. |
 | `--machine` on `msg`, `task new`, `inbox`, `watch`, `exchange`, `archive` | The machine's own mailbox, for [mail that isn't about a project](messages-and-tasks.md#mail-that-isnt-about-a-project). Outside a repository these use it by themselves; `read`, `reply`, `wait-reply` and `task <verb>` find an id in it. |
 | `inbox --held`, `inbox --release <id>... \| --release --all` | Messages your `inbox` rules hold for you (who and when, never the text), and letting them in. |
 | `read <id> [--out <dir>]` | Show a message, mark it read (a request sends a read receipt); `--out` saves its attachments. For one you sent: how far it got (queued, delivered, shown to a session, read). |
 | `archive [<id>…] [--all]`, `archive --prune <days>` | File away read messages. `--prune`: remove for good what was filed, sent, rejected or refused more than `<days>` ago (30 or more); tasks keep their logs. |
 | `exchange` | Deliver queued messages both ways now. |
 | `watch [--once] [--new] [--interval S] [--timeout S] [--quiet] [--mine\|--all]` | One line per new message, task event or link change (`link down: <peer>: <why>`, `link up: <peer>`), per session on another machine that waits for its owner's approval (`waiting: ...`), and per message rejected here or refused there. `--once`: stop at the first event. `--quiet` (the plugin's monitor): silent where there is nothing to watch, and only this session's own mail (as `--mine`; `--all` shows everything). |
-| `task new "<title>" [--to S] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B] [--priority P] [--due ISO]` | A task for the peer's agent; prints its id. |
+| `task new "<title>" [--to S] [-d "<details>"] [--parent T] [--after T,...] [--job J] [--branch B] [--priority P] [--due ISO]` | A task for the peer's agent; prints its id. With `--after`, it waits here until those tasks are done, then goes by itself (`task cancel` drops it meanwhile). `task show` on a parent rolls up its subtasks. |
 | `task accept\|decline\|start\|block\|done\|fail\|cancel\|note <task> ["<text>"] [--exit N]` | Move a task along (the assignee's machine), or cancel it (the creator's). |
 | `task progress <task> <0-100> ["<text>"]`, `task reassign <task> --to S` | Report progress; hand it to another session. |
 | `task ls [--mine\|--theirs] [--state S] [--all] [--json]`, `task show <task>`, `task wait <task> [--state S] [--timeout S]` | The board, one task's timeline, or wait for it to end or reach a state (0 done, 1 failed/declined/cancelled, 124 timeout). |

@@ -138,7 +138,7 @@ host name, addresses and public keys. Pairing itself is commit-then-reveal over 
 | `skills/agent-bridge/` | The skill: how an agent uses agent-bridge, its rules, and references loaded when needed. |
 | `commands/` | The `/agent-bridge:*` slash commands, each a short guide for the agent. |
 | `hooks/hooks.json` | Claude Code hooks for the activity journal (asynchronous), and one at a session's start that says how many unread messages wait. |
-| `agent-bridge channel` | The same delivery as a Claude Code channel (a preview there; opt-in, see [Messages and tasks](messages-and-tasks.md#as-a-claude-code-channel-preview)). |
+| `.mcp.json`, `lib/integrate/mcp.sh` | The MCP server: tools for messages, tasks and sessions (none runs a command), and a two-way Claude Code channel in a session started with it as one ([Messages and tasks](messages-and-tasks.md#tools-and-a-two-way-claude-code-channel)). |
 | `monitors/monitors.json` | Claude Code's monitors: `watch --new --quiet`, which delivers the project's messages into the session, and the same with `--machine` for mail that isn't about a project. |
 
 ## Compared with Claude Code's Remote Control
@@ -160,9 +160,12 @@ November 2026):
 | Receiver offline | Queued until that machine reconnects | Kept on disk in the outbox; goes with the next exchange |
 | Content | Plain text | Text, a JSON object, attachments with checksums, threads, priority, a due time |
 | Receipts | None documented across machines | Queued, delivered or refused; shown to a session; read |
-| "Tell me when it's idle" | On the same machine only | Across machines (`wait-idle`) |
+| In the session | Arrives as a message; the agent answers with `SendMessage` | Arrives through the monitor, or as a channel event with the sender and id as attributes; the agent answers with the `reply` tool (MCP) |
+| "Tell me when it's idle" | One notice, on the same machine only | One notice across machines (`notify-idle`, the `notify_when_idle` tool), or wait for it (`wait-idle`) |
+| Two agents that keep answering each other | Repeats dropped; a session that keeps answering is paused until its owner types | Repeats dropped; a thread past its budget (20 messages since the owner's last prompt) waits, and resumes by itself at the next prompt or in 30 minutes |
+| Who sent it | The sender's name; held by default when it runs without permission prompts and the receiver doesn't | The sender's machine (signed), session, agent CLI and permission mode, in the header |
 | Tracked work | None | Tasks with a state both machines agree on; jobs report into them |
-| Receiver's control | Accept, hold for the owner, or refuse; limits on bursts | Accept, hold for the owner, or refuse, per peer, and a rate limit (`inbox` in your config); everything is checked to be a message first |
+| Receiver's control | Accept, hold for the owner, or refuse; limits on bursts | Accept, hold for the owner, or refuse, per peer; a rate limit, a circuit breaker and the loop guard, all by themselves; everything is checked to be a message, and signed, first |
 | The owner's view | Phone and web: read, answer, approve permission prompts | `monitor` in a terminal: every machine, session, job and event |
 | Code and builds | Not part of it | Git bundles both ways, jobs in worktrees with logs and exit codes |
 

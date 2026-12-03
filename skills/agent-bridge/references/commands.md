@@ -34,6 +34,9 @@ Part of the agent-bridge skill ([../SKILL.md](../SKILL.md)); its Rules apply thr
 | `run -c '<cmd>'` | A one-off command in the peer's repo folder. For read-only checks only (`git log`, `ls`, versions). |
 | `guard <key> --lcov <file> \| --value N [--job J]` | Before publishing a report: refuses when job J crashed (a test binary killed, not just failing) or lost an expected output, or when the value fell more than `--max-drop` points (default 2) below the last accepted one. |
 | `msg`, `reply`, `wait-reply`, `inbox`, `read`, `archive`, `watch`, `exchange` | Messages: see below and [protocol.md](protocol.md). `--priority`, `--due`, `--data '<json>'`, `--attach <file>`, `msg --all`; `read --out <dir>` saves attachments. |
+| `log add [--kind K] "<text>"`, `log [ls] [--since 2h] [-n N] [--json]` | The project log: an entry kept here and sent to every peer (`decision`, `finding`, `warning`, `note`); the list, marked seen for this session. The MCP tool `project_log` does both. |
+| `digest [--json]` | What needs someone, one line each (urgent mail, tasks blocked, to accept, waiting, overdue or stale, paused threads, held and refused mail, sessions waiting for their owner). Read-only. The MCP tool `digest` does the same. |
+| `<peer> notify-idle <session>` | One notice back when that session next goes idle or ends (a `status` message); returns at once. The MCP tool `notify_when_idle` does the same. |
 | `task new\|accept\|decline\|start\|progress\|block\|done\|fail\|cancel\|note\|reassign\|ls\|show\|wait` | A tracker on top of messages (W5): both machines fold the same events into the same state. `job --task <id>` makes a job report to it. |
 | `monitor [--once] [--json] [--events] [--interval S]` | Every machine at once: machines, agent sessions, who is connected where, jobs, and the latest events (the activity journal). |
 | `hook <event> [--agent <cli>]` | (Run by the agent CLIs' hooks.) What a session does, into this machine's journal. |

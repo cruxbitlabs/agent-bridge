@@ -89,8 +89,9 @@ More in `examples/peers.example.json` and `examples/agent-bridge.example.json`.
 | `activity.level` | (user file) What the [activity journal](monitor.md) keeps of agent sessions: `off`, `sessions` (state only), `tools` (and each tool call: its name and a short, redacted detail), `prompts` (and the first line of each prompt, redacted). Default: `prompts` once this machine has a peer, `sessions` before. |
 | `inbox.from` | (your own files) What this machine does with each peer's messages: `{"buildbox": "hold"}`. `accept` (the default), `hold` (they wait for you: `agent-bridge inbox --held`, `inbox --release <id>`), or `refuse` (rejected, and the sender is told). |
 | `inbox.max_per_minute` | (your own files) How many messages a minute are taken from one peer. Beyond that the rest wait in its outbox and come with the next exchange, so two agents answering each other can't run away. Not set: 60. |
+| `inbox.max_chain` | (your own files) How many messages one thread may bring since you last prompted a session in the project; beyond that the rest wait in `deferred/` and come by themselves at your next prompt or after 30 minutes. Not set: 20. `0`: no limit. |
 | `watch.auto` | (your own files) `false`: the plugin's monitor (`watch --quiet`) stays silent in this project. The shared `.agent-bridge.json` can't set it. |
-| `watch.channel` | (your own files) `true`: delivery goes through the [Claude Code channel](messages-and-tasks.md#as-a-claude-code-channel-preview) and the monitors stay silent. Set it only where Claude Code is started with that channel. |
+| `watch.channel` | (your own files) Not set (the usual): the [Claude Code channel](messages-and-tasks.md#tools-and-a-two-way-claude-code-channel) delivers in a session started with agent-bridge as a channel, and the monitors in any other. `true` or `false` decides it instead. |
 | `fleet.accept` | (user file) `true`: while `advertise` runs, answer a fleet member's `pair --fleet` by itself. Set with `agent-bridge fleet accept on\|off`. |
 | `fleet.network` | (user file) Where fleet joiners are let in from, e.g. `192.0.2.0/24` (sshd must allow it). Without it, the joiner's own addresses. |
 

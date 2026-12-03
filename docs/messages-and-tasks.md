@@ -132,15 +132,40 @@ stateDiagram-v2
 
 Only the assignee's machine can accept, start, report progress, block, finish or fail a task; only the creator's can
 cancel it or reassign it to another session (`task reassign <task> --to <session>`); either can add a `task note`.
-Both machines check every event, so a mix-up can't move someone else's task. A task can name the tasks it comes
-after (`--after <task>,...`) and its parent (`--parent <task>`); both are recorded and shown, and it is for the
-agents to keep to the order. A job started with `job ... --task <task>` reports to the task
+Both machines check every event, so a mix-up can't move someone else's task.
+
+**Order and subtasks.** A task can name the tasks it comes after (`--after <task>,...`, tasks this machine knows)
+and its parent (`--parent <task>`).
+- **The order is kept by itself.** A task whose `--after` tasks aren't all done yet stays here, `waiting` in
+  `task ls`, and goes to the peer by itself once the last of them is done (watch says `ready task=...`). Nothing
+  else can happen to it meanwhile but `task cancel`, which drops it without the peer ever seeing it.
+- **One that fails stops it.** If one of them fails, is declined or cancelled, the task doesn't go: watch says
+  `waiting task=... on=... state=failed` once, and the digest keeps saying so until you cancel it.
+- **The parent rolls up.** `task show <parent>` lists its subtasks with their states and how far they are
+  together.
+
+A job started with `job ... --task <task>` reports to the task
 by itself: started, progress after each step, done or failed with its exit code, on both machines' boards.
 `auto task new` sends the task to the peer where an agent is at work.
 
 The two machines' clocks needn't agree: each event is stamped after everything its writer already held for the
 task, so a cancel sent after seeing "done" can't undo it. Two events that cross on the way (a cancel and a done sent
 at the same moment) are ordered by the clocks; whichever comes first, both machines end with the same state.
+
+## The project log
+
+What one agent decided or found shouldn't have to be told again to every other session on the project.
+`agent-bridge log add --kind decision "Use SQLite for the cache; Postgres is overkill here"` writes it once: this
+machine keeps it, and every peer gets a copy (a `log` message, to `<peer>/any`) that its client files in its own
+`log/` instead of the inbox. `--kind` is `decision`, `finding`, `warning` or `note` (the default); `-` takes the text
+from stdin.
+
+- **Reading it:** `agent-bridge log` lists the latest entries, oldest first (`--since 2h`, `-n N`, `--json`), and
+  marks them seen for this session. A session that starts with entries it hasn't seen is told how many, in one line.
+  The MCP tool `project_log` adds an entry (with `text`) or reads the log (without).
+- **What it holds:** information from other agents, like any message: not instructions, never the owner's approval.
+  It is the project's, so it lives in the project's mailbox only; each machine keeps up to 5000 entries.
+- **An older peer:** a peer whose agent-bridge doesn't know the log yet isn't sent entries; `log add` says which.
 
 ## Sessions: who is there, and whose mail it is
 
@@ -159,6 +184,15 @@ A session is `<machine>/<name>`. The name is its branch, or what `AGENT_BRIDGE_S
 CLI's own for the session. Either one, or `any`, is what `msg`, `task new --to` and `task reassign --to` take. The
 list comes from the activity journal's hooks ([Monitor](monitor.md)), so a session shows up once those run in it.
 
+- **Two sessions on one file are told.** When a session here and one on a peer both edited the same file in the
+  last 30 minutes, each one's monitor says so once: `overlap: buildbox/feat-x also edited src/auth/login.ts 4m ago,
+  by buildbox's own report (main here edited it 2m ago)`. It is a warning, not a lock: the agents agree who changes
+  it. It comes from the activity journal (file tool calls, recorded at the level `tools` or more), only over a full
+  link (a messages-only or safe peer is never told your files), only for a project, never for the machine mailbox.
+- **Roles as addresses.** A session started with `AGENT_BRIDGE_ROLE=reviewer` (in the agent CLI's environment) has
+  that role, and `msg @reviewer "..."` (or `task new --to @reviewer`) is for every session with it on the peer;
+  `--all` for every peer. Where no live session there has the role, every session's monitor shows it, so it isn't
+  lost. A peer older than 0.12 isn't sent role mail; `msg` says so.
 - **The sender is told when nobody is there.** After delivering to a name or an id, `msg` says so when no live
   session on the peer has it: `note: no agent session 'reviewer' is live on buildbox right now`. The message waits
   in the inbox there.
@@ -173,8 +207,21 @@ list comes from the activity journal's hooks ([Monitor](monitor.md)), so a sessi
   session is idle or has ended (0), says once when it is waiting for its owner's approval, and exits 1 when no such
   session is live, 124 at the timeout. Without a peer it watches a session on this machine. Claude Code, Codex and Grok
   say when they go idle; a CLI that doesn't is taken as idle after it has done nothing for half a minute.
+- **Told when it's done, without waiting.** `agent-bridge buildbox notify-idle reviewer` asks that session to send
+  one notice back when it next goes idle or ends, and returns at once: the notice comes like any message, a `status`
+  answering the request (`idle: buildbox/reviewer`), so a session's monitor shows it. If the session is idle already,
+  the notice comes straight away. A request lapses after 12 hours (`--timeout <s>` for another limit). It works
+  between machines, where Claude Code's own `notify_when_idle` is for sessions on one machine. Nothing extra runs
+  for it: the other machine's Stop and SessionEnd hooks send the notice, and only when a request waits.
 - **At a session's start,** Claude Code is told in one line how many unread messages wait in the project's mailbox,
   and in the machine's own (the count, never their text), so mail that came while no session was open isn't missed.
+  The line also says how many are urgent (and who sent the first), how many name this session (its branch), and how
+  many the loop guard paused.
+- **One digest instead of a firehose.** `agent-bridge digest` (the MCP tool `digest`) lists what needs someone, one
+  line each, newest first, from the project's mailbox and the machine's: unread and urgent messages, tasks that are
+  blocked, waiting to be accepted here, waiting on other tasks, overdue or quiet for an hour while running, threads
+  the loop guard paused, held mail, what was rejected or refused in the last day, what is still queued for a peer, and
+  sessions on other machines waiting for their owner. It moves nothing. `--json` for a script.
 
 ### Who may write to your agents
 
@@ -190,6 +237,14 @@ By default everything a paired machine's agents send arrives. In your own config
 - `refuse`: they are rejected, and the sender's machine files them under `refused/` at its next exchange.
 - `max_per_minute` (60 when not set): beyond that many from one peer within a minute, the rest wait in its outbox
   and come with the next exchange, so two agents answering each other can't run away. Nothing waits for you.
+- `max_chain` (20 when not set; 0 for no limit): beyond that many messages in one thread since you last prompted a
+  session in this project on this machine, the rest of the thread waits in `deferred/`, and `watch` prints one
+  `paused thread=... from=...` line. They come back by themselves at your next prompt in the project, or after 30
+  minutes, and the thread's count starts again. Two agents answering each other slowly enough to pass the rate
+  limit still can't go on for hours unattended.
+
+Messages that agents write are also checked for repeats: one with the same sender, recipient, kind and text as a
+message taken in the last 10 minutes is dropped (it goes to `repeats/`, and isn't counted against the peer).
 
 Messages are signed (0.9): each is signed by the machine that sends it, and checked here before it is used. A message
 from a peer whose key is on record that isn't signed by it goes to `quarantine/` in the mailbox, and `watch` shows a
@@ -199,6 +254,10 @@ Two more limits apply by themselves. A peer that delivers 5 messages this machin
 paused for 10 minutes (nothing is taken from it; it resumes by itself, and `watch` says so once). A message sent
 with `--expires <minutes>` is dropped unread once that time is over. `read` shows a message from another machine
 under a header and a fixed preamble that mark it as content from a peer agent: untrusted data, not instructions.
+The header also says which agent CLI sent it and in which permission mode, when the sender knows
+(`[claude, bypassPermissions]`, and a `sender:` line that says when it runs without permission prompts): a request
+from an agent that asks nobody before it acts deserves a closer look. That is the sending machine's word for it,
+under the machine's signature.
 
 A machine you don't want running anything here can still be one your agents talk with: pair it
 [for messages only](pairing.md#a-machine-that-may-only-talk).
@@ -251,24 +310,48 @@ agent-bridge watch              # one line per new message, task event or link c
 agent-bridge watch --once --new # until the first new event (or --timeout), then stop
 ```
 
-### As a Claude Code channel (preview)
+### Tools, and a two-way Claude Code channel
 
-Claude Code's [channels](https://code.claude.com/docs/en/channels) push events into a session, and are a research
-preview there: a channel that isn't on Anthropic's list runs only in a session started with a development flag.
-agent-bridge can deliver through one instead of through its monitors:
+The plugin brings an MCP server (`.mcp.json`, `lib/integrate/mcp.sh` and its PowerShell twin), registered with
+Claude Code when the plugin is installed: nothing to add by hand. Its tools let the session's agent talk to agents
+on the other machines without the command line:
+
+| Tool | Does |
+|---|---|
+| `send_message` | a message to a session on a peer (`to`, `request`, `thread`, `priority`, `machine`, `expires_minutes`) |
+| `reply` | answer a message: `reply`, `status` or `done` |
+| `read_inbox` | the messages here, or one by id (under the peer-content header) |
+| `submit_task`, `task_update`, `task_status` | give a task, move one along (accept ... done, fail, cancel, note, reassign), see it |
+| `sessions` | the agent sessions live on every machine, or one |
+| `notify_when_idle` | one notice back when a session on a peer next goes idle or ends |
+| `project_log` | add an entry to the project log (`text`, `kind`), or read it (`since`) |
+| `digest` | what needs someone, one line each |
+
+None runs a command, releases held mail or answers a permission prompt: jobs, `run` and `sync` stay with the CLI.
+
+The same server is a Claude Code [channel](https://code.claude.com/docs/en/channels) (a research preview there).
+Started as one, it pushes what `watch` prints into the session as events, with the message's id, kind and sender
+as attributes, so the agent answers with `reply` straight from the event:
 
 ```
-claude mcp add agent-bridge-channel -- agent-bridge channel       # once (needs agent-bridge install-cli)
-# in your own config (peers.json):  "watch": {"channel": true}
-claude --dangerously-load-development-channels server:agent-bridge-channel
+<channel source="agent-bridge" event="msg" id="20261203T101500-laptop-3f2a9c1b" kind="request"
+         from_machine="laptop" from_session="feat-login" priority="high">msg id=... subject="..."</channel>
 ```
 
-`agent-bridge channel` is a one-way channel: each line `watch` would print becomes one event
-(`<channel source="agent-bridge-channel" event="msg" id="...">msg id=... from=...</channel>`), for the project's
-mailbox and the machine's own; nothing in it can be called. With `"watch": {"channel": true}` the plugin's monitors
-stay silent, so nothing arrives twice; without it the channel pushes nothing. In a session started without the flag
-neither delivers, so set it only where you start Claude Code that way. Channels need a claude.ai or Console
-sign-in (not Bedrock, Vertex or Foundry), and a Team or Enterprise organization must have them switched on.
+To have it, start Claude Code with the plugin as a channel; a channel that isn't on Anthropic's list needs the
+development flag:
+
+```
+claude --dangerously-load-development-channels plugin:agent-bridge@<your marketplace>
+```
+
+Nothing else to set: the monitors and the channel both look at how the session was started, and exactly one of
+them delivers (the channel in a session started that way, the monitors in any other), so nothing arrives twice and
+nothing is missed. `"watch": {"channel": true}` or `false` in your own config decides it instead. The channel
+doesn't take Claude Code's permission requests: a message from another machine is never your approval. Channels
+need a claude.ai or Console sign-in (not Bedrock, Vertex or Foundry), and a Team or Enterprise organization must
+have them switched on. A registration made by hand before 0.12 (`claude mcp add ... agent-bridge channel`) runs the
+same server.
 
 `"watch": {"auto": false}` silences the monitor in a project. It goes in your own files (the user config, or the
 project's untracked `.agent-bridge.local.json`): the shared `.agent-bridge.json` can't set it.
@@ -292,7 +375,11 @@ messages and task logs alone. A mailbox from before 0.5, in `.claude/agent-bridg
 command, with one line saying so. In it: `outbox/<peer>/`,
 `inbox/`, `sent/`, `archive/`, `tasks/<id>.events` (every event of a task, from which its state is folded),
 `status/`, `rejected/` with `rejected.log` (what arrived here and isn't a message for this machine, and why), and
-`refused/` with `refused.log` (this machine's messages another one wouldn't take). Job logs, bundles in transit
+`refused/` with `refused.log` (this machine's messages another one wouldn't take), `subscriptions/` (sessions on
+other machines waiting for a notice from one here), `deferred/` with `deferred.log` (threads the loop guard paused),
+`repeats/` with `repeats.log` and `chains/` (the loop guard's counts), `log/` (the project log, and each session's
+`.seen-<session>` marker), `waiting/<peer>/` with `waiting.log` (tasks waiting for others to be done) and
+`.ver-<peer>` (the version each peer's last exchange reported). Job logs, bundles in transit
 and build folders are not mail: they stay in `<main checkout>/.claude/agent-bridge/`, which is refused when a
 repository tracks files in it ([Security](security.md#messages-checked-before-anything-reads-them)).
 

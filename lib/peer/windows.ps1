@@ -693,6 +693,24 @@ function Get-LiveLines {
         "LIVE $n $($s.session)"
         if ($s.state -ceq 'waiting' -and ($now - $u) -ge 180) { "WAITS $n $($s.session) $u $($now - $u)" }
     }
+    # The files this project's sessions edited in the last 30 minutes (posix.sh's ab_live: read it): only when the
+    # asker's client asks (AB_EDITS=1, which only a full link can pass), never for the machine mailbox, one pass over
+    # the end of the journal, 200 lines at most, relative paths without ".." only
+    if ([string](Get-Variable AB_EDITS -ValueOnly -ErrorAction SilentlyContinue) -cne '1' -or $AB_MACHINE) { return }
+    $d = Get-AbjDir; $last = @{}
+    foreach ($day in @((Get-Date).AddDays(-1).ToString('yyyyMMdd'), (Get-Date).ToString('yyyyMMdd'))) {
+        $f = Join-Path $d "events-$day.jsonl"; if (-not (Test-Path -LiteralPath $f)) { continue }
+        foreach ($l in @(Get-Content -LiteralPath $f -Tail 3000 -ErrorAction SilentlyContinue)) {
+            if ($l -cnotmatch '"kind":"tool"' -or $l -cnotmatch '"name":"(Edit|Write|MultiEdit|NotebookEdit|edit_file|write_file|replace|str_replace_based_edit_tool)"') { continue }
+            if ($l -cnotmatch '"ts":(\d{1,12})') { continue }; $ts = [long]$Matches[1]; if ($now - $ts -gt 1800) { continue }
+            if ($l -cnotmatch '"project":"([^"]*)"' -or $Matches[1] -cne $ProjName) { continue }
+            if ($l -cnotmatch '"detail":"([^"]*)"') { continue }; $p = $Matches[1] -replace '\\\\', '/'
+            if ($p -cnotmatch '\A[A-Za-z0-9._/-]{1,200}\z' -or $p.StartsWith('/') -or $p -cmatch '(^|/)\.\.(/|$)') { continue }
+            $b = if ($l -cmatch '"branch":"([A-Za-z0-9._/-]{1,200})"') { $Matches[1] } else { '-' }
+            $last["$b $p"] = $ts
+        }
+    }
+    $i = 0; foreach ($k in $last.Keys) { if ($i++ -ge 200) { break }; $b, $p = $k -split ' ', 2; "EDITS $b $($last[$k]) $p" }
 }
 # A long poll (as posix.sh's ab_hold): when the asking machine brought nothing and nothing waits for it here, hold the
 # answer up to AB_WAIT seconds (45 at most) until a message for it lands in <outbox> (writers move whole files into
@@ -713,6 +731,9 @@ function Wait-Outbox([string]$Out) {
     }
 }
 function Op-Exchange {
+    # The agent-bridge installed here first, before anything else (also with no clone): the client keeps it, and knows
+    # from it what this machine can take (a notify-idle subscription needs 0.12)
+    "AB_VER=$(Get-AbInstalledVersion)"
     # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
     if (-not $AB_MACHINE -and -not (Test-Repo)) { 'NOREPO'; return }
     Initialize-Bridge

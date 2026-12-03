@@ -733,6 +733,24 @@ ab_live() {
         print "LIVE " n " " i
         if ($0 ~ /"state":"waiting"/ && now - u >= 180) print "WAITS " n " " i " " u " " (now - u) }' "$f" 2>/dev/null
   done
+  # The files this project's sessions edited in the last 30 minutes, for the asker's overlap warnings: only when its
+  # client asks (AB_EDITS=1, which only a full link can pass: serve builds its own variables and drops it), never for
+  # the machine mailbox, and only what the journal holds (file tool calls are there at the level "tools" or more).
+  # Cheap: the end of today's and yesterday's journal, one awk, 200 lines at most. Paths relative to the session's
+  # folder only: nothing absolute, nothing with a ".." part.
+  [ "${AB_EDITS:-}" = 1 ] && [ -z "${AB_MACHINE:-}" ] || return 0
+  local d y; d="$(abj_dir)"; y="$(date -v-1d +%Y%m%d 2>/dev/null || date -d yesterday +%Y%m%d 2>/dev/null)"
+  for f in "$d/events-$y.jsonl" "$d/events-$(date +%Y%m%d).jsonl"; do [ -f "$f" ] && tail -n 3000 "$f"; done 2>/dev/null \
+    | awk -v now="$now" -v p="${repo##*/}" '
+      function val(k,   r) { if (match($0, "\"" k "\":\"[^\"]*\"")) return substr($0, RSTART + length(k) + 4, RLENGTH - length(k) - 5); return "" }
+      /"kind":"tool"/ && /"name":"(Edit|Write|MultiEdit|NotebookEdit|edit_file|write_file|replace|str_replace_based_edit_tool)"/ {
+        if (!match($0, /"ts":[0-9]+/)) next; ts = substr($0, RSTART + 5, RLENGTH - 5) + 0
+        if (now - ts > 1800 || val("project") != p) next
+        f = val("detail"); gsub(/\\\\/, "/", f)
+        if (f !~ /^[A-Za-z0-9._\/-]+$/ || length(f) > 200 || f ~ /^\// || f ~ /(^|\/)\.\.(\/|$)/) next
+        b = val("branch"); if (b !~ /^[A-Za-z0-9._\/-]+$/ || length(b) > 200) b = "-"
+        last[b " " f] = ts }
+      END { for (k in last) { split(k, a, " "); print "EDITS " a[1] " " last[k] " " a[2] } }' | head -200
 }
 # The circuit breaker (the same as the clients'): a machine that delivered 5 messages this one rejected within 10
 # minutes is paused for 10 (paused/<machine> in this machine's state folder); while it is, what it brings isn't taken
@@ -748,6 +766,9 @@ ab_note_bad() {
   printf '%s\t%s\t%s\t%s\n' "$now" "-" "$1" "$n rejected messages from $1 in 10 minutes: nothing is taken from it for 10 minutes (it resumes by itself)" >> "$mail/rejected.log"
 }
 op_exchange() {
+  # The agent-bridge installed here first, before anything else (also with no clone): the client keeps it, and knows
+  # from it what this machine can take (a notify-idle subscription needs 0.12)
+  echo "AB_VER=$(ab_installed_version)"
   # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
   if [ -z "${AB_MACHINE:-}" ] && ! { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; }; then echo NOREPO; return 0; fi
   ab_init

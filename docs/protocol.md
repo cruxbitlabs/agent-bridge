@@ -91,6 +91,7 @@ next. The aim is that the next change starts from the same reasoning instead of 
   Claude Code's own auto-update doesn't go through this check, so with this one there is no need to turn that on.
 - **An MCP server comes with the plugin** (`.mcp.json`): four tools. `send_message`, `read_inbox`, `submit_task`
   and `task_status` each run the CLI once, and nothing is kept between calls. There is no tool that runs a command.
+  (0.12: ten tools, and the channel.)
 - **Pairing binds the tier.** What each side lets the other do (full, messages, or nothing) is in the commitment and
   the code (`agent-bridge-pair/2`). If the two sides don't agree on it, the owners see two different codes.
 
@@ -137,6 +138,47 @@ next. The aim is that the next change starts from the same reasoning instead of 
 - **An A2A Agent Card** (`.claude-plugin/agent-card.json`) describes the `ssh-mailbox` binding, its skills and the task
   state mapping. It is a file only: nothing listens.
 
+## What 0.12 changed (live messaging)
+
+Claude Code's own cross-session messaging (`SendMessage`, Remote Control) set the bar for how talking to another
+session feels: answer from where the message landed, hear when the other one is done, and two agents can't loop
+forever. 0.12 matches that over the LAN, for any agent CLI and any model provider, and goes past it where a link
+between machines allows.
+
+- **The MCP server is a two-way channel.** The plugin's server (`.mcp.json`) has ten tools now: `send_message`,
+  `reply`, `read_inbox`, `submit_task`, `task_update`, `task_status`, `sessions`, `notify_when_idle`, `project_log`
+  and `digest`, still none
+  that runs a command. It is also a Claude Code channel. Started as one (`--channels`, or the development flag while
+  channels are a preview), it pushes `watch`'s lines into the session as events, with `id`, `kind`,
+  `from_machine`, `from_session`, `thread`, `task` and `priority` as attributes, so an agent answers with `reply`
+  from the event. The event carries the one-line summary; the text comes through `read_inbox`, under the
+  peer-content header. One process writes the server's output (a lock on POSIX, one thread in PowerShell), so a
+  tool's answer and an event never mix.
+- **Exactly one path delivers, by itself.** The monitors and the channel both look at the Claude Code process they
+  run under: started with agent-bridge as a channel, the channel delivers and the monitors stay silent; otherwise
+  the reverse. `"watch": {"channel": true|false}` decides it instead. No `claude mcp add`, no config flag.
+- **Idle notices between machines.** `notify-idle <session>` (and the `notify_when_idle` tool) sends a `subscribe`
+  message. The other machine keeps it in `subscriptions/`, never shows it to a session, and its Stop and
+  SessionEnd hooks send one `status` back when that session goes idle or ends (at once if it is idle already).
+  Claude Code's `notify_when_idle` is for sessions on one machine. Nothing extra runs: the hooks start the client
+  only when a subscription waits. It lapses after 12 hours.
+- **A loop guard.** Messages agents write (note, request, reply, status, done) are looked at once more where a
+  session would be shown them:
+  - **Repeats:** the same sender, recipient, kind and text as a message taken in the last 10 minutes goes to
+    `repeats/`. It isn't counted against the peer.
+  - **A budget per thread:** past `"inbox": {"max_chain": N}` (20) messages in a thread since the owner last
+    prompted a session in the project (the prompt hook keeps a marker), the rest wait in `deferred/`. They come back
+    by themselves at the owner's next prompt or after 30 minutes. Nothing asks the owner.
+- **Who sent it, and how it runs.** The envelope may carry `sender: {agent, mode}`: the agent CLI and its permission
+  mode, from the sending session's own hooks. `read` shows it in the header, and says so when the sender runs
+  without permission prompts. It is the sending machine's word, under its signature; per-session certificates
+  (1.0) will make it the session's.
+- **Each side knows what the other can take.** Every exchange's answer starts with `AB_VER=`, the agent-bridge
+  installed on the peer, and the client keeps it in `.ver-<peer>` in the mailbox (`old` when an exchange answered
+  without one: a peer from before 0.12). A feature that needs a newer peer is refused at the sender with what to
+  update, instead of arriving as something the peer doesn't understand: `notify-idle` needs 0.12 there. Until the
+  first exchange it isn't known, and the message goes.
+
 ## Considered, and decided
 
 | Idea | Decision |
@@ -149,7 +191,12 @@ next. The aim is that the next change starts from the same reasoning instead of 
 | An "observe" tier (messages plus status and logs) | No. Jobs are scoped to the machine that asks, and an observe-only peer can't start any, so it would see almost nothing beyond what messages-only and `ping` already give. |
 | Capability tokens (Biscuit, macaroons, UCAN) | No. The machine that issues a right and the one that checks it belong to the same owner, so the key's own line and `serve` give the same guarantee. Narrower, delegated rights come in 1.0 as short-lived SSH certificates, made by OpenSSH's own `ssh-keygen`. |
 | An A2A (Agent2Agent) server | No. A2A is for agents of different organizations over HTTP, and running one would open a port for a problem agent-bridge doesn't have. Task states map onto A2A's (below), and 0.10 writes a static Agent Card file describing the link, with no listener. |
-| An MCP tool server | Yes, as a stateless shim in 0.9: four tools (send a message, read the inbox, submit a task, a task's status) and no run-command tool. It runs inside Claude Code, which is already there, and it calls the CLI once per request. |
+| An MCP tool server | Yes, as a stateless shim in 0.9, with no run-command tool. It runs inside Claude Code, which is already there, and it calls the CLI once per request. 0.12 gives it eight tools and makes it the channel. |
+| Relaying Claude Code's permission prompts to another machine (`claude/channel/permission`) | No. Any agent that can run the CLI could then turn a message into the owner's approval, and Claude Code's own rule is that a message from another session never counts as consent. `watch` says when a peer's session waits for its owner; answering it from a phone is Remote Control's job, and the two combine. |
+| A phone or web view of the machines | No. It needs a listening port or a relay, a third party either way. Remote Control already does it for Claude Code sessions. |
+| A resident daemon on each machine, to deliver while no session is open | No. Messages wait in the outbox for as long as it takes, and the next session's monitor takes them in within a second. A process that is always running is more to secure, for a gap the outbox already covers. |
+| Delivering into Claude Code's own per-session inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET`) | Not yet. Only its first, authenticating line is documented, not the message itself, and the channel already starts a turn in an idle session. Taken up if Claude Code documents the format. |
+| Holding a message from a session that runs without permission prompts (Claude Code's default between sessions) | No. A hold waits for the owner. The read header says how the sender runs, and the loop guard limits what any sender can start. |
 | UUIDv7 message ids | No. Ids are already unique and time-ordered (`<time>-<machine>-<random>`), and every machine drops a repeat by id. A new format would add churn for nothing. |
 | A 256 KB cap per message | No. Attachments are already capped at 256 KB in all; a message (text, data and attachments together) stays capped at 1 MB. |
 | Keys that expire after 90 days and rotate every 30 | Folded into 1.0's owner certificate authority. Rotating raw keys means editing `authorized_keys` on both sides on a schedule, where one failed step locks a machine out, and on Windows an administrator's key file needs elevation. Short-lived certificates renew by themselves and need neither. Expiry without rotation would only lock machines out. |
@@ -180,13 +227,14 @@ held to the same answers by `tests/fixtures/messages`) checks it before anything
 |---|---|
 | `id` | `<time>-<machine>-<random>`: unique, time-ordered; a repeat is dropped by id at every step |
 | `from`, `to` | `<machine>/<session>`; `from`'s machine must be the one that delivered it, and the signer |
-| `kind` | note, request, reply, status, done, task, ack (a newer sender's new kind is still a message) |
+| `kind` | note, request, reply, status, done, task, ack, subscribe (`data.session`: whose idle notice is asked for), log (`data.type`: decision, finding, warning or note); a newer sender's new kind is still a message |
 | `created_at`, `created_epoch` | when it was written |
 | `seq`, `thread`, `reply_to` | order per peer (gaps show a lost message), the conversation, what it answers |
 | `subject`, `body` | text, redacted of secrets before it left |
 | `priority`, `due_at`, `expires_epoch` | `expires_epoch`: after it, the message is dropped unread |
 | `task`, `data` | a task event: `data.event` (and its other fields) |
 | `refs`, `attachments` | a job and branch; files (name, size, sha256, base64; 256 KB in all) |
+| `sender` | optional: `{agent, mode}`, the sending session's agent CLI and permission mode (one word each) |
 
 **How it travels.** An exchange carries each message as a line:
 - `<id> TAB <message, base64> TAB <signature, base64>` from the asker;

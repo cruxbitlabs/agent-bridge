@@ -105,8 +105,10 @@ Nothing touches the network or another machine until you pair. From the moment i
   of each prompt. `"activity": {"level": "off"}` in `~/.config/agent-bridge/peers.json` turns them off. One more
   hook runs at a session's start, before its first answer: it gives the session one line when unread messages from
   other machines wait in the project's mailbox (their count, never their text).
-- **An MCP server** (`.mcp.json`): four tools for the session's agent: `send_message`, `read_inbox`, `submit_task`,
-  `task_status`. Each runs the CLI once; none runs a command.
+- **An MCP server** (`.mcp.json`): tools for the session's agent (`send_message`, `reply`, `read_inbox`,
+  `submit_task`, `task_update`, `task_status`, `sessions`, `notify_when_idle`). Each runs the CLI once; none runs a
+  command. The same server is a two-way Claude Code channel in a session started with it as one
+  ([Messages and tasks](messages-and-tasks.md#tools-and-a-two-way-claude-code-channel)).
 - **A monitor** (`monitors/monitors.json`) runs `agent-bridge watch --new --quiet` in each session, which delivers
   [messages and task events](messages-and-tasks.md) from other machines into the session as they arrive. Outside a
   git repository, with no peers, or with `"watch": {"auto": false}`, it stays silent.
