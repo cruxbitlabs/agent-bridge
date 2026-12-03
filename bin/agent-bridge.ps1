@@ -755,15 +755,15 @@ function Protect-KeyFile([string]$Path) {   # this user (and SYSTEM) alone: Open
     } catch { }
 }
 function Get-SignPub {
-    if (-not (Test-Path -LiteralPath "$SignKey.pub") -and $KeygenExe) {
+    if (-not (Test-Path -LiteralPath "$script:SignKey.pub") -and $KeygenExe) {
         try {
-            [void](New-Item -ItemType Directory -Force (Split-Path $SignKey))
-            $psi = [Diagnostics.ProcessStartInfo]::new($KeygenExe); $psi.CreateNoWindow = $true; foreach ($a in '-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge-sign $Self", '-f', $SignKey) { $psi.ArgumentList.Add($a) }
+            [void](New-Item -ItemType Directory -Force (Split-Path $script:SignKey))
+            $psi = [Diagnostics.ProcessStartInfo]::new($KeygenExe); $psi.CreateNoWindow = $true; foreach ($a in '-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge-sign $Self", '-f', $script:SignKey) { $psi.ArgumentList.Add($a) }
             $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-            $pr = [Diagnostics.Process]::Start($psi); $pr.StandardInput.Close(); [void]$pr.WaitForExit(15000); Protect-KeyFile $SignKey
+            $pr = [Diagnostics.Process]::Start($psi); $pr.StandardInput.Close(); [void]$pr.WaitForExit(15000); Protect-KeyFile $script:SignKey
         } catch { }
     }
-    if (Test-Path -LiteralPath "$SignKey.pub") { $f = ([IO.File]::ReadAllText("$SignKey.pub").Trim() -split '\s+'); if ($f.Count -ge 2) { return "$($f[0]) $($f[1])" } }
+    if (Test-Path -LiteralPath "$script:SignKey.pub") { $f = ([IO.File]::ReadAllText("$script:SignKey.pub").Trim() -split '\s+'); if ($f.Count -ge 2) { return "$($f[0]) $($f[1])" } }
     ''
 }
 function Get-ESigners { Join-Path (Split-Path -Parent $UserCfg) 'allowed_signers.events' }
@@ -782,7 +782,7 @@ function New-Esig([string]$File, [string]$Id) {   # $true when it has an event s
     $raw = try { [IO.File]::ReadAllText($File) } catch { return $false }
     if ($raw -cnotmatch '"kind": *"(task|log)"' -or $raw -cnotmatch ('"from": *"' + [regex]::Escape($Self) + '/')) { return $false }
     if (-not (Get-SignPub)) { return $false }
-    $r = Invoke-Keygen @('-Y', 'sign', '-q', '-f', $SignKey, '-n', 'agent-bridge-event') $File
+    $r = Invoke-Keygen @('-Y', 'sign', '-q', '-f', $script:SignKey, '-n', 'agent-bridge-event') $File
     if ($r.Code -or -not $r.Out) { return $false }
     [void](New-Item -ItemType Directory -Force "$Mail/esigs"); [IO.File]::WriteAllText($sf, $r.Out); $true
 }
@@ -1508,7 +1508,7 @@ function Invoke-RelayOut([string]$To) {   # what waits for <To>, which can't be 
                 $node['route'] = [System.Text.Json.Nodes.JsonArray]::new([System.Text.Json.Nodes.JsonNode[]]@([System.Text.Json.Nodes.JsonValue]::Create($r)))
                 $o = [System.Text.Json.JsonSerializerOptions]::new(); $o.Encoder = [System.Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping
                 $rf = Join-Path $Tmp "route-$($f.BaseName).json"; [IO.File]::WriteAllText($rf, $node.ToJsonString($o) + "`n")
-                $sg = Invoke-Keygen @('-Y', 'sign', '-q', '-f', $SignKey, '-n', 'agent-bridge-event') $rf
+                $sg = Invoke-Keygen @('-Y', 'sign', '-q', '-f', $script:SignKey, '-n', 'agent-bridge-event') $rf
                 if ($sg.Code -or -not $sg.Out) { continue }
                 [void]$fwd.Append("$To`t$($f.BaseName)`t$(B64File $rf)`t$([Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($sg.Out)))`n")
             }
@@ -1550,14 +1550,14 @@ function Get-ExchangeVars {
     $script:ExGot = @(); $script:ExRefused = @(); $script:ExNoRepo = $false; $script:ExLive = $null; $script:ExMore = $false   # ExLive: the peer's live sessions, when it listed them
     $ob = "$Mail/outbox/$Peer"; if (-not (Test-Path -LiteralPath $ob)) { [void](New-Item -ItemType Directory -Force $ob) }
     $max = 50; if ($env:AGENT_BRIDGE_TEST_BATCH -match '^\d{1,6}$') { $max = [int]$env:AGENT_BRIDGE_TEST_BATCH }
-    $n = 0; $bytes = 0L; $signKey = $null; $esigs = [Collections.Generic.List[string]]::new()
+    $n = 0; $bytes = 0L; $msgKey = $null; $esigs = [Collections.Generic.List[string]]::new()   # ($msgKey, never $signKey: names ignore case, so the functions called below would read it as the machines $SignKey)
     $lines = foreach ($f in @(Get-ChildItem -LiteralPath $ob -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
         if ($n -ge $max -or $bytes -gt 8000000) { $script:ExMore = $true; break }
         $n++; $bytes += $f.Length
-        if ($null -eq $signKey) { $signKey = Get-MyKeyFor $Peer }   # (each message with its signature: "<id> <message> <signature>")
+        if ($null -eq $msgKey) { $msgKey = Get-MyKeyFor $Peer }   # (each message with its signature: "<id> <message> <signature>")
         # (a task event or log entry: its author's event signature beside it, made now when this machine wrote it: D2)
         if (New-Esig $f.FullName $f.BaseName) { $esigs.Add("$($f.BaseName)`t$(B64File "$Mail/esigs/$($f.BaseName).sig")") }
-        "$($f.BaseName)`t" + (B64File $f.FullName) + "`t" + (Get-SigB64 $f.FullName $signKey)
+        "$($f.BaseName)`t" + (B64File $f.FullName) + "`t" + (Get-SigB64 $f.FullName $msgKey)
     }
     $w = if ($n -eq 0 -and $script:ExWait -gt 0) { [Math]::Min(45, [int]$script:ExWait) } else { 0 }
     $vars = [ordered]@{ AB_INCOMING = (B64 ((@($lines) -join "`n") + "`n")); AB_WAIT = "$w"; AB_MSG_DEFS = $MsgDefs }
