@@ -46,5 +46,11 @@ don't parse. `--uninstall` removes only what `integrate` made.
   when Codex asks, or allow network access in its config. That's the owner's choice.
 - **Grok Build** also reads Claude Code plugins and marketplaces as they are.
 
+**New mail reaches them too.** These CLIs have no monitor or channel, so the hooks also add a pull before each prompt
+(`hook pull`: Codex's and Grok's `UserPromptSubmit`, Gemini CLI's `BeforeAgent`). When a message, or a project log
+entry, came since that session was last told, the agent gets the same line Claude Code gets at a session's start (how
+many wait, how many are urgent or for this session) as the hook's `additionalContext`; otherwise nothing. Run
+`integrate <cli>` again after updating agent-bridge to add it.
+
 Messages and tasks work the same between any two agents: a task created by Claude Code on the laptop can be taken by
 Codex on the build machine.

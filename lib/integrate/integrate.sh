@@ -131,15 +131,17 @@ hooks_json() {
   local c=$1
   case $c in
     # (Codex 0.172: PermissionRequest runs when it is about to ask its owner for approval; Stop when a turn ends)
+    # (pull: before each prompt, the mail that came since the session was last told, as its additionalContext)
     codex) "$jq" -n --arg t "$(hook_cmd tool codex)" --arg p "$(hook_cmd prompt codex)" --arg s "$(hook_cmd stop codex)" --arg n "$(hook_cmd notify codex)" \
-        --arg b "$(hook_cmd session-start codex)" --arg e "$(hook_cmd session-end codex)" \
+        --arg b "$(hook_cmd session-start codex)" --arg e "$(hook_cmd session-end codex)" --arg u "$(hook_cmd pull codex)" \
       '{hooks: {PostToolUse: [{matcher: "*", hooks: [{type: "command", command: $t}]}], PermissionRequest: [{matcher: "*", hooks: [{type: "command", command: $n}]}],
-                UserPromptSubmit: [{hooks: [{type: "command", command: $p}]}], Stop: [{hooks: [{type: "command", command: $s}]}],
+                UserPromptSubmit: [{hooks: [{type: "command", command: $p}, {type: "command", command: $u}]}], Stop: [{hooks: [{type: "command", command: $s}]}],
                 SessionStart: [{hooks: [{type: "command", command: $b}]}], SessionEnd: [{hooks: [{type: "command", command: $e}]}]}}' ;;
-    gemini) "$jq" -n --arg t "$(hook_cmd tool gemini)" --arg s "$(hook_cmd session-start gemini)" --arg e "$(hook_cmd session-end gemini)" \
-      '{hooks: {AfterTool: [{matcher: "*", hooks: [{type: "command", command: $t}]}], SessionStart: [{hooks: [{type: "command", command: $s}]}], SessionEnd: [{hooks: [{type: "command", command: $e}]}]}}' ;;
-    grok) "$jq" -n --arg t "$(hook_cmd tool grok)" --arg p "$(hook_cmd prompt grok)" --arg s "$(hook_cmd stop grok)" \
-      '{hooks: {PostToolUse: [{matcher: "*", hooks: [{type: "command", command: $t}]}], UserPromptSubmit: [{hooks: [{type: "command", command: $p}]}], Stop: [{hooks: [{type: "command", command: $s}]}]}}' ;;
+    gemini) "$jq" -n --arg t "$(hook_cmd tool gemini)" --arg s "$(hook_cmd session-start gemini)" --arg e "$(hook_cmd session-end gemini)" --arg u "$(hook_cmd pull gemini)" \
+      '{hooks: {AfterTool: [{matcher: "*", hooks: [{type: "command", command: $t}]}], SessionStart: [{hooks: [{type: "command", command: $s}]}], SessionEnd: [{hooks: [{type: "command", command: $e}]}],
+                BeforeAgent: [{matcher: "*", hooks: [{type: "command", command: $u}]}]}}' ;;
+    grok) "$jq" -n --arg t "$(hook_cmd tool grok)" --arg p "$(hook_cmd prompt grok)" --arg s "$(hook_cmd stop grok)" --arg u "$(hook_cmd pull grok)" \
+      '{hooks: {PostToolUse: [{matcher: "*", hooks: [{type: "command", command: $t}]}], UserPromptSubmit: [{hooks: [{type: "command", command: $p}, {type: "command", command: $u}]}], Stop: [{hooks: [{type: "command", command: $s}]}]}}' ;;
   esac
 }
 # Drop our entries from a hooks object (any command that runs an agent-bridge hook), keeping everything else

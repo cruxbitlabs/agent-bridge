@@ -153,13 +153,16 @@ function Get-HookCmd([string]$ev, [string]$c) {
 }
 function Get-Hooks([string]$c) {
     $e = { param($cmd, [bool]$m) $x = [ordered]@{ hooks = @([ordered]@{ type = 'command'; command = $cmd }) }; if ($m) { $x = [ordered]@{ matcher = '*' } + $x }; , @($x) }
+    # (pull: before each prompt, the mail that came since the session was last told, as its additionalContext)
+    $e2 = { param($cmd, $cmd2) , @([ordered]@{ hooks = @([ordered]@{ type = 'command'; command = $cmd }, [ordered]@{ type = 'command'; command = $cmd2 }) }) }
     switch ($c) {
         # (Codex 0.172: PermissionRequest runs when it is about to ask its owner for approval; Stop when a turn ends)
         'codex' { [ordered]@{ PostToolUse = (& $e (Get-HookCmd tool codex) $true); PermissionRequest = (& $e (Get-HookCmd notify codex) $true)
-                UserPromptSubmit = (& $e (Get-HookCmd prompt codex) $false); Stop = (& $e (Get-HookCmd stop codex) $false)
+                UserPromptSubmit = (& $e2 (Get-HookCmd prompt codex) (Get-HookCmd pull codex)); Stop = (& $e (Get-HookCmd stop codex) $false)
                 SessionStart = (& $e (Get-HookCmd session-start codex) $false); SessionEnd = (& $e (Get-HookCmd session-end codex) $false) } }
-        'gemini' { [ordered]@{ AfterTool = (& $e (Get-HookCmd tool gemini) $true); SessionStart = (& $e (Get-HookCmd session-start gemini) $false); SessionEnd = (& $e (Get-HookCmd session-end gemini) $false) } }
-        'grok' { [ordered]@{ PostToolUse = (& $e (Get-HookCmd tool grok) $true); UserPromptSubmit = (& $e (Get-HookCmd prompt grok) $false); Stop = (& $e (Get-HookCmd stop grok) $false) } }
+        'gemini' { [ordered]@{ AfterTool = (& $e (Get-HookCmd tool gemini) $true); SessionStart = (& $e (Get-HookCmd session-start gemini) $false); SessionEnd = (& $e (Get-HookCmd session-end gemini) $false)
+                BeforeAgent = (& $e (Get-HookCmd pull gemini) $true) } }
+        'grok' { [ordered]@{ PostToolUse = (& $e (Get-HookCmd tool grok) $true); UserPromptSubmit = (& $e2 (Get-HookCmd prompt grok) (Get-HookCmd pull grok)); Stop = (& $e (Get-HookCmd stop grok) $false) } }
     }
 }
 # Our entries out of a hooks map (any command that runs an agent-bridge hook), everything else kept
