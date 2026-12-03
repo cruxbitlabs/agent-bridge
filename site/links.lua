@@ -46,5 +46,16 @@ function Pandoc(doc)
     doc.meta.title = pandoc.utils.stringify(blocks[1].content)
     blocks:remove(1)
   end
+  -- the docs overview has only short lines: say what it is
+  doc.meta.pagedesc = pandoc.RawInline("html", "Documentation for agent-bridge: install, pairing, jobs, messages and tasks, the monitor, every command and config key, security and troubleshooting.")
+  -- the first paragraph, plain and cut at a word under 160 characters, is the page's description
+  for _, b in ipairs(blocks) do
+    local t = b.t == "Para" and pandoc.utils.stringify(b):gsub("%s+", " ") or ""
+    if #t >= 50 then
+      if #t > 158 then t = t:sub(1, 157):gsub("%s+%S*$", ""):gsub("[%.,;:]$", "") .. "…" end
+      doc.meta.pagedesc = pandoc.RawInline("html", t:gsub("&", "&amp;"):gsub('"', "&quot;"):gsub("<", "&lt;"))
+      break
+    end
+  end
   return doc
 end

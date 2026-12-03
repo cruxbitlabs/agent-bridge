@@ -95,7 +95,16 @@ for lang in present:
     for k, v in s.items():
         # plain strings may land in attributes: escape them; strings with markup are only used as element content
         page = page.replace("{{" + k + "}}", v if "<" in v else html.escape(v, quote=True))
-    fill = {"r": r, "lang": lang["code"], "version": version, "url": page_url(lang), "site": site,
+    jsonld = {"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "agent-bridge",
+              "applicationCategory": "DeveloperApplication", "keywords": s["meta_keywords"], "operatingSystem": "macOS, Windows, Linux",
+              "softwareVersion": version, "description": s["meta_description"], "url": page_url(lang),
+              "inLanguage": lang["code"], "license": "https://www.gnu.org/licenses/agpl-3.0.html",
+              "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+              "codeRepository": "https://github.com/cruxbitlabs/agent-bridge",
+              "author": {"@type": "Organization", "name": "Cruxbit Labs"}, "image": site + "assets/og.png"}
+    jsonld_html = ('<script type="application/ld+json">' + json.dumps(jsonld, ensure_ascii=False).replace("</", "<\\/")
+                   + "</script>")
+    fill = {"jsonld": jsonld_html, "r": r, "lang": lang["code"], "version": version, "url": page_url(lang), "site": site,
             "home": home(lang), "alternates": alternates, "langmenu": menu, "og_locale": lang["og"],
             "suggest": offer_html if not lang["dir"] and offer else ""}
     for k, v in fill.items():
@@ -108,4 +117,17 @@ for lang in present:
     with open(os.path.join(folder, "index.html"), "w", encoding="utf-8", newline="\n") as f:
         f.write(page)
     count += 1
+# robots.txt and a sitemap: every language's landing page (with its alternates) and every docs page
+docs = sorted(f[:-3] for f in os.listdir(os.path.join(here, "..", "docs")) if f.endswith(".md"))
+alts = "".join(f'<xhtml:link rel="alternate" hreflang="{l["code"]}" href="{page_url(l)}"/>' for l in present)
+urls = [f"<url><loc>{page_url(l)}</loc>{alts}<changefreq>weekly</changefreq><priority>1.0</priority></url>" for l in present]
+urls += [f"<url><loc>{site}docs/{'index' if d == 'README' else d}.html</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>"
+         for d in docs]
+NL = "\n"
+with open(os.path.join(out, "sitemap.xml"), "w", encoding="utf-8", newline=NL) as f:
+    f.write('<?xml version="1.0" encoding="UTF-8"?>' + NL
+            + '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">' + NL
+            + NL.join(urls) + NL + "</urlset>" + NL)
+with open(os.path.join(out, "robots.txt"), "w", encoding="utf-8", newline=NL) as f:
+    f.write("User-agent: *" + NL + "Allow: /" + NL + NL + f"Sitemap: {site}sitemap.xml" + NL)
 print(f"render: the landing page in {count} language(s): {', '.join(l['code'] for l in present)}")

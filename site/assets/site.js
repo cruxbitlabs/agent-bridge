@@ -88,286 +88,60 @@
     byId.forEach((_, id) => { const el = document.getElementById(id); if (el) io.observe(el); });
   }
 
-  // the hero: the whole story in one drawing, a pure function of the time, so a chapter can be jumped to.
-  // 01 discover (mDNS rings find the machines), 02 pair (a code on both sides), 03 offload (a bundle goes over, the
-  // steps run, the results come back), 04 hand over (a task to the agent on linuxbox), 05 each machine updates itself
-  const stage = document.querySelector("[data-stage]");
-  if (stage) {
-    const canvas = stage.querySelector("canvas"), ctx = canvas.getContext("2d");
-    const card = {};
-    stage.querySelectorAll("[data-m]").forEach((el) => {
-      card[el.dataset.m] = { el, l1: el.querySelector(".l1"), l2: el.querySelector(".l2"), bar: el.querySelector(".mbar"),
-        fill: el.querySelector(".mbar i"), last: {} };
-    });
-    const names = ["laptop", "buildbox", "linuxbox", "mini"];
-    const ip = { laptop: "192.0.2.10", buildbox: "192.0.2.20", linuxbox: "192.0.2.30", mini: "192.0.2.40" };
+  // the hero: a hand-drawn story. Every stroke and note carries data-t="in,dur[,out]" (seconds into the loop):
+  // strokes draw themselves, notes settle in, the package and the sticky note travel along their path.
+  // A pure function of the time, so a chapter can be jumped to, and shown as a still with reduced motion.
+  const sketch = document.querySelector("[data-sketch]");
+  if (sketch) {
+    const D = [5, 5, 7, 5, 4];
+    const START = D.map((_, i) => D.slice(0, i).reduce((a, b) => a + b, 0));
+    const TOTAL = START[4] + D[4];
+    const clamp = (v) => Math.max(0, Math.min(1, v));
+    const ease = (u) => (u < 0.5 ? 4 * u * u * u : 1 - (-2 * u + 2) ** 3 / 2);   // a pen: slow in, quick, slow out
+    const glide = (u) => -(Math.cos(Math.PI * u) - 1) / 2;
     const btns = [...document.querySelectorAll("[data-ph]")];
     const capEl = document.querySelector("[data-cap]");
     const capsT = document.querySelector("template[data-caps]");
     const caps = capsT ? [...capsT.content.querySelectorAll("span")].map((x) => x.textContent) : [];
-    const prompt = stage.dataset.prompt || "";
-    const version = stage.dataset.version || "";
-    const D = [4.8, 4.8, 6.8, 5.2, 3.8];
-    const START = D.map((_, i) => D.slice(0, i).reduce((a, b) => a + b, 0));
-    const TOTAL = START[4] + D[4];
-    const clamp = (v) => Math.max(0, Math.min(1, v));
-    const ease = (u) => u * u * (3 - 2 * u);
-    const rand = (k) => { const x = Math.sin(k * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };   // seeded
-
-    let W = 0, H = 0, hub = { x: 0, y: 0 }, s = 1;
-    const pins = {}, ctrl = {}, C = {};
-    const hex = (h, a) => {
-      const n = parseInt(h.replace("#", ""), 16);
-      return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
-    };
-    function colors() {
-      const cs = getComputedStyle(stage.closest(".hero-field") || stage);
-      ["ink", "blue", "green", "orange", "purple", "muted"].forEach((k) => { C[k] = cs.getPropertyValue("--st-" + k).trim() || "#1c58d6"; });
-    }
-    function layout() {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      W = stage.clientWidth; H = stage.clientHeight;
-      canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      s = Math.max(0.62, Math.min(W / 620, 1));
-      hub = { x: W * 0.5, y: H * 0.38 };
-      names.forEach((n) => {
-        const el = card[n].el, above = el.offsetTop + el.offsetHeight / 2 < hub.y;
-        const p = { x: el.offsetLeft + el.offsetWidth / 2, y: above ? el.offsetTop + el.offsetHeight : el.offsetTop };
-        pins[n] = p;
-        ctrl[n] = { x: hub.x + (p.x - hub.x) * 1.08, y: hub.y + (p.y - hub.y) * 0.12 };
-      });
-    }
-    const quad = (a, c, b, u) => ({ x: (1 - u) * (1 - u) * a.x + 2 * (1 - u) * u * c.x + u * u * b.x,
-                                     y: (1 - u) * (1 - u) * a.y + 2 * (1 - u) * u * c.y + u * u * b.y });
-    const core = () => ({ x: hub.x, y: hub.y + 3 });
-    // a route between two machines: down one spoke into the LAN, out along the other
-    const route = (a, b, u) => (u < 0.5 ? quad(pins[a], ctrl[a], core(), u * 2) : quad(core(), ctrl[b], pins[b], u * 2 - 1));
-
-    function dot(x, y, r, color) { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832); ctx.fill(); }
-
-    function drawDecor() {
-      // scattered dust, and dotted lines rising above the hub, like a data column
-      for (let k = 0; k < 90; k++) {
-        const x = rand(k) * W, y = rand(k + 500) * H * 0.95;
-        if (Math.hypot((x - hub.x) / 1.6, y - hub.y) < 110 * s) continue;
-        dot(x, y, 0.6 + rand(k + 900) * 0.9, hex(k % 7 ? C.blue : C.green, 0.12 + rand(k + 77) * 0.18));
-      }
-      ctx.setLineDash([1, 5]); ctx.lineWidth = 1;
-      for (let k = 0; k < 9; k++) {
-        const x = hub.x + (k - 4) * 22 * s + rand(k + 40) * 10, top = hub.y - 70 * s - rand(k + 60) * 170 * s;
-        ctx.strokeStyle = hex(k % 3 ? C.blue : C.green, 0.3);
-        ctx.beginPath(); ctx.moveTo(x, hub.y - 30 * s); ctx.lineTo(x, top); ctx.stroke();
-        dot(x, top, 1.6, hex(k % 3 ? C.blue : C.green, 0.6));
-      }
-      ctx.setLineDash([]);
-    }
-
-    function drawHub(t, activity) {
-      // the rings: dots on ellipses, each turning at its own speed, brighter in front
-      for (let i = 0; i < 11; i++) {
-        const rx = (48 + i * 15) * s, ry = rx * 0.33, n = Math.floor(rx * 0.5), spin = t * (0.32 - i * 0.022);
-        for (let j = 0; j < n; j++) {
-          const a = (j / n) * 6.2832 + spin, front = Math.sin(a) > 0;
-          const alpha = (front ? 0.75 : 0.28) * (1 - i / 13) * (0.75 + 0.25 * activity);
-          dot(hub.x + Math.cos(a) * rx, hub.y + Math.sin(a) * ry, front ? 1.35 : 1, hex((j + i) % 6 === 0 ? C.green : C.blue, alpha));
-        }
-      }
-      // the well: nested ellipses, deeper and darker
-      for (let k = 0; k < 6; k++) {
-        const rx = (46 - k * 6.5) * s, ry = rx * 0.36;
-        ctx.fillStyle = hex(C.blue, 0.1 + k * 0.13);
-        ctx.beginPath(); ctx.ellipse(hub.x, hub.y + k * 2.6 * s, rx, ry, 0, 0, 6.2832); ctx.fill();
-      }
-      ctx.strokeStyle = hex(C.blue, 0.7); ctx.lineWidth = 1.2;
-      ctx.beginPath(); ctx.ellipse(hub.x, hub.y, 47 * s, 47 * s * 0.33, 0, 0, 6.2832); ctx.stroke();
-      // work rising out of the well
-      for (let k = 0; k < 70; k++) {
-        const period = 2.2 + rand(k) * 1.4, ph = ((t + rand(k + 3) * period) % period) / period;
-        const lift = (60 + rand(k + 8) * 150) * s;
-        const x = hub.x + (rand(k + 11) - 0.5) * 70 * s + Math.sin(ph * 6 + k) * 3;
-        const a = (k < 18 ? 0.35 : activity) * (1 - ph) * 0.85;
-        if (a > 0.02) dot(x, hub.y - 6 - ph * lift, 1.2, hex(k % 4 ? C.blue : C.green, a));
-      }
-    }
-
-    function spoke(n, alpha) {
-      if (alpha <= 0) return;
-      const a = pins[n], c = ctrl[n], b = core();
-      ctx.setLineDash([1.5, 4.5]); ctx.lineWidth = 1; ctx.strokeStyle = hex(C.blue, alpha);
-      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.quadraticCurveTo(c.x, c.y, b.x, b.y); ctx.stroke();
-      ctx.setLineDash([]);
-    }
-    function lock(x, y, alpha) {
-      ctx.fillStyle = hex(C.blue, alpha); ctx.strokeStyle = hex(C.blue, alpha); ctx.lineWidth = 1.3;
-      ctx.beginPath(); ctx.arc(x, y - 3, 2.6, Math.PI, 0); ctx.stroke();
-      ctx.fillRect(x - 3.6, y - 2.6, 7.2, 5.6);
-    }
-    function link(a, b, progress, alpha) {   // a paired link, drawn as far as progress
-      if (progress <= 0) return;
-      ctx.strokeStyle = hex(C.blue, alpha); ctx.lineWidth = 1.6; ctx.beginPath();
-      const steps = 60;
-      for (let i = 0; i <= steps * progress; i++) { const p = route(a, b, i / steps); if (i) ctx.lineTo(p.x, p.y); else ctx.moveTo(p.x, p.y); }
-      ctx.stroke();
-      if (progress >= 1) [0.16, 0.84].forEach((u) => { const p = route(a, b, u); lock(p.x, p.y, alpha); });   // key-only
-    }
-    function flow(a, b, now, t0, t1, color) {   // particles along a route, sent between t0 and t1
-      for (let k = 0, st = t0; st <= t1; k++, st += 0.075) {
-        const age = now - st;
-        if (age < 0 || age > 1) continue;
-        const u = ease(age), off = (rand(k + st * 10) - 0.5) * 7;
-        for (let tr = 0; tr < 3; tr++) {
-          const q = route(a, b, Math.max(0, u - tr * 0.025));
-          dot(q.x + off, q.y + off * 0.4, 2.2 - tr * 0.6, hex(color, 0.9 - tr * 0.28));
-        }
-      }
-    }
-    function ripples(n, pt) {   // mDNS announcements: dotted rings from the machine
-      const p = pins[n];
-      for (let r = 0; r < 3; r++) {
-        const age = pt - r * 0.9;
-        if (age < 0 || age > 2.6) continue;
-        const rad = age * 230 * s;
-        ctx.setLineDash([1.5, 5]); ctx.lineWidth = 1.2; ctx.strokeStyle = hex(C.green, 0.5 * (1 - age / 2.6));
-        ctx.beginPath(); ctx.ellipse(p.x, p.y, rad, rad * 0.62, 0, 0, 6.2832); ctx.stroke();
-      }
-      ctx.setLineDash([]);
-    }
-    function spinner(n, u) {   // updating itself: an arc turning on its pin, then a check
-      const p = pins[n];
-      if (u < 1) {
-        ctx.strokeStyle = hex(C.green, 0.9); ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.arc(p.x, p.y, 9, u * 12, u * 12 + 4); ctx.stroke();
-      } else {
-        dot(p.x, p.y, 8, hex(C.green, 0.95));
-        ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.8;
-        ctx.beginPath(); ctx.moveTo(p.x - 3.5, p.y); ctx.lineTo(p.x - 1, p.y + 2.6); ctx.lineTo(p.x + 3.6, p.y - 2.6); ctx.stroke();
-      }
-    }
-
-    // the cards' text, set only when it changes
-    const esc = (v) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-    function set(n, st) {
-      const c = card[n], l = c.last;
-      ["on", "hot", "dim"].forEach((k) => { if (!!st[k] !== l[k]) { c.el.classList.toggle(k, !!st[k]); l[k] = !!st[k]; } });
-      const h1 = st.l1 || "", h2 = st.l2 || "";
-      if (h1 !== l.l1) { c.l1.innerHTML = h1; l.l1 = h1; }
-      if (h2 !== l.l2) { c.l2.innerHTML = h2; l.l2 = h2; }
-      const bar = st.bar == null ? "" : st.bar.toFixed(3) + (st.barKind || "");
-      if (bar !== l.bar) {
-        c.bar.style.visibility = st.bar == null ? "hidden" : "visible";
-        c.fill.style.width = ((st.bar || 0) * 100).toFixed(1) + "%";
-        c.bar.classList.toggle("done", st.barKind === "done"); c.bar.classList.toggle("msgs", st.barKind === "msgs");
-        l.bar = bar;
-      }
-    }
-    const ok = (v) => `<span class="ok">${v}</span>`;
-    const code = (v) => `<span class="code">CODE ${v}</span>`;
-    const msg = (v) => `<span class="msg">${v}</span>`;
-    const paired = () => ({ on: 1, l1: ok("✓ paired"), l2: "idle" });
-    const unpaired = () => ({ on: 1, dim: 1, l1: "found · mDNS", l2: "not paired" });
-    const stagger = { laptop: 0, buildbox: 0.14, linuxbox: 0.28, mini: 0.42 };
-
+    const items = [...sketch.querySelectorAll("[data-t]")].map((el) => {
+      const [a, d, o] = el.dataset.t.split(",").map(Number);
+      const it = { el, a, d: d || 0.001, o: Number.isFinite(o) ? o : null, kind: el.classList.contains("ink") ? "ink" : el.dataset.move ? "move" : "fade" };
+      if (it.kind === "move") { it.path = sketch.querySelector("#" + el.dataset.move); it.len = it.path ? it.path.getTotalLength() : 0; }
+      return it;
+    });
+    let lastPh = -1;
     function frame(T) {
-      const ph = T < START[1] ? 0 : T < START[2] ? 1 : T < START[3] ? 2 : T < START[4] ? 3 : 4;
-      const pt = T - START[ph], p = pt / D[ph];
-      ctx.clearRect(0, 0, W, H);
-      drawDecor();
-      // discovery: a machine is found when the first ring reaches it
-      const found = {};
-      names.forEach((n) => {
-        if (n === "laptop") { found[n] = 1; return; }
-        const d = Math.hypot(pins[n].x - pins.laptop.x, (pins[n].y - pins.laptop.y) / 0.62);
-        found[n] = ph > 0 ? 1 : clamp((pt * 230 * s - d) / 60);
-      });
-      const activity = ph === 2 ? (p > 0.4 && p < 0.86 ? 1 : 0.35) : ph === 3 && p > 0.45 && p < 0.85 ? 0.7 : 0.15;
-      drawHub(T, activity);
-      names.forEach((n) => spoke(n, 0.45 * found[n]));
-      if (ph === 0) ripples("laptop", pt);
-      // pair links: buildbox, then linuxbox (mini is found, never paired)
-      const lb = ph === 1 ? clamp((p - 0.05) / 0.3) : ph > 1 ? 1 : 0;
-      const ll = ph === 1 ? clamp((p - 0.56) / 0.3) : ph > 1 ? 1 : 0;
-      link("laptop", "buildbox", lb, ph === 2 ? 0.85 : 0.5);
-      link("laptop", "linuxbox", ll, ph === 3 ? 0.85 : 0.5);
-      if (ph === 2) {
-        flow("laptop", "buildbox", pt, D[2] * 0.26, D[2] * 0.4, C.blue);
-        flow("buildbox", "laptop", pt, D[2] * 0.84, D[2] * 0.93, C.green);
+      for (const it of items) {
+        const p = clamp((T - it.a) / it.d), gone = it.o === null ? 0 : glide(clamp((T - it.o) / 0.7));
+        const s = it.el.style;
+        if (it.kind === "ink") { s.strokeDashoffset = String(1 - ease(p)); s.opacity = String(1 - gone); }
+        else if (it.kind === "move") {
+          if (p <= 0 || p >= 1 || !it.path) { s.opacity = "0"; continue; }
+          const pt = it.path.getPointAtLength(glide(p) * it.len);
+          it.el.setAttribute("transform", `translate(${pt.x.toFixed(1)} ${pt.y.toFixed(1)})`);
+          s.opacity = String(Math.min(1, p * 6, (1 - p) * 6));
+        } else { s.opacity = String(ease(p) * (1 - gone)); s.transform = `translateY(${((1 - glide(p)) * 5).toFixed(2)}px)`; }
       }
-      if (ph === 3) {
-        flow("laptop", "linuxbox", pt, D[3] * 0.1, D[3] * 0.24, C.purple);
-        flow("linuxbox", "laptop", pt, D[3] * 0.32, D[3] * 0.36, C.purple);
-        flow("linuxbox", "laptop", pt, D[3] * 0.58, D[3] * 0.61, C.purple);
-        flow("linuxbox", "laptop", pt, D[3] * 0.84, D[3] * 0.9, C.green);
-      }
-      if (ph === 4) names.forEach((n) => { const u = (p - stagger[n]) / 0.3; if (u > 0) spinner(n, Math.min(u, 1)); });
-
-      const st = {};
-      if (ph === 0) {
-        st.laptop = { on: 1, hot: 1, l1: "$ agent-bridge pair", l2: p < 0.72 ? "announcing on the LAN…" : ok("found 3 machines") };
-        ["buildbox", "linuxbox", "mini"].forEach((n) => { st[n] = { on: found[n] > 0.5, l1: "found · mDNS", l2: ip[n] }; });
-      } else if (ph === 1) {
-        const second = p >= 0.53;
-        st.laptop = { on: 1, hot: 1, l1: second ? "pairing with linuxbox" : "pairing with buildbox", l2: code(second ? "731 206" : "482 913") };
-        st.buildbox = { on: 1, hot: !second, l1: second ? ok("✓ paired") : code("482 913"),
-          l2: p < 0.36 ? "same code? [y/N] " + (p > 0.24 ? "y" : "") : ok("host key pinned") };
-        st.linuxbox = second
-          ? { on: 1, hot: 1, l1: p < 0.86 ? code("731 206") : ok("✓ paired"), l2: p < 0.86 ? "same code? [y/N] y" : ok("host key pinned") }
-          : { on: 1, l1: "found · mDNS", l2: ip.linuxbox };
-        st.mini = unpaired();
-      } else if (ph === 2) {
-        const typed = Math.round(clamp(p / 0.22) * prompt.length);
-        st.laptop = { on: 1, hot: 1, l1: "› " + esc(prompt.slice(0, typed)),
-          l2: p < 0.24 ? "" : p < 0.42 ? "$ agent-bridge buildbox sync tests" : p < 0.9 ? "$ agent-bridge buildbox job tests" : ok("✓ 214 passed on buildbox") };
-        const run = clamp((p - 0.42) / 0.42), cpu = 62 + Math.round(30 * Math.abs(Math.sin(T * 3.1)));
-        st.buildbox = { on: 1, hot: p > 0.26,
-          l1: p < 0.26 ? ok("✓ paired") : p < 0.42 ? "receiving a bundle (48K)" : run < 0.45 ? "job tests · 01-cargo-clippy"
-            : run < 1 ? "job tests · 02-cargo-test" : ok("✓ exit 0 · 214 passed"),
-          l2: p > 0.42 && run < 1 ? `cpu ${cpu}%  ram 21.0/64.0 GB` : "cpu 6%", bar: p < 0.42 ? null : run, barKind: run >= 1 ? "done" : "" };
-        st.linuxbox = paired(); st.mini = unpaired();
-      } else if (ph === 3) {
-        const work = clamp((p - 0.38) / 0.46);
-        st.laptop = { on: 1, hot: 1, l1: "$ agent-bridge linuxbox task new", l2: p < 0.88 ? '"Port the config loader"' : ok("✓ done · branch feat-paths") };
-        st.linuxbox = { on: 1, hot: p > 0.2,
-          l1: p < 0.22 ? ok("✓ paired") : p < 0.36 ? msg("task: proposed") : p < 0.42 ? msg("task: accepted")
-            : p < 0.86 ? msg(`task: running ${Math.round(work * 100)}%`) : ok("task: done"),
-          l2: p < 0.42 ? "" : p < 0.86 ? (work < 0.5 ? "parser done, tests next" : "tests next") : ok("14 tests pass"),
-          bar: p < 0.42 ? null : work, barKind: work >= 1 ? "done" : "msgs" };
-        st.buildbox = paired(); st.mini = unpaired();
-      } else {
-        names.forEach((n) => {
-          const u = (p - stagger[n]) / 0.3;
-          st[n] = { on: 1, dim: n === "mini" && u < 0, l1: u >= 1 ? ok(`✓ ${version} · up to date`) : "agent-bridge update",
-            l2: u < 0 ? "" : u < 1 ? "checking releases…" : "updated itself" };
-        });
-      }
-      names.forEach((n) => set(n, st[n]));
-
-      // the chapters under the drawing
+      const ph = T < START[1] ? 0 : T < START[2] ? 1 : T < START[3] ? 2 : T < START[4] ? 3 : 4, prog = (T - START[ph]) / D[ph];
       btns.forEach((b, i) => {
         b.classList.toggle("on", i === ph); b.classList.toggle("past", i < ph);
-        b.style.setProperty("--p", i === ph ? (p * 100).toFixed(1) + "%" : "0%");
+        b.style.setProperty("--p", i === ph ? (prog * 100).toFixed(1) + "%" : "0%");
         if (i === ph) b.setAttribute("aria-current", "step"); else b.removeAttribute("aria-current");
       });
-      if (capEl && capEl.dataset.ph !== String(ph)) { capEl.textContent = caps[ph] || ""; capEl.dataset.ph = String(ph); }
+      if (capEl && ph !== lastPh) { capEl.textContent = caps[ph] || ""; lastPh = ph; }
     }
-
     let t0 = performance.now(), raf = 0, running = false, still = reduce.matches, shown = 2;
     const tick = (now) => { frame(((now - t0) / 1000) % TOTAL); raf = requestAnimationFrame(tick); };
     const play = () => { if (!running && !still) { running = true; raf = requestAnimationFrame(tick); } };
     const pause = () => { running = false; cancelAnimationFrame(raf); };
-    const showStill = (i) => { shown = i; frame(START[i] + D[i] * 0.97); };   // reduced motion: each chapter as it ends
+    const showStill = (i) => { shown = i; frame(START[i] + D[i] - 0.05); };
     btns.forEach((b) => b.addEventListener("click", () => {
       const i = +b.dataset.ph;
       if (still) showStill(i); else t0 = performance.now() - START[i] * 1000;
     }));
-    let rt = 0;
-    const redraw = () => { colors(); layout(); if (still) showStill(shown); };
-    window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(redraw, 120); });
-    window.addEventListener("ab-theme", redraw);
     reduce.addEventListener("change", () => { still = reduce.matches; if (still) { pause(); showStill(shown); } else play(); });
-    colors(); layout();
     if (still) showStill(2);
-    else if ("IntersectionObserver" in window) new IntersectionObserver((es) => (es[0].isIntersecting ? play() : pause())).observe(stage);
+    else if ("IntersectionObserver" in window) new IntersectionObserver((es) => (es[0].isIntersecting ? play() : pause())).observe(sketch);
     else play();
   }
 

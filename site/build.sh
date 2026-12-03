@@ -46,7 +46,7 @@ for md in "$root"/docs/*.md; do
   base="$(basename "$md" .md)"
   page="$base"; [ "$base" = README ] && page=index
   args=(-f gfm -t html5 --standalone --template "$root/site/doc.html" --lua-filter "$root/site/links.lua"
-        -M "source=$base.md")
+        -M "source=$base.md" -M "page=$page")
   # a contents box when the page has a few sections; mermaid only where there's a diagram
   [ "$(grep -c '^## ' "$md")" -ge 3 ] && args+=(--toc --toc-depth=2)
   grep -q '^```mermaid' "$md" && args+=(-M mermaid=true)
