@@ -1271,7 +1271,7 @@ make_msg() { # id kind to body reply_to   (also: MSG_TASK, MSG_DATA, MSG_THREAD,
     --arg reply_to "$5" --arg at "$(now_iso)" --argjson epoch "${MSG_EPOCH:-$(date +%s)}" --arg subject "$subject" --rawfile body "$tmpd/body.txt" \
     --arg job "${opt_job:-}" --arg branch "${opt_branch:-}" --arg thread "$thread" --argjson seq "$(next_seq)" \
     --arg priority "${opt_priority:-normal}" --arg due "${opt_due:-}" --arg task "${MSG_TASK:-}" --arg expires "${opt_expires:-}" \
-    --argjson data "${MSG_DATA:-$MSG_DATA_OPT}" --slurpfile att "${MSG_ATT_FILE:-/dev/null}" --argjson sender "$(sender_json)" --slurpfile arts "$(case $2 in note|request|reply|status|done) echo "${MSG_ARTS_FILE:-/dev/null}" ;; *) echo /dev/null ;; esac)" \
+    --argjson data "${MSG_DATA:-$MSG_DATA_OPT}" --slurpfile att "${MSG_ATT_FILE:-/dev/null}" --argjson sender "$(sender_json)" --slurpfile arts "$(case $2 in (note|request|reply|status|done) echo "${MSG_ARTS_FILE:-/dev/null}" ;; (*) echo /dev/null ;; esac)" \
     '{protocol: "agent-bridge/3", id: $id, from: $from, from_host: $host, to: $to, kind: $kind,
       reply_to: (if $reply_to == "" then null else $reply_to end), thread: $thread, seq: $seq, priority: $priority,
       created_at: $at, created_epoch: $epoch, subject: $subject, body: $body,
