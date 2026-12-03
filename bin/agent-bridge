@@ -786,6 +786,34 @@ accept_msg() { # <decoded file> <id> <the peer that delivered it>: into the inbo
 # peer with no key on record is read as unsigned, and the message's header says so.
 signers="${AGENT_BRIDGE_SIGNERS:-$(dirname "$user_cfg")/allowed_signers}"   # (next to peers.json)
 has_signer() { [ -f "$signers" ] && awk -v p="$1" '$1 == p { f = 1 } END { exit !f }' "$signers"; }
+# --- One signing key per machine, for events that travel on (D2, D3) ---
+# ~/.ssh/agent_bridge_sign_ed25519 signs the task events and log entries this machine writes (namespace
+# agent-bridge-event, over their exact bytes; kept in esigs/<id>.sig beside the message). Each exchange carries it
+# (AB_SIGNKEY) and brings the peer's (SIGNKEY), kept in allowed_signers.events beside this user's config for that
+# peer's name only, the first one it showed; so a machine checks an event that came through others with its author's
+# key, never their word. A different key later for a known name is kept out, and doctor says so.
+SIGN_KEY="${AGENT_BRIDGE_SIGN_KEY:-$HOME/.ssh/agent_bridge_sign_ed25519}"   # (AGENT_BRIDGE_SIGN_KEY: the tests give each machine its own)
+sign_pub() {
+  [ -f "$SIGN_KEY.pub" ] || { mkdir -p "$HOME/.ssh" && ssh-keygen -q -t ed25519 -N '' -C "agent-bridge-sign $self" -f "$SIGN_KEY" < /dev/null > /dev/null 2>&1; } || true
+  cut -d' ' -f1,2 "$SIGN_KEY.pub" 2>/dev/null || true
+}
+esigners() { printf '%s/allowed_signers.events' "$(dirname "$user_cfg")"; }
+learn_signkey() { # <machine> <base64 ed25519 key>
+  local f cur
+  [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,30}$ && $2 =~ ^AAAA[A-Za-z0-9+/]{20,100}=*$ ]] || return 0
+  f="$(esigners)"; cur="$(awk -v m="$1" '$1 == m { print $NF; exit }' "$f" 2>/dev/null)"
+  if [ -z "$cur" ]; then mkdir -p "$(dirname "$f")" && printf '%s namespaces="agent-bridge-event" ssh-ed25519 %s\n' "$1" "$2" >> "$f"
+  elif [ "$cur" != "$2" ]; then mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge" && echo "$2" > "${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/signkey-conflict-$1"; fi
+}
+esig_for() { # <message file> <id>: 0 when it has an event signature (a task event or log entry this machine wrote: made now)
+  [ -s "$mail/esigs/$2.sig" ] && return 0
+  grep -qE '"kind": *"(task|log)"' "$1" 2>/dev/null && grep -qE "\"from\": *\"$self/" "$1" 2>/dev/null || return 1
+  sign_pub > /dev/null; mkdir -p "$mail/esigs"
+  ssh-keygen -Y sign -q -f "$SIGN_KEY" -n agent-bridge-event < "$1" > "$mail/esigs/$2.sig" 2>/dev/null && [ -s "$mail/esigs/$2.sig" ] || { rm -f "$mail/esigs/$2.sig"; return 1; }
+}
+esig_ok() { # <message file> <author machine> <signature file>: its author's event signature checks out here
+  [ -s "$3" ] && [ -s "$(esigners)" ] && ssh-keygen -Y verify -f "$(esigners)" -I "$2" -n agent-bridge-event -s "$3" < "$1" > /dev/null 2>&1
+}
 my_key_for() { # <peer>: the key this machine signs with for that peer
   local k
   k="$(ssh ${SSH_F[@]+"${SSH_F[@]}"} -G -- "$(peer_cfg_of "$1" ssh)" 2>/dev/null | awk '$1 == "identityfile" { print $2; exit }')"; k="${k/#\~/$HOME}"
@@ -1299,9 +1327,83 @@ exchange() {
   return 0
 }
 EX_MORE=""
+# --- Replicated logs (D2): the task event logs and the project log, compared with each peer by digest ---
+# (lib/peer/posix.sh's ab_sync answers: the keys, digests and lines are the same there.) What the peer lacks goes to it
+# with its author's event signature; what this machine lacks comes the same way, and is folded only when that
+# signature checks out against its author's key on record here, never on the word of the machine it came through.
+sha16() { if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c1-16; }
+ev_ids() { awk '{ if (match($0, /"id": *"[A-Za-z0-9-]+"/)) { s = substr($0, RSTART, RLENGTH); sub(/^"id": *"/, "", s); sub(/"$/, "", s); print s } }' "$@" 2>/dev/null; }
+sync_keys() { # <machine>: "<key> <ids...>" for each log shared with it
+  local f k ids
+  for f in "$mail"/tasks/*.events; do
+    grep -qE "\"(from|to)\": *\"$1/|\"pool_peers\": *\[[^]]*\"$1\"" "$f" 2>/dev/null || continue
+    k="${f##*/}"; ids="$(ev_ids "$f" | LC_ALL=C sort -u | tr '\n' ' ')"; echo "task:${k%.events} ${ids% }"
+  done
+  for f in "$mail"/log/*.json; do k="${f##*/}"; echo "${k:0:6} ${k%.json}"; done \
+    | awk '$1 ~ /^[0-9][0-9][0-9][0-9][0-9][0-9]$/ { a[$1] = a[$1] " " $2 } END { for (m in a) print "log:" m a[m] }'
+}
+sync_find() { # <id>: the message's file here, as it came or was written (the monthly files too)
+  local d f
+  for d in inbox archive sent log; do [ -f "$mail/$d/$1.json" ] && { echo "$mail/$d/$1.json"; return 0; }; done
+  for f in "$mail"/outbox/*/"$1.json"; do echo "$f"; return 0; done
+  f="$(compacted_msg "$mail" "$1" 2>/dev/null)" && [ -s "$f" ] && { echo "$f"; return 0; }
+  return 1
+}
+SYNC_HAVE=""
+sync_round() { # after an exchange that named the digests: what each side lacks, in one more exchange
+  local mine k ids my want="" give="" id f nw=0 ng=0
+  [ -n "$SYNC_HAVE" ] || return 0
+  mine="$(sync_keys "$peer")"
+  while read -r k ids; do
+    [[ $k =~ ^(task:[A-Za-z0-9-]{1,128}|log:[0-9]{6})$ ]] || continue
+    my="$(printf '%s\n' "$mine" | awk -v k="$k" '$1 == k { $1 = ""; print; exit }')"
+    for id in $ids; do   # (there, not here)
+      [[ $id =~ ^[A-Za-z0-9-]{8,128}$ ]] && [[ " $my " != *" $id "* ]] || continue
+      sync_find "$id" > /dev/null || [ -e "$mail/relay-rejected/$id.json" ] || { (( nw < 500 )) && want+=" $id" && nw=$((nw + 1)); }
+    done
+    for id in $my; do   # (here, not there: with its author's event signature, or not at all)
+      [[ " $ids " != *" $id "* ]] && (( ng < 500 )) || continue
+      f="$(sync_find "$id")" || continue
+      [ -s "$mail/esigs/$id.sig" ] || esig_for "$f" "$id" || continue
+      give+="$id"$'\t'"$(b64 "$f")"$'\t'"$(b64 "$mail/esigs/$id.sig")"$'\n'; ng=$((ng + 1))
+    done
+  done <<< "$SYNC_HAVE"
+  SYNC_HAVE=""
+  [ -n "$want$give" ] || return 0
+  peer_op 60 exchange AB_INCOMING "" AB_WAIT 0 AB_MSG_DEFS "$MSG_DEFS" AB_SIGNKEY "$(sign_pub)" \
+    AB_WANT "$(printf 'want%s' "$want" | b64)" AB_EVENTS "$(printf '%s' "$give" | b64)" > "$tmpd/sync.out" || return $?
+  ex_take "$tmpd/sync.out"
+}
+sync_event() { # <id> <bytes, base64> <event signature, base64>: an event this machine asked for
+  mkdir -p "$mail/relay"
+  printf '%s' "$2" | base64 --decode 2>/dev/null | head -c 1048576 > "$mail/relay/.tmp-$1" && printf '%s' "$3" | base64 --decode > "$mail/relay/$1.sig" 2>/dev/null \
+    && mv -f "$mail/relay/.tmp-$1" "$mail/relay/$1.json"
+  sync_take_relay
+}
+sync_take_relay() { # what came for this machine's logs from another machine: checked, then folded, never shown as mail
+  local f id why k t from
+  for f in "$mail"/relay/*.json; do
+    id="${f##*/}"; id="${id%.json}"
+    [[ $id =~ ^[A-Za-z0-9-]{8,128}$ ]] || { rm -f "$f" "${f%.json}.sig"; continue; }
+    if sync_find "$id" > /dev/null; then rm -f "$f" "${f%.json}.sig"; continue; fi   # (here already)
+    why="$(msg_reason "$f" "$id" "" "")"
+    IFS='|' read -r k t from <<< "$("$jq" -r '"\(.kind // "")|\((.task // "") | strings)|\((.from // "") | split("/")[0])"' "$f" 2>/dev/null)"
+    if [ "$why" = ok ] && { [ "$k" = log ] || { [ "$k" = task ] && [[ $t =~ ^[A-Za-z0-9-]{8,128}$ ]]; }; } && esig_ok "$f" "$from" "${f%.json}.sig"; then
+      mkdir -p "$mail/archive" "$mail/esigs"; cp -f "$f" "$mail/archive/$id.json"; mv -f "${f%.json}.sig" "$mail/esigs/$id.sig"
+      if [ "$k" = log ]; then keep_log "$mail/archive/$id.json" "$id"; else task_append "$t" "$mail/archive/$id.json"; fi
+      rm -f "$f"
+    else
+      if [ "$why" = ok ]; then
+        if [ "$k" = log ] || [ "$k" = task ]; then why="its author's event signature doesn't check out here (no key of ${from:-?} on record, or a wrong one)"; else why="not a task event or log entry"; fi
+      fi
+      mkdir -p "$mail/relay-rejected"; mv -f "$f" "$mail/relay-rejected/$id.json"; mv -f "${f%.json}.sig" "$mail/relay-rejected/$id.sig" 2>/dev/null
+      printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$id" "${from:-?}" "$why" >> "$mail/relay-rejected.log"
+    fi
+  done
+}
 exchange_once() {
   init_bridge
-  local incoming="" f id line got="" bad="" t waits="" n=0 bytes=0 sz max="${AGENT_BRIDGE_TEST_BATCH:-50}" w=0 sign_key="" keyed="" sig="" pv=old edits_got=""
+  local incoming="" esigs="" f id line got="" bad="" t waits="" n=0 bytes=0 sz max="${AGENT_BRIDGE_TEST_BATCH:-50}" w=0 sign_key="" keyed="" sig="" pv=old edits_got=""
   EX_GOT=""; EX_REFUSED=""; EX_NOREPO=""; EX_LIVE=""; EX_MORE=""
   is_num "$max" || max=50
   mkdir -p "$mail/outbox/$peer"
@@ -1311,19 +1413,35 @@ exchange_once() {
     n=$(( n + 1 )); bytes=$(( bytes + 10#$sz ))
     [ -n "$keyed" ] || { sign_key="$(my_key_for "$peer")"; keyed=1; }   # (each message with its signature: "<id> <message> <signature>")
     id="${f##*/}"; id="${id%.json}"; incoming+="$id"$'\t'"$(b64 "$f")"$'\t'"$(sign_b64 "$f" "$sign_key")"$'\n'
+    # (a task event or log entry: its author's event signature beside it, made now when this machine wrote it: D2)
+    esig_for "$f" "$id" && esigs+="$id"$'\t'"$(b64 "$mail/esigs/$id.sig")"$'\n'
   done
   # (watch's long poll: with nothing to hand over, the peer holds its answer up to EX_WAIT s for a message to this one)
   if (( n == 0 )) && is_num "${EX_WAIT:-}"; then w=$(( 10#$EX_WAIT > 45 ? 45 : 10#$EX_WAIT )); fi
   # (the files the peer's sessions edited lately, for overlap warnings: asked only over a full link, for a project)
   local edits=(); [ -n "${p_link:-}" ] || [ -n "$machine" ] || edits=(AB_EDITS 1)
-  peer_op $(( 60 + w )) exchange AB_INCOMING "$(printf '%s' "$incoming" | b64)" AB_WAIT "$w" AB_MSG_DEFS "$MSG_DEFS" ${edits[@]+"${edits[@]}"} > "$tmpd/ex.out" || return $?
-  ex_take "$tmpd/ex.out"
+  # (replicated logs, D2: the digests of the logs shared with it, every AGENT_BRIDGE_SYNC_EVERY seconds, 5 minutes)
+  local syn="" st="$mail/.synced-$peer" at rc=0; SYNC_HAVE=""
+  if ! { [ -s "$st" ] && at="$(head -1 "$st")" && is_num "$at" && (( $(date +%s) - 10#$at < ${AGENT_BRIDGE_SYNC_EVERY:-300} )); }; then
+    syn="$(sync_keys "$peer" | while read -r k ids; do [ -n "$k" ] && printf '%s %s %s\n' "$k" "$(printf '%s\n' $ids | grep -c .)" "$(printf '%s\n' $ids | LC_ALL=C sort | sha16)"; done)"
+    [ -n "$syn" ] || syn="-"
+  fi
+  peer_op $(( 60 + w )) exchange AB_INCOMING "$(printf '%s' "$incoming" | b64)" AB_WAIT "$w" AB_MSG_DEFS "$MSG_DEFS" ${edits[@]+"${edits[@]}"} \
+    AB_SIGNKEY "$(sign_pub)" AB_ESIGS "$(printf '%s' "$esigs" | b64)" AB_SYNC "$(printf '%s' "$syn" | b64)" > "$tmpd/ex.out" || return $?
+  ex_take "$tmpd/ex.out" || rc=$?
+  if [ -n "$syn" ] && (( rc == 0 )); then
+    # (the round's own exchange mustn't lose what this one took: its messages, refusals, the live sessions)
+    local g="$EX_GOT" r="$EX_REFUSED" nr="$EX_NOREPO" lv="$EX_LIVE"
+    sync_round && date +%s > "$st"
+    EX_GOT="$g$EX_GOT"; EX_REFUSED="$r$EX_REFUSED"; EX_NOREPO="$nr"; EX_LIVE="$lv"
+  fi
+  return $rc
 }
 # ex_take <file>: an exchange's answer from the peer, taken into this mailbox: acknowledgements, refusals, its messages
 # (checked, signed, within the rate), its sessions and what they edited, its version; then the confirm. Also for the
 # answer a hold brought for this mailbox (watch, one long poll per peer: D1).
 ex_take() {
-  local f id line got="" bad="" t waits="" sig="" pv=old edits_got=""
+  local f id line got="" bad="" t waits="" sig="" pv=old edits_got="" esig_in="" e
   EX_GOT=""; EX_REFUSED=""; EX_NOREPO=""; EX_LIVE=""
   strip_cr "$1"
   while IFS= read -r line; do
@@ -1331,6 +1449,13 @@ ex_take() {
       NOREPO) EX_NOREPO=1 ;;
       LIVELIST) EX_LIVE="-"$'\n' ;;
       AB_VER=*) pv="${line#AB_VER=}" ;;   # (the agent-bridge installed there, so what it can take; no line: before 0.12)
+      # (its signing key, for events that come through other machines later: kept for this peer's name only, D2)
+      "SIGNKEY $peer ssh-ed25519 "*) learn_signkey "$peer" "${line##* }" ;;
+      # (replicated logs, D2: a log the peer holds differently, and an event this machine asked for)
+      "HAVE task:"*|"HAVE log:"*) SYNC_HAVE+="${line#HAVE }"$'\n' ;;
+      "EVENT "*) [[ ${line#EVENT } =~ ^([A-Za-z0-9-]{8,128})\ ([A-Za-z0-9+/=]+)\ ([A-Za-z0-9+/=]+)$ ]] && sync_event "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" ;;
+      # (a task event's or log entry's event signature: its author's, kept to relay it further)
+      "ESIG "*) [[ ${line#ESIG } =~ ^([A-Za-z0-9-]{1,128})\ ([A-Za-z0-9+/=]{1,8000})$ ]] && esig_in+="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"$'\n' ;;
       # (a file a session there edited lately: the peer's own report, checked again here)
       "EDITS "*) [[ ${line#EDITS } =~ ^[A-Za-z0-9._/-]{1,200}\ [0-9]{1,12}\ ([A-Za-z0-9._/-]{1,200})$ ]] && [[ ${BASH_REMATCH[1]} != /* && /${BASH_REMATCH[1]}/ != */../* ]] \
         && edits_got+="${line#EDITS }"$'\n' ;;
@@ -1359,6 +1484,11 @@ ex_take() {
     esac
   done < "$1"
   EX_GOT="$got"
+  # (the event signatures of the messages it brought: kept beside them, for relaying them further)
+  while read -r id e; do
+    [ -n "$id" ] && [[ " $got " == *" $id "* ]] || continue
+    mkdir -p "$mail/esigs" && printf '%s' "$e" | base64 --decode > "$mail/esigs/$id.sig" 2>/dev/null || rm -f "$mail/esigs/$id.sig"
+  done <<< "$esig_in"
   keep_peer_ver "$peer" "$pv"
   if [ -n "$EX_LIVE" ] && [ -z "${p_link:-}" ] && [ -z "$machine" ]; then   # (what it listed, or nothing now: for every watch here)
     printf '%s' "$edits_got" | head -200 > "$mail/.edits-$peer.tmp-$$" && mv -f "$mail/.edits-$peer.tmp-$$" "$mail/.edits-$peer"
@@ -1521,6 +1651,7 @@ ingest_lock() {
 INGESTED=""   # 1 when the last call ran (it does nothing while another process holds the lock)
 ingest() {
   init_bridge
+  [ ! -d "$mail/relay" ] || sync_take_relay   # (events other machines pushed here for this one's logs: D2)
   local f id k x st why files=( "$mail"/inbox/*.json )
   INGESTED=""
   (( ${#files[@]} )) || { INGESTED=1; [ ! -d "$mail/deferred" ] || release_deferred; [ ! -d "$mail/waiting" ] || release_waiting; [ ! -d "$mail/pool" ] || pool_tick; compact_daily; return 0; }   # (grep with no file would read stdin)
@@ -3183,7 +3314,7 @@ case "$cmd" in
           (( i < 64 )) || break
         done
         if (( i == 0 )); then echo $(( t0 + opt_interval )) > "$pf.next"; rm -rf "$tmpd"; exit 0; fi
-        peer_op $(( 60 + w )) hold AB_BOXES "$(printf '%s' "$boxes" | b64)" AB_WAIT "$w" AB_MSG_DEFS "$MSG_DEFS" > "$tmpd/hold.out" 2> "$tmpd/hold.err" || rc=$?
+        peer_op $(( 60 + w )) hold AB_BOXES "$(printf '%s' "$boxes" | b64)" AB_WAIT "$w" AB_MSG_DEFS "$MSG_DEFS" AB_SIGNKEY "$(sign_pub)" > "$tmpd/hold.out" 2> "$tmpd/hold.err" || rc=$?
         if (( rc == 0 )); then
           strip_cr "$tmpd/hold.out"
           # (each mailbox's lines, without their index, into that mailbox: its watch takes them in)

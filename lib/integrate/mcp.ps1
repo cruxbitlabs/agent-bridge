@@ -60,7 +60,7 @@ function Test-Id([string]$s) { $s -cmatch '\A[A-Za-z0-9-]{1,128}\z' }
 function Test-Text([string]$s) { $s -and -not $s.StartsWith('-') }   # (text on a command line can't be taken for an option)
 # The CLI once: what it printed, and whether it failed (75: queued, delivered later)
 function Invoke-Ab([string]$In, [string[]]$AbArgs) {
-    $psi = [Diagnostics.ProcessStartInfo]::new($Pw)
+    $psi = [Diagnostics.ProcessStartInfo]::new($Pw); $psi.CreateNoWindow = $true
     foreach ($a in @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Ab) + $AbArgs) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $psi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
@@ -87,7 +87,7 @@ function ConvertTo-ChannelEvent([string]$l) {
 }
 $Watches = [Collections.Generic.List[object]]::new()
 function Start-ChannelWatch([string[]]$Extra) {
-    $psi = [Diagnostics.ProcessStartInfo]::new($Pw)
+    $psi = [Diagnostics.ProcessStartInfo]::new($Pw); $psi.CreateNoWindow = $true
     foreach ($a in @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Ab, 'watch', '--new', '--quiet') + $Extra) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $psi.Environment['AGENT_BRIDGE_CHANNEL'] = '1'

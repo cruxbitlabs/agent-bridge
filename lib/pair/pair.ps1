@@ -520,7 +520,7 @@ function Test-WorkerAlive { $f = Join-Path $StateDir 'pid'; if (-not (Test-Path 
 # line, where any process of this user (an agent too) could read it. Linux without zenity: a notification only.
 $script:CodeProc = $null
 function Start-WithStdin([string]$Exe, [string[]]$ArgList, [string]$Text) {
-    $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi = [Diagnostics.ProcessStartInfo]::new($Exe); $psi.CreateNoWindow = $true
     foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
@@ -953,7 +953,7 @@ function Invoke-PairRun([string]$peer, [string]$network, [bool]$accept, [int]$ti
     $kf = Get-KeyFile $peer
     New-Item -ItemType Directory -Force $SshDir | Out-Null
     if (-not (Test-Path -LiteralPath $kf)) {
-        $psi = [Diagnostics.ProcessStartInfo]::new($KeygenExe); foreach ($x in @('-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge $Self to $peer", '-f', $kf)) { $psi.ArgumentList.Add($x) }
+        $psi = [Diagnostics.ProcessStartInfo]::new($KeygenExe); $psi.CreateNoWindow = $true; foreach ($x in @('-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge $Self to $peer", '-f', $kf)) { $psi.ArgumentList.Add($x) }
         $psi.UseShellExecute = $false; $kp = [Diagnostics.Process]::Start($psi); $kp.WaitForExit()
         if ($kp.ExitCode -ne 0) { Stop-Failed 'ssh-keygen failed' }
         Protect-File $kf   # (it takes its folder's permissions: an ssh folder outside the profile may let others read it)

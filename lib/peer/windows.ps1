@@ -271,8 +271,10 @@ function Watch-Log([string]$Log, [scriptblock]$Alive, [long]$From = 0) {
     }
 }
 # Starts a process outside this SSH session (WMI): a child of sshd dies with the session, and ssh.exe hangs inside one
+# (with no window: WMI gives a new process a console of its own, a window on the owner's desktop for every job)
 function Start-Detached([string]$CommandLine, [string]$Dir) {
-    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $CommandLine; CurrentDirectory = $Dir }
+    $su = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }   # (SW_HIDE)
+    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $CommandLine; CurrentDirectory = $Dir; ProcessStartupInformation = $su }
     if ($r.ReturnValue -ne 0) { Fail "couldn't start a process (Win32_Process.Create returned $($r.ReturnValue))" 1 }
     $r.ProcessId
 }
@@ -310,7 +312,7 @@ function Get-AgentScript([string]$Jd, [string]$Agent) {
 # step: agent
 `$cli = Get-Command $Agent -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not `$cli) { [Console]::Error.WriteLine('$Agent is not installed on $AB_PEER'); exit 127 }
-`$psi = [Diagnostics.ProcessStartInfo]::new(`$cli.Source); foreach (`$a in @($argl)) { `$psi.ArgumentList.Add(`$a) }
+`$psi = [Diagnostics.ProcessStartInfo]::new(`$cli.Source); `$psi.CreateNoWindow = `$true; foreach (`$a in @($argl)) { `$psi.ArgumentList.Add(`$a) }
 `$psi.UseShellExecute = `$false; `$psi.RedirectStandardInput = `$true; `$psi.WorkingDirectory = (Get-Location).Path
 `$pr = [Diagnostics.Process]::Start(`$psi)
 `$in = [IO.File]::OpenRead('$pf'); try { `$in.CopyTo(`$pr.StandardInput.BaseStream) } finally { `$in.Close(); `$pr.StandardInput.Close() }
@@ -830,6 +832,7 @@ function Op-Exchange {
     # The agent-bridge installed here first, before anything else (also with no clone): the client keeps it, and knows
     # from it what this machine can take (a notify-idle subscription needs 0.12)
     "AB_VER=$(Get-AbInstalledVersion)"
+    Write-AbSignKey   # (this machine's signing key, and the asker's, kept: D2)
     # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
     if (-not $AB_MACHINE -and -not (Test-Repo)) { 'NOREPO'; return }
     Initialize-Bridge
@@ -854,6 +857,13 @@ function Op-Exchange {
         }
         "ACK $id"
     }
+    # (the event signatures of what it brought, its author's: kept for relaying it further, D2)
+    foreach ($l in ((Get-Unb64 ([string](Get-Variable AB_ESIGS -ValueOnly -ErrorAction SilentlyContinue))) -split "`n")) {
+        $p = $l.Trim() -split "`t"
+        if ($p.Count -ge 2 -and $p[0] -cmatch '\A[A-Za-z0-9-]+\z' -and ((Test-Path -LiteralPath "$Mail/inbox/$($p[0]).json") -or (Test-Path -LiteralPath "$Mail/archive/$($p[0]).json"))) {
+            try { [void](New-Item -ItemType Directory -Force "$Mail/esigs"); [IO.File]::WriteAllBytes("$Mail/esigs/$($p[0]).sig", [Convert]::FromBase64String($p[1])) } catch { }
+        }
+    }
     if (-not $brought) { Wait-Outbox "$Mail/outbox/$Pfx" }
     # Each message with this machine's signature (made with the key it uses for the asking machine), when it has one
     $key = Join-Path (Join-Path $HOME '.ssh') "agent_bridge_${Pfx}_ed25519"
@@ -862,7 +872,7 @@ function Op-Exchange {
         $sig = ''
         if ($kg) {
             try {
-                $psi = [Diagnostics.ProcessStartInfo]::new($kg); foreach ($a in '-Y', 'sign', '-q', '-f', $key, '-n', 'agent-bridge') { $psi.ArgumentList.Add($a) }
+                $psi = [Diagnostics.ProcessStartInfo]::new($kg); $psi.CreateNoWindow = $true; foreach ($a in '-Y', 'sign', '-q', '-f', $key, '-n', 'agent-bridge') { $psi.ArgumentList.Add($a) }
                 $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
                 $pr = [Diagnostics.Process]::Start($psi); $rd = $pr.StandardOutput.ReadToEndAsync()
                 $in = [IO.File]::OpenRead($f.FullName); try { $in.CopyTo($pr.StandardInput.BaseStream) } finally { $in.Close() }; $pr.StandardInput.Close()
@@ -870,6 +880,101 @@ function Op-Exchange {
             } catch { }
         }
         "MSG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) + $sig
+        # (a task event or log entry: its author's event signature too, made here when this machine wrote it: D2)
+        $e = "$Mail/esigs/$($f.BaseName).sig"
+        if (-not (Test-Path -LiteralPath $e)) { New-AbEsig $f.FullName $e }
+        if (Test-Path -LiteralPath $e) { "ESIG $($f.BaseName) " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($e)) }
+    }
+    Invoke-AbSync   # (replicated logs: what each side lacks, D2)
+}
+# --- One signing key per machine, for events that travel on (D2, D3) ---
+# ~\.ssh\agent_bridge_sign_ed25519: every exchange's answer names it (SIGNKEY), and the asker's (AB_SIGNKEY) is kept in
+# allowed_signers.events beside this user's config, for the asking machine's name only, the first one it showed (a
+# different one later is kept out, and noted). A task event or log entry this machine wrote is signed with it
+# (namespace agent-bridge-event), over its exact bytes, so any machine that has this key on record can check it.
+$AbSignKey = if ($env:AGENT_BRIDGE_SIGN_KEY) { $env:AGENT_BRIDGE_SIGN_KEY } else { Join-Path (Join-Path $HOME '.ssh') 'agent_bridge_sign_ed25519' }   # (AGENT_BRIDGE_SIGN_KEY: the tests give each machine its own)
+function Get-AbEsigners { $c = if ($env:AGENT_BRIDGE_CONFIG) { $env:AGENT_BRIDGE_CONFIG } else { Join-Path (Join-Path (Join-Path $HOME '.config') 'agent-bridge') 'peers.json' }; Join-Path (Split-Path -Parent $c) 'allowed_signers.events' }
+function Invoke-AbKeygen([string[]]$KgArgs, [string]$InFile = '') {   # ssh-keygen, its stdin from a file; its output, or $null
+    $kg = (Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source; if (-not $kg) { return $null }
+    try {
+        $psi = [Diagnostics.ProcessStartInfo]::new($kg); $psi.CreateNoWindow = $true; foreach ($a in $KgArgs) { $psi.ArgumentList.Add($a) }
+        $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $pr = [Diagnostics.Process]::Start($psi); $rd = $pr.StandardOutput.ReadToEndAsync(); [void]$pr.StandardError.ReadToEndAsync()
+        if ($InFile) { $in = [IO.File]::OpenRead($InFile); try { $in.CopyTo($pr.StandardInput.BaseStream) } finally { $in.Close() } }
+        $pr.StandardInput.Close()
+        if ($pr.WaitForExit(15000) -and $pr.ExitCode -eq 0) { return $rd.GetAwaiter().GetResult() }
+    } catch { }
+    $null
+}
+function Write-AbSignKey {
+    if (-not (Test-Path -LiteralPath "$AbSignKey.pub")) { [void](New-Item -ItemType Directory -Force (Split-Path -Parent $AbSignKey)); [void](Invoke-AbKeygen @('-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge-sign $AB_PEER", '-f', $AbSignKey)) }
+    if (Test-Path -LiteralPath "$AbSignKey.pub") { $p = ([IO.File]::ReadAllText("$AbSignKey.pub").Trim() -split ' '); "SIGNKEY $AB_PEER $($p[0]) $($p[1])" }
+    $sk = [string](Get-Variable AB_SIGNKEY -ValueOnly -ErrorAction SilentlyContinue)
+    if ($Pfx -cnotmatch '\A[a-z0-9][a-z0-9-]{0,30}\z' -or $sk -cnotmatch '\Assh-ed25519 (AAAA[A-Za-z0-9+/]{20,100}=*)\z') { return }
+    $b = $Matches[1]; $f = Get-AbEsigners
+    $cur = @(try { [IO.File]::ReadAllLines($f) } catch { @() }) | Where-Object { ($_ -split ' ')[0] -ceq $Pfx } | Select-Object -First 1
+    if (-not $cur) { [void](New-Item -ItemType Directory -Force (Split-Path -Parent $f)); [IO.File]::AppendAllText($f, "$Pfx namespaces=`"agent-bridge-event`" ssh-ed25519 $b`n") }
+    elseif (($cur -split ' ')[-1] -cne $b) { $st = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $HOME '.local/state/agent-bridge' }; [void](New-Item -ItemType Directory -Force $st); [IO.File]::WriteAllText((Join-Path $st "signkey-conflict-$Pfx"), "$b`n") }
+}
+function New-AbEsig([string]$File, [string]$Sig) {   # when it is a task event or log entry this machine wrote
+    $t = try { [IO.File]::ReadAllText($File) } catch { return }
+    if ($t -notmatch '"kind": *"(task|log)"' -or $t -notmatch "`"from`": *`"$([regex]::Escape($AB_PEER))/" -or -not (Test-Path -LiteralPath $AbSignKey)) { return }
+    $o = Invoke-AbKeygen @('-Y', 'sign', '-q', '-f', $AbSignKey, '-n', 'agent-bridge-event') $File
+    if ($o) { [void](New-Item -ItemType Directory -Force (Split-Path -Parent $Sig)); [IO.File]::WriteAllText($Sig, $o) }
+}
+# --- Replicated logs (D2): the twin of posix.sh's ab_sync (the same keys, digests and lines) ---
+function Get-AbSha16([string[]]$Ids) { $a = [string[]]@($Ids); [Array]::Sort($a, [StringComparer]::Ordinal); $b = [Text.Encoding]::UTF8.GetBytes((@($a) | ForEach-Object { "$_`n" }) -join '');   # (ordinal, as LC_ALL=C sort)
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant().Substring(0, 16) }
+function Get-AbSyncKeys([string]$M) {   # key -> ids, for each log shared with machine <M>
+    $k = [ordered]@{}
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/tasks" -Filter '*.events' -File -ErrorAction SilentlyContinue)) {
+        $t = try { [IO.File]::ReadAllText($f.FullName) } catch { continue }
+        if ($t -notmatch "`"(from|to)`": *`"$([regex]::Escape($M))/|`"pool_peers`": *\[[^\]]*`"$([regex]::Escape($M))`"") { continue }
+        $k["task:$($f.BaseName)"] = @(foreach ($l in ($t -split "`n")) { if ($l -match '"id": *"([A-Za-z0-9-]+)"') { $Matches[1] } }) | Sort-Object -Unique -CaseSensitive
+    }
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/log" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        if ($f.BaseName -notmatch '^([0-9]{6})') { continue }; $key = "log:$($Matches[1])"
+        if (-not $k.Contains($key)) { $k[$key] = @() }; $k[$key] = @($k[$key]) + $f.BaseName
+    }
+    $k
+}
+function Find-AbMsg([string]$Id) {
+    foreach ($d in 'inbox', 'archive', 'sent', 'log') { $p = "$Mail/$d/$Id.json"; if (Test-Path -LiteralPath $p -PathType Leaf) { return $p } }
+    foreach ($o in @(Get-ChildItem -LiteralPath "$Mail/outbox" -Directory -ErrorAction SilentlyContinue)) { $p = Join-Path $o.FullName "$Id.json"; if (Test-Path -LiteralPath $p -PathType Leaf) { return $p } }
+    $null
+}
+function Invoke-AbSync {
+    $sync = [string](Get-Variable AB_SYNC -ValueOnly -ErrorAction SilentlyContinue); $want = [string](Get-Variable AB_WANT -ValueOnly -ErrorAction SilentlyContinue); $events = [string](Get-Variable AB_EVENTS -ValueOnly -ErrorAction SilentlyContinue)
+    if (-not ($sync + $want + $events)) { return }
+    if ($sync) {
+        $mine = Get-AbSyncKeys $Pfx; $named = @{}
+        foreach ($l in ((Get-Unb64 $sync) -split "`n")) {
+            $p = $l.Trim() -split ' '; if ($p.Count -lt 3 -or $p[0] -cnotmatch '\A(task:[A-Za-z0-9-]{1,128}|log:[0-9]{6})\z') { continue }
+            $named[$p[0]] = $true; $ids = @($mine[$p[0]])
+            if ($mine.Contains($p[0]) -and "$($ids.Count) $(Get-AbSha16 $ids)" -ceq "$($p[1]) $($p[2])") { continue }
+            "HAVE $($p[0]) $($ids -join ' ')".TrimEnd()
+        }
+        foreach ($key in $mine.Keys) { if (-not $named.ContainsKey($key)) { "HAVE $key $(@($mine[$key]) -join ' ')".TrimEnd() } }
+    }
+    # (what the asker lacks: each with its author's event signature, or not at all)
+    $n = 0
+    foreach ($id in ((Get-Unb64 $want) -split '\s+')) {
+        if ($id -cnotmatch '\A[A-Za-z0-9-]{8,128}\z') { continue }; if (++$n -gt 500) { break }
+        $f = Find-AbMsg $id; $e = "$Mail/esigs/$id.sig"
+        if ($f -and (Test-Path -LiteralPath $e)) { "EVENT $id $([Convert]::ToBase64String([IO.File]::ReadAllBytes($f))) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($e)))" }
+    }
+    # (what this machine lacks: kept apart until its own client has checked each one's author)
+    $n = 0
+    foreach ($l in ((Get-Unb64 $events) -split "`n")) {
+        $p = $l.Trim() -split "`t"; if ($p.Count -lt 3 -or $p[0] -cnotmatch '\A[A-Za-z0-9-]{8,128}\z') { continue }; if (++$n -gt 500) { break }
+        $id = $p[0]
+        if (-not (Find-AbMsg $id) -and -not (Test-Path -LiteralPath "$Mail/relay/$id.json")) {
+            try {
+                [void](New-Item -ItemType Directory -Force "$Mail/relay"); $bytes = [Convert]::FromBase64String($p[1])
+                if ($bytes.Length -le 1048576) { [IO.File]::WriteAllBytes("$Mail/relay/$id.sig", [Convert]::FromBase64String($p[2])); [IO.File]::WriteAllBytes("$Mail/relay/.tmp-$id", $bytes); [IO.File]::Move("$Mail/relay/.tmp-$id", "$Mail/relay/$id.json", $true) }
+            } catch { }
+        }
+        "RELAYED $id"
     }
 }
 # One long poll for every mailbox the asking machine shares with this one (D1): AB_BOXES lists them, one a line,
@@ -880,6 +985,7 @@ function Op-Exchange {
 function Invoke-HoldBox([string]$I, [string]$R, [string]$E) {
     $script:AB_MACHINE = $(if ($R -ceq '-') { '1' } else { '' }); $script:AB_REPO = $(if ($R -ceq '-') { '' } else { $R })
     $script:AB_EDITS = $(if ($E -ceq '1') { '1' } else { '' }); $script:AB_INCOMING = ''; $script:AB_WAIT = '0'
+    $script:AB_ESIGS = ''; $script:AB_SYNC = ''; $script:AB_WANT = ''; $script:AB_EVENTS = ''   # (a pull, nothing more)
     Set-Box
     if (-not $AB_MACHINE -and (Test-Tracked)) { "$I FAILED $TrackedMsg"; return }
     foreach ($l in @(Op-Exchange)) { "$I $l" }

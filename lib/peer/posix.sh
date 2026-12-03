@@ -859,10 +859,11 @@ op_exchange() {
   # from it what this machine can take (a notify-idle subscription needs 0.12)
   echo "AB_VER=$(ab_installed_version)"
   # No clone of this project here: there is no mailbox, and none is made at a path that only a config names
+  ab_signkey   # (this machine's signing key, and the asker's, kept: D2)
   if [ -z "${AB_MACHINE:-}" ] && ! { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; }; then echo NOREPO; return 0; fi
   ab_init
   ab_live
-  local id b64 sig out="$mail/outbox/$pfx" f b n=0 paused="" key
+  local id b64 sig out="$mail/outbox/$pfx" f b n=0 paused="" key e
   ab_paused "$pfx" && paused=1
   while IFS="$(printf '\t')" read -r id b64 sig; do
     case $id in ''|*[!A-Za-z0-9-]*) continue ;; esac
@@ -880,13 +881,110 @@ op_exchange() {
   done <<EOF
 $(ab_unb64 "${AB_INCOMING:-}")
 EOF
+  # (the event signatures of what it brought, its author's: kept for relaying it further, D2)
+  while IFS="$(printf '\t')" read -r id e; do
+    case $id in ''|*[!A-Za-z0-9-]*) continue ;; esac
+    case $e in ''|*[!A-Za-z0-9+/=]*) continue ;; esac
+    { [ -e "$mail/inbox/$id.json" ] || [ -e "$mail/archive/$id.json" ]; } && mkdir -p "$mail/esigs" && ab_unb64 "$e" > "$mail/esigs/$id.sig"
+  done <<EOF
+$(ab_unb64 "${AB_ESIGS:-}")
+EOF
   (( n > 0 )) || ab_hold "$out"
   # Each message with this machine's signature (made with the key it uses for the asking machine), when it has one
   key="$HOME/.ssh/agent_bridge_${pfx}_ed25519"; [ -f "$key" ] || key=""
   for f in "$out"/*.json; do
     b="${f##*/}"
     echo "MSG ${b%.json} $(base64 < "$f" | tr -d '\n')$( [ -z "$key" ] || printf ' %s' "$(ssh-keygen -Y sign -q -f "$key" -n agent-bridge < "$f" 2>/dev/null | base64 | tr -d '\n')")"
+    # (a task event or log entry: its author's event signature too, made here when this machine wrote it: D2)
+    e="$mail/esigs/${b%.json}.sig"; [ -s "$e" ] || ab_esig "$f" "$e"
+    [ ! -s "$e" ] || echo "ESIG ${b%.json} $(base64 < "$e" | tr -d '\n')"
   done
+  ab_sync   # (replicated logs: what each side lacks, D2)
+}
+# --- Replicated logs (D2): the task event logs and the project log, compared by digest, the missing events sent ---
+# A key is "task:<id>" for a task this machine shares with the asker (an event from or to it, or it is in the task's
+# pool) or "log:<yyyymm>" for a month of the project log; its digest is "<count> <the first 16 hex digits of the SHA-256
+# of its sorted ids>". AB_SYNC brings the asker's ("<key> <count> <hash>" lines); for each key that differs, and each
+# shared one it didn't name, the answer is "HAVE <key> <ids>". AB_WANT ("<key> <ids>") is answered with
+# "EVENT <id> <its exact bytes> <its author's event signature>" (only what has one). AB_EVENTS ("<id>\t<bytes>\t<event
+# signature>") goes into relay/, where this machine's own client checks the author's signature before it folds one.
+ab_sha16() { if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c1-16; }
+ab_ev_ids() { awk '{ if (match($0, /"id": *"[A-Za-z0-9-]+"/)) { s = substr($0, RSTART, RLENGTH); sub(/^"id": *"/, "", s); sub(/"$/, "", s); print s } }' "$@" 2>/dev/null; }
+ab_sync_keys() { # <machine>: "<key> <ids...>" for each log shared with it here
+  local f k ids m
+  for f in "$mail"/tasks/*.events; do
+    grep -qE "\"(from|to)\": *\"$1/|\"pool_peers\": *\[[^]]*\"$1\"" "$f" 2>/dev/null || continue
+    k="${f##*/}"; ids="$(ab_ev_ids "$f" | LC_ALL=C sort -u | tr '\n' ' ')"; echo "task:${k%.events} ${ids% }"
+  done
+  for f in "$mail"/log/*.json; do k="${f##*/}"; echo "${k:0:6} ${k%.json}"; done \
+    | awk '$1 ~ /^[0-9][0-9][0-9][0-9][0-9][0-9]$/ { a[$1] = a[$1] " " $2 } END { for (m in a) print "log:" m a[m] }'
+}
+ab_sync_find() { # <id>: the file of that message here, as it came or was written
+  local d f
+  for d in inbox archive sent log; do [ -f "$mail/$d/$1.json" ] && { echo "$mail/$d/$1.json"; return 0; }; done
+  for f in "$mail"/outbox/*/"$1.json"; do echo "$f"; return 0; done
+  return 1
+}
+ab_sync() {
+  [ -n "${AB_SYNC:-}${AB_WANT:-}${AB_EVENTS:-}" ] || return 0
+  local k c h ids mine key n=0 id b e f
+  if [ -n "${AB_SYNC:-}" ]; then
+    mine="$(ab_sync_keys "$pfx")"
+    # (every key it named, and every shared one here it didn't)
+    while read -r k c h; do
+      [[ $k =~ ^(task:[A-Za-z0-9-]{1,128}|log:[0-9]{6})$ ]] || continue
+      ids="$(printf '%s\n' "$mine" | awk -v k="$k" '$1 == k { $1 = ""; print; exit }')"; ids="${ids# }"
+      if [ -n "$ids" ]; then [ "$(printf '%s\n' $ids | grep -c .) $(printf '%s\n' $ids | LC_ALL=C sort | ab_sha16)" != "$c $h" ] || continue; fi
+      echo "HAVE $k $ids"
+    done <<EOF
+$(ab_unb64 "$AB_SYNC")
+EOF
+    printf '%s\n' "$mine" | while read -r k ids; do
+      [ -n "$k" ] || continue
+      ab_unb64 "$AB_SYNC" | grep -q "^$k " || echo "HAVE $k $ids"
+    done
+  fi
+  # (what the asker lacks: each with its author's event signature, or not at all)
+  ab_unb64 "${AB_WANT:-}" | tr ' ' '\n' | grep -E '^[A-Za-z0-9-]{8,128}$' | head -500 | while read -r id; do
+    f="$(ab_sync_find "$id")" && [ -s "$mail/esigs/$id.sig" ] || continue
+    echo "EVENT $id $(base64 < "$f" | tr -d '\n') $(base64 < "$mail/esigs/$id.sig" | tr -d '\n')"
+  done
+  # (what this machine lacks: kept apart until its own client has checked each one's author)
+  while IFS="$(printf '\t')" read -r id b e; do
+    case $id in ''|*[!A-Za-z0-9-]*) continue ;; esac
+    case $b$e in *[!A-Za-z0-9+/=]*) continue ;; esac
+    n=$((n + 1)); (( n <= 500 )) || break
+    if ! ab_sync_find "$id" > /dev/null && [ ! -e "$mail/relay/$id.json" ]; then
+      mkdir -p "$mail/relay" && ab_unb64 "$b" | head -c 1048576 > "$mail/relay/.tmp-$id" && ab_unb64 "$e" > "$mail/relay/$id.sig" \
+        && mv -f "$mail/relay/.tmp-$id" "$mail/relay/$id.json"
+    fi
+    echo "RELAYED $id"
+  done <<EOF
+$(ab_unb64 "${AB_EVENTS:-}")
+EOF
+}
+# --- One signing key per machine, for events that travel on (D2, D3) ---
+# ~/.ssh/agent_bridge_sign_ed25519: every exchange's answer names it (SIGNKEY), and the asker's (AB_SIGNKEY) is kept
+# in allowed_signers.events beside this user's config, for the asking machine's name only, the first one it showed
+# (a different one later is kept out, and noted). A task event or log entry this machine wrote is signed with it
+# (namespace agent-bridge-event), over its exact bytes, so any machine that has this key on record can check it,
+# however many machines it came through.
+AB_SIGN_KEY="${AGENT_BRIDGE_SIGN_KEY:-$HOME/.ssh/agent_bridge_sign_ed25519}"   # (AGENT_BRIDGE_SIGN_KEY: the tests give each machine its own)
+ab_esigners() { local c="${AGENT_BRIDGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/peers.json}"; printf '%s/allowed_signers.events' "${c%/*}"; }
+ab_signkey() {
+  local f t b cur
+  if [ ! -f "$AB_SIGN_KEY.pub" ]; then mkdir -p "$HOME/.ssh" && ssh-keygen -q -t ed25519 -N '' -C "agent-bridge-sign ${AB_PEER:-}" -f "$AB_SIGN_KEY" < /dev/null > /dev/null 2>&1 || true; fi
+  [ ! -f "$AB_SIGN_KEY.pub" ] || echo "SIGNKEY ${AB_PEER:-} $(cut -d' ' -f1,2 "$AB_SIGN_KEY.pub")"
+  read -r t b <<< "${AB_SIGNKEY:-}"
+  [[ $pfx =~ ^[a-z0-9][a-z0-9-]{0,30}$ && $t == ssh-ed25519 && $b =~ ^AAAA[A-Za-z0-9+/]{20,100}=*$ ]] || return 0
+  f="$(ab_esigners)"; cur="$(awk -v m="$pfx" '$1 == m { print $NF; exit }' "$f" 2>/dev/null)"
+  if [ -z "$cur" ]; then mkdir -p "${f%/*}" && printf '%s namespaces="agent-bridge-event" ssh-ed25519 %s\n' "$pfx" "$b" >> "$f"
+  elif [ "$cur" != "$b" ]; then mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge" && echo "$b" > "${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/signkey-conflict-$pfx"; fi
+}
+ab_esig() { # <message file> <signature file>: when it is a task event or log entry this machine wrote
+  grep -qE '"kind": *"(task|log)"' "$1" 2>/dev/null && grep -qE "\"from\": *\"${AB_PEER:-?}/" "$1" 2>/dev/null || return 0
+  [ -f "$AB_SIGN_KEY" ] || return 0
+  mkdir -p "${2%/*}" && ssh-keygen -Y sign -q -f "$AB_SIGN_KEY" -n agent-bridge-event < "$1" > "$2" 2>/dev/null || rm -f "$2"
 }
 # A long poll: when the asking machine brought nothing (the caller checks that) and nothing waits for it here, hold
 # the answer up to AB_WAIT seconds (45 at most) until a message for it lands in <outbox> (every writer renames a whole
@@ -912,7 +1010,7 @@ ab_hold() { # <outbox>
 # It brings nothing in (a client hands its messages over with an ordinary exchange), so it is a pull and nothing more.
 hold_box() { # <index> <clone|-> <edits>: that mailbox's exchange, in a process of its own
   ( if [ "$2" = - ]; then AB_MACHINE=1 AB_REPO=""; else AB_MACHINE="" AB_REPO="$2"; fi
-    AB_EDITS="$( [ "$3" = 1 ] && echo 1)" AB_INCOMING="" AB_WAIT=0
+    AB_EDITS="$( [ "$3" = 1 ] && echo 1)" AB_INCOMING="" AB_WAIT=0 AB_ESIGS="" AB_SYNC="" AB_WANT="" AB_EVENTS=""   # (a pull, nothing more)
     ab_box
     if [ -z "$AB_MACHINE" ] && ab_tracked; then echo "FAILED $AB_TRACKED"; exit 0; fi
     op_exchange ) 2>/dev/null | sed "s/^/$1 /"

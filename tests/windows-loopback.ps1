@@ -91,7 +91,7 @@ try {
         "Port $port", 'ListenAddress 127.0.0.1', "HostKey $dd/hostkey", "PidFile $dd/sshd.pid", "AuthorizedKeysFile $dd/ak",
         'PasswordAuthentication no', 'KbdInteractiveAuthentication no', 'PubkeyAuthentication yes', 'StrictModes no',
         "Subsystem sftp $((Join-Path (Split-Path $sshdExe) 'sftp-server.exe') -replace '\\', '/')",   # (scp speaks SFTP)
-        "SetEnv `"LOCALAPPDATA=$dd/b-local`" `"USERPROFILE=$dd/b-home`" `"AGENT_BRIDGE_CONFIG=$dd/b.json`""
+        "SetEnv `"LOCALAPPDATA=$dd/b-local`" `"USERPROFILE=$dd/b-home`" `"AGENT_BRIDGE_CONFIG=$dd/b.json`" `"AGENT_BRIDGE_SIGN_KEY=$dd/b-home/sign_ed25519`""
     ) -join "`n") + "`n")
     [IO.File]::WriteAllText("$d\kh", "[127.0.0.1]:$port $(((Get-Content "$d\hostkey.pub" -Raw).Trim() -split ' ')[0..1] -join ' ')`n")
     $hostBlock = { param($n, $p, $id, $kh) "Host $n`n  HostName 127.0.0.1`n  Port $p`n  User $($env:USERNAME)`n  IdentityFile $dd/$id`n  IdentitiesOnly yes`n  UserKnownHostsFile $dd/$kh`n  StrictHostKeyChecking yes`n" }
@@ -179,7 +179,7 @@ try {
         $env:AGENT_BRIDGE_CONFIG = "$d\a-d1.json"; $env:AGENT_BRIDGE_WAIT = '12'; $env:AGENT_BRIDGE_TRACE = "$d\d1-trace"
         foreach ($h in "$d\here", "$d\here2") { Push-Location $h; [void](AB beta exchange); Pop-Location }   # (each learns beta's version)
         [IO.File]::WriteAllText("$d\d1-trace", '')
-        $ws = foreach ($h in "$d\here", "$d\here2") { Start-Process -FilePath $pw -ArgumentList @('-NoProfile', '-File', "$root/bin/agent-bridge.ps1", 'watch', '--new', '--interval', '2', '--timeout', '24') -WorkingDirectory $h -RedirectStandardOutput "$h.d1.out" -RedirectStandardError "$h.d1.err" -NoNewWindow -PassThru }
+        $ws = foreach ($h in "$d\here", "$d\here2") { Start-Process -FilePath $pw -ArgumentList @('-NoProfile', '-File', "$root/bin/agent-bridge.ps1", 'watch', '--new', '--interval', '2', '--timeout', '24') -WorkingDirectory $h -RedirectStandardOutput "$h.d1.out" -RedirectStandardError "$h.d1.err" -WindowStyle Hidden -PassThru }
         Start-Sleep 7
         $ids = @()
         foreach ($k in 1, 2) {
@@ -195,6 +195,34 @@ try {
         if ($tr -match ' hold ') { Ok 'D1: the peer was asked with hold' } else { Bad 'D1: no hold call' $tr }
         if (-not ($tr -match ' exchange ')) { Ok 'D1: and with no other exchange' } else { Bad 'D1: exchanges besides the hold' $tr }
         Remove-Item Env:AGENT_BRIDGE_WAIT, Env:AGENT_BRIDGE_TRACE -ErrorAction SilentlyContinue
+
+        # 6. Replicated logs (D2), the PowerShell client: a log entry beta wrote comes back to alpha by a sync round after
+        # alpha lost it, checked with beta's own signing key; one whose bytes were changed on beta's side is set aside.
+        # Each side signs with its own key (AGENT_BRIDGE_SIGN_KEY), or alpha's key would "check" beta's entries.
+        $env:AGENT_BRIDGE_CONFIG = "$d\a.json"; $env:AGENT_BRIDGE_SIGN_KEY = "$d\a-home\sign_ed25519"; $env:AGENT_BRIDGE_SYNC_EVERY = '0'
+        [IO.File]::WriteAllText("$d\b-client.json", '{"self":"beta","peers":{"alpha":{"ssh":"lb-nowhere","os":"windows","repo":"' + "$dd/here" + '"}}}')
+        function ABB {   # the PowerShell client as beta, in beta's clone: its pushes to alpha fail, so its mail waits there for alpha's pull
+            $s = @{ L = $env:LOCALAPPDATA; U = $env:USERPROFILE; K = $env:AGENT_BRIDGE_SIGN_KEY; C = $env:AGENT_BRIDGE_CONFIG }
+            $env:LOCALAPPDATA = "$d\b-local"; $env:USERPROFILE = "$d\b-home"; $env:AGENT_BRIDGE_SIGN_KEY = "$d\b-home\sign_ed25519"; $env:AGENT_BRIDGE_CONFIG = "$d\b-client.json"
+            Push-Location "$d\peer"; try { AB @args } finally { Pop-Location; $env:LOCALAPPDATA = $s.L; $env:USERPROFILE = $s.U; $env:AGENT_BRIDGE_SIGN_KEY = $s.K; $env:AGENT_BRIDGE_CONFIG = $s.C }
+        }
+        $am = "$d\here\.git\agent-bridge-mail"; $bm = "$d\peer\.git\agent-bridge-mail"
+        $lose = { param($i) foreach ($x in "log\$i.json", "archive\$i.json", "inbox\$i.json", "esigs\$i.sig", "read\$i") { Remove-Item -LiteralPath "$am\$x" -Force -ErrorAction SilentlyContinue } }
+        [void](AB beta exchange)   # (each side learns the other's signing key)
+        $o = ABB log add --kind decision 'Ship the Windows build first'; $l1 = @($o | Where-Object { $_ -match '^\d{8}T\d{6}-' })[0]
+        [void](AB beta exchange); [void](AB log)
+        if ($l1 -and (Test-Path "$am\log\$l1.json")) { Ok 'D2: beta''s log entry reaches alpha with the exchange' } else { Bad 'D2: beta''s log entry' $o }
+        if ((Test-Path "$am\esigs\$l1.sig") -and (Get-Item "$am\esigs\$l1.sig").Length) { Ok 'D2: with its author''s event signature beside it' } else { Bad 'D2: no event signature kept' }
+        & $lose $l1
+        $o = AB beta exchange; [void](AB log)
+        if (Test-Path "$am\log\$l1.json") { Ok 'D2: alpha lost it, and a sync round brought it back, checked with beta''s key' } else { Bad 'D2: the sync round' @($o + @(Get-Content "$am\relay-rejected.log" -ErrorAction SilentlyContinue)) }
+        $o = ABB log add --kind finding 'The installer needs ten minutes'; $l2 = @($o | Where-Object { $_ -match '^\d{8}T\d{6}-' })[0]
+        [void](AB beta exchange); [void](AB log); & $lose $l2
+        foreach ($x in "$bm\sent\$l2.json", "$bm\log\$l2.json") { if (Test-Path -LiteralPath $x) { [IO.File]::WriteAllText($x, ([IO.File]::ReadAllText($x) -replace 'ten minutes', 'two minutes')) } }
+        $o = AB beta exchange; [void](AB log)
+        if ((Test-Path "$am\relay-rejected\$l2.json") -and -not (Test-Path "$am\log\$l2.json")) { Ok 'D2: an entry whose bytes changed on the way (its signature intact) is set aside' }
+        else { Bad 'D2: the changed entry was taken' @($o + @(Get-Content "$am\relay-rejected.log" -ErrorAction SilentlyContinue)) }
+        Remove-Item Env:AGENT_BRIDGE_SIGN_KEY, Env:AGENT_BRIDGE_SYNC_EVERY -ErrorAction SilentlyContinue
 
         if ($WithSetup) {   # unpair's part in sshd (elevated): the key goes from administrators' keys, and lets nobody in
             & $pw -NoProfile -ExecutionPolicy Bypass -File "$root/setup/enable-ssh-windows.ps1" -Remove 'agent-bridge alpha to beta'

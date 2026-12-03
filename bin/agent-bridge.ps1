@@ -409,7 +409,7 @@ function Get-TestBash {
 # inherits this session's stdin. Code 124 means it was killed.
 # -InFile: its bytes are the process's stdin; -OutFile: its stdout goes there, byte for byte (a file sent over the link)
 function Invoke-Native([string]$Exe, [string[]]$ArgList, [int]$TimeoutSec = 0, [string]$InputText = '', [switch]$Capture, [switch]$CaptureErr, [string]$InFile = '', [string]$OutFile = '') {
-    $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi = [Diagnostics.ProcessStartInfo]::new($Exe); $psi.CreateNoWindow = [bool]$Capture -or [bool]$OutFile -or [Console]::IsOutputRedirected   # (an agent's call has no console to share: no window of its own either)
     foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
@@ -735,13 +735,53 @@ function Get-MyKeyFor([string]$p) {
 # ssh-keygen -Y with a file as its stdin: its exit code, and its stdout
 function Invoke-Keygen([string[]]$KgArgs, [string]$InFile) {
     if (-not $KeygenExe) { return @{ Code = 127; Out = '' } }
-    $psi = [Diagnostics.ProcessStartInfo]::new($KeygenExe); foreach ($a in $KgArgs) { $psi.ArgumentList.Add($a) }
+    $psi = [Diagnostics.ProcessStartInfo]::new($KeygenExe); $psi.CreateNoWindow = $true; foreach ($a in $KgArgs) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $pr = [Diagnostics.Process]::Start($psi); $rd = $pr.StandardOutput.ReadToEndAsync(); [void]$pr.StandardError.ReadToEndAsync()
     try { $in = [IO.File]::OpenRead($InFile); try { $in.CopyTo($pr.StandardInput.BaseStream) } finally { $in.Close() } } catch { }
     try { $pr.StandardInput.Close() } catch { }
     if (-not $pr.WaitForExit(15000)) { try { $pr.Kill($true) } catch { }; return @{ Code = 124; Out = '' } }
     @{ Code = $pr.ExitCode; Out = $rd.GetAwaiter().GetResult() }
+}
+# --- One signing key per machine, for events that travel on (D2, D3): the bash client's sign_pub, learn_signkey,
+# esig_for and esig_ok (read them)
+$SignKey = if ($env:AGENT_BRIDGE_SIGN_KEY) { $env:AGENT_BRIDGE_SIGN_KEY } else { Join-Path (Join-Path $HOME '.ssh') 'agent_bridge_sign_ed25519' }   # (AGENT_BRIDGE_SIGN_KEY: another, for the tests)
+function Get-SignPub {
+    if (-not (Test-Path -LiteralPath "$SignKey.pub") -and $KeygenExe) {
+        try {
+            [void](New-Item -ItemType Directory -Force (Split-Path $SignKey))
+            $psi = [Diagnostics.ProcessStartInfo]::new($KeygenExe); $psi.CreateNoWindow = $true; foreach ($a in '-q', '-t', 'ed25519', '-N', '', '-C', "agent-bridge-sign $Self", '-f', $SignKey) { $psi.ArgumentList.Add($a) }
+            $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $pr = [Diagnostics.Process]::Start($psi); $pr.StandardInput.Close(); [void]$pr.WaitForExit(15000)
+        } catch { }
+    }
+    if (Test-Path -LiteralPath "$SignKey.pub") { $f = ([IO.File]::ReadAllText("$SignKey.pub").Trim() -split '\s+'); if ($f.Count -ge 2) { return "$($f[0]) $($f[1])" } }
+    ''
+}
+function Get-ESigners { Join-Path (Split-Path -Parent $UserCfg) 'allowed_signers.events' }
+function Save-SignKey([string]$Machine, [string]$Key) {
+    if ($Machine -cnotmatch '\A[a-z0-9][a-z0-9-]{0,30}\z' -or $Key -cnotmatch '\AAAAA[A-Za-z0-9+/]{20,100}=*\z') { return }
+    $f = Get-ESigners; $cur = ''
+    if (Test-Path -LiteralPath $f) { foreach ($l in [IO.File]::ReadAllLines($f)) { $p = $l -split '\s+'; if ($p.Count -ge 2 -and $p[0] -ceq $Machine) { $cur = $p[-1]; break } } }
+    if (-not $cur) { [void](New-Item -ItemType Directory -Force (Split-Path $f)); [IO.File]::AppendAllText($f, "$Machine namespaces=`"agent-bridge-event`" ssh-ed25519 $Key`n") }
+    elseif ($cur -cne $Key) {
+        $sd = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }
+        [void](New-Item -ItemType Directory -Force $sd); [IO.File]::WriteAllText((Join-Path $sd "signkey-conflict-$Machine"), "$Key`n")
+    }
+}
+function New-Esig([string]$File, [string]$Id) {   # $true when it has an event signature (a task event or log entry this machine wrote: made now)
+    $sf = "$Mail/esigs/$Id.sig"; if ((Test-Path -LiteralPath $sf) -and (Get-Item -LiteralPath $sf).Length) { return $true }
+    $raw = try { [IO.File]::ReadAllText($File) } catch { return $false }
+    if ($raw -cnotmatch '"kind": *"(task|log)"' -or $raw -cnotmatch ('"from": *"' + [regex]::Escape($Self) + '/')) { return $false }
+    if (-not (Get-SignPub)) { return $false }
+    $r = Invoke-Keygen @('-Y', 'sign', '-q', '-f', $SignKey, '-n', 'agent-bridge-event') $File
+    if ($r.Code -or -not $r.Out) { return $false }
+    [void](New-Item -ItemType Directory -Force "$Mail/esigs"); [IO.File]::WriteAllText($sf, $r.Out); $true
+}
+function Test-Esig([string]$File, [string]$Author, [string]$SigFile) {   # its author's event signature checks out here
+    $es = Get-ESigners
+    if (-not (Test-Path -LiteralPath $SigFile) -or -not (Get-Item -LiteralPath $SigFile).Length -or -not (Test-Path -LiteralPath $es)) { return $false }
+    (Invoke-Keygen @('-Y', 'verify', '-f', $es, '-I', $Author, '-n', 'agent-bridge-event', '-s', $SigFile) $File).Code -eq 0
 }
 function Get-SigB64([string]$File, [string]$Key) {
     if (-not $Key) { return '' }
@@ -981,7 +1021,7 @@ function Start-SshCall([string]$RemoteCmd, [string]$InputText, [int]$TimeoutSec,
     $log = Join-Path $Tmp "ssh-$Peer-$([guid]::NewGuid().ToString('N').Substring(0, 6)).log"; [IO.File]::WriteAllText($log, '')
     if (Test-LocalMode) { $exe = Get-TestBash; $argv = @('-c', $RemoteCmd) }
     else { $exe = $SshExe; $argv = $SshOpts + @(Get-ConnOpts) + @('-E', $log, '--', $P.Ssh, $RemoteCmd) }
-    $psi = [Diagnostics.ProcessStartInfo]::new($exe)
+    $psi = [Diagnostics.ProcessStartInfo]::new($exe); $psi.CreateNoWindow = $true
     foreach ($a in $argv) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
     $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -1165,7 +1205,7 @@ function New-Artifact([string]$File) {
     if ($n -cnotmatch '\A[A-Za-z0-9._][A-Za-z0-9._-]{0,199}\z' -or $n -cmatch '\A\.+\z') { Stop-Usage "--attach: a file sent as an artifact needs a name of letters, digits and . _ -: '$n'" }
     $blob = "$(git -C $Main hash-object -w --no-filters -- (Resolve-Path -LiteralPath $File).Path)".Trim(); if ($LASTEXITCODE) { Stop-Usage "couldn't store $File in the repository" }
     # (mktree's input written as bytes: a PowerShell pipe to a native command would add its own line ending)
-    $psi = [Diagnostics.ProcessStartInfo]::new('git'); foreach ($x in '-C', $Main, 'mktree') { $psi.ArgumentList.Add($x) }
+    $psi = [Diagnostics.ProcessStartInfo]::new('git'); $psi.CreateNoWindow = $true; foreach ($x in '-C', $Main, 'mktree') { $psi.ArgumentList.Add($x) }
     $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false
     $pr = [Diagnostics.Process]::Start($psi); $in = [Text.UTF8Encoding]::new($false).GetBytes("100644 blob $blob`t$n`n")
     $pr.StandardInput.BaseStream.Write($in, 0, $in.Length); $pr.StandardInput.Close(); $tree = $pr.StandardOutput.ReadToEnd().Trim(); $pr.WaitForExit()
@@ -1299,13 +1339,104 @@ function Invoke-Exchange([switch]$Quiet) {
     $r
 }
 $script:ExMore = $false
+# --- Replicated logs (D2): the bash client's sync_keys, sync_find, sync_round, sync_event and sync_take_relay (read
+# them; the keys, digests and lines are the same)
+function Get-Sha16([string]$Text) { ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant()).Substring(0, 16) }
+function Get-EventIds([string]$File) {
+    $ids = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($l in [IO.File]::ReadLines($File)) { if ($l -cmatch '"id": *"([A-Za-z0-9-]+)"') { [void]$ids.Add($Matches[1]) } }
+    @($ids)
+}
+function Get-SyncKeys([string]$Machine) {   # [ordered] key -> sorted ids, for each log shared with that machine
+    $k = [ordered]@{}; $m = [regex]::Escape($Machine)
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/tasks" -Filter '*.events' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        $raw = try { [IO.File]::ReadAllText($f.FullName) } catch { continue }
+        if ($raw -cnotmatch "`"(from|to)`": *`"$m/" -and $raw -cnotmatch "`"pool_peers`": *\[[^\]]*`"$m`"") { continue }
+        $k["task:$($f.BaseName)"] = @(Get-EventIds $f.FullName)
+    }
+    $logs = [ordered]@{}
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/log" -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        $mo = $f.BaseName.Substring(0, [Math]::Min(6, $f.BaseName.Length)); if ($mo -cnotmatch '\A[0-9]{6}\z') { continue }
+        if (-not $logs.Contains($mo)) { $logs[$mo] = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal) }; [void]$logs[$mo].Add($f.BaseName)
+    }
+    foreach ($mo in $logs.Keys) { $k["log:$mo"] = @($logs[$mo]) }
+    $k
+}
+function Find-SyncMsg([string]$Id) {   # the message's file here, as it came or was written (the monthly files too)
+    foreach ($d in 'inbox', 'archive', 'sent', 'log') { $p = "$Mail/$d/$Id.json"; if (Test-Path -LiteralPath $p) { return $p } }
+    $o = @(Get-ChildItem -LiteralPath "$Mail/outbox" -Recurse -Filter "$Id.json" -File -ErrorAction SilentlyContinue); if ($o) { return $o[0].FullName }
+    Get-CompactedMsg $Mail $Id
+}
+$script:SyncHave = @()
+function Invoke-SyncRound {   # after an exchange that named the digests: what each side lacks, in one more exchange
+    if (-not @($script:SyncHave).Count) { return }
+    $mine = Get-SyncKeys $Peer; $want = [Collections.Generic.List[string]]::new(); $give = [Collections.Generic.List[string]]::new()
+    foreach ($h in @($script:SyncHave)) {
+        $parts = @($h -split ' ' | Where-Object { $_ }); if (-not $parts.Count) { continue }
+        $k = $parts[0]; if ($k -cnotmatch '\A(task:[A-Za-z0-9-]{1,128}|log:[0-9]{6})\z') { continue }
+        $ids = @($parts | Select-Object -Skip 1); $my = if ($mine.Contains($k)) { @($mine[$k]) } else { @() }
+        foreach ($id in $ids) {   # (there, not here)
+            if ($id -cnotmatch '\A[A-Za-z0-9-]{8,128}\z' -or $my -ccontains $id) { continue }
+            if (-not (Find-SyncMsg $id) -and -not (Test-Path -LiteralPath "$Mail/relay-rejected/$id.json") -and $want.Count -lt 500) { $want.Add($id) }
+        }
+        foreach ($id in $my) {   # (here, not there: with its author's event signature, or not at all)
+            if ($ids -ccontains $id -or $give.Count -ge 500) { continue }
+            $f = Find-SyncMsg $id; if (-not $f) { continue }
+            if (-not ((Test-Path -LiteralPath "$Mail/esigs/$id.sig") -and (Get-Item -LiteralPath "$Mail/esigs/$id.sig").Length) -and -not (New-Esig $f $id)) { continue }
+            $give.Add("$id`t$(B64File $f)`t$(B64File "$Mail/esigs/$id.sig")")
+        }
+    }
+    $script:SyncHave = @()
+    if (-not ($want.Count + $give.Count)) { return }
+    $vars = [ordered]@{ AB_INCOMING = ''; AB_WAIT = '0'; AB_MSG_DEFS = $MsgDefs; AB_SIGNKEY = (Get-SignPub)
+        AB_WANT = (B64 ('want' + $(if ($want.Count) { ' ' + ($want -join ' ') } else { '' }))); AB_EVENTS = $(if ($give.Count) { B64 (($give -join "`n") + "`n") } else { '' }) }
+    $r = Invoke-PeerOp exchange $vars 60 -Capture -Quiet
+    if (-not $r.Code) { [void](Complete-ExchangeOnce $r) }
+}
+function Save-SyncEvent([string]$Id, [string]$B64, [string]$SigB64) {   # an event this machine asked for
+    [void](New-Item -ItemType Directory -Force "$Mail/relay")
+    try {
+        $bytes = [Convert]::FromBase64String($B64); if ($bytes.Length -gt 1MB) { return }
+        [IO.File]::WriteAllBytes("$Mail/relay/$Id.sig", [Convert]::FromBase64String($SigB64)); [IO.File]::WriteAllBytes("$Mail/relay/.tmp-$Id", $bytes)
+        [IO.File]::Move("$Mail/relay/.tmp-$Id", "$Mail/relay/$Id.json", $true)
+    } catch { return }
+    Import-Relay
+}
+function Import-Relay {   # what came for this machine's logs from another machine: checked, then folded, never shown as mail
+    foreach ($f in @(Get-ChildItem -LiteralPath "$Mail/relay" -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        $id = $f.BaseName; $sig = Join-Path $f.DirectoryName "$id.sig"
+        if ($id -cnotmatch '\A[A-Za-z0-9-]{8,128}\z') { Remove-Item -LiteralPath $f.FullName, $sig -Force -ErrorAction SilentlyContinue; continue }
+        if (Find-SyncMsg $id) { Remove-Item -LiteralPath $f.FullName, $sig -Force -ErrorAction SilentlyContinue; continue }   # (here already)
+        $raw = [IO.File]::ReadAllText($f.FullName)
+        $why = try { Get-AbMsgReason $raw $id '' '' } catch { 'not JSON' }
+        $m = try { Read-Msg $f.FullName } catch { $null }
+        $k = [string]$m.kind; $t = [string]$m.task; $from = ([string]$m.from -split '/')[0]
+        if ($why -eq 'ok' -and ($k -ceq 'log' -or ($k -ceq 'task' -and $t -cmatch '\A[A-Za-z0-9-]{8,128}\z')) -and (Test-Esig $f.FullName $from $sig)) {
+            [void](New-Item -ItemType Directory -Force "$Mail/archive", "$Mail/esigs")
+            [IO.File]::Copy($f.FullName, "$Mail/archive/$id.json", $true); [IO.File]::Move($sig, "$Mail/esigs/$id.sig", $true)
+            if ($k -ceq 'log') { Save-LogEntry "$Mail/archive/$id.json" $id } else { Add-TaskEvent $t $raw }
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+        } else {
+            if ($why -eq 'ok') { $why = if ($k -cin 'log', 'task') { "its author's event signature doesn't check out here (no key of $(if ($from) { $from } else { '?' }) on record, or a wrong one)" } else { 'not a task event or log entry' } }
+            [void](New-Item -ItemType Directory -Force "$Mail/relay-rejected")
+            [IO.File]::Move($f.FullName, "$Mail/relay-rejected/$id.json", $true); if (Test-Path -LiteralPath $sig) { [IO.File]::Move($sig, "$Mail/relay-rejected/$id.sig", $true) }
+            [IO.File]::AppendAllText("$Mail/relay-rejected.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`t$id`t$(if ($from) { $from } else { '?' })`t$why`n")
+        }
+    }
+}
 function Invoke-ExchangeOnce([switch]$Quiet) {
     # Returns the ssh result; Code is 0 when the exchange was made (a confirm that then fails changes nothing: the peer
     # offers those messages again, and they are dropped here by id), 3 when the peer has no clone of this project
     # (nothing can be delivered there yet). $script:ExRefused: this machine's messages the peer wouldn't take.
     $x = Get-ExchangeVars
     $r = Invoke-PeerOp exchange $x.Vars (60 + $x.Wait) -Capture -Quiet:$Quiet
-    Complete-ExchangeOnce $r
+    $r = Complete-ExchangeOnce $r
+    if ($x.Sync -and -not $r.Code) {   # (replicated logs: what each side lacks; what this exchange took stays its result)
+        $keep = @{ Got = $script:ExGot; Refused = $script:ExRefused; Live = $script:ExLive; NoRepo = $script:ExNoRepo }
+        try { Invoke-SyncRound } finally { $script:ExGot = $keep.Got; $script:ExRefused = $keep.Refused; $script:ExLive = $keep.Live; $script:ExNoRepo = $keep.NoRepo }
+        Write-Atomic "$Mail/.synced-$Peer" "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n"
+    }
+    $r
 }
 # The exchange's variables (Vars) and how long the peer may hold its answer (Wait: $script:ExWait, watch's long poll,
 # when nothing goes out this time)
@@ -1315,27 +1446,47 @@ function Get-ExchangeVars {
     $script:ExGot = @(); $script:ExRefused = @(); $script:ExNoRepo = $false; $script:ExLive = $null; $script:ExMore = $false   # ExLive: the peer's live sessions, when it listed them
     $ob = "$Mail/outbox/$Peer"; if (-not (Test-Path -LiteralPath $ob)) { [void](New-Item -ItemType Directory -Force $ob) }
     $max = 50; if ($env:AGENT_BRIDGE_TEST_BATCH -match '^\d{1,6}$') { $max = [int]$env:AGENT_BRIDGE_TEST_BATCH }
-    $n = 0; $bytes = 0L; $signKey = $null
+    $n = 0; $bytes = 0L; $signKey = $null; $esigs = [Collections.Generic.List[string]]::new()
     $lines = foreach ($f in @(Get-ChildItem -LiteralPath $ob -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
         if ($n -ge $max -or $bytes -gt 8000000) { $script:ExMore = $true; break }
         $n++; $bytes += $f.Length
         if ($null -eq $signKey) { $signKey = Get-MyKeyFor $Peer }   # (each message with its signature: "<id> <message> <signature>")
+        # (a task event or log entry: its author's event signature beside it, made now when this machine wrote it: D2)
+        if (New-Esig $f.FullName $f.BaseName) { $esigs.Add("$($f.BaseName)`t$(B64File "$Mail/esigs/$($f.BaseName).sig")") }
         "$($f.BaseName)`t" + (B64File $f.FullName) + "`t" + (Get-SigB64 $f.FullName $signKey)
     }
     $w = if ($n -eq 0 -and $script:ExWait -gt 0) { [Math]::Min(45, [int]$script:ExWait) } else { 0 }
     $vars = [ordered]@{ AB_INCOMING = (B64 ((@($lines) -join "`n") + "`n")); AB_WAIT = "$w"; AB_MSG_DEFS = $MsgDefs }
     if (-not $P.Link -and -not $Machine) { $vars.AB_EDITS = '1' }   # (the files the peer's sessions edited lately: asked only over a full link, for a project)
-    @{ Vars = $vars; Wait = $w }
+    $vars.AB_SIGNKEY = Get-SignPub; $vars.AB_ESIGS = $(if ($esigs.Count) { B64 (($esigs -join "`n") + "`n") } else { '' })
+    # (replicated logs, D2: the digests of the logs shared with it, every AGENT_BRIDGE_SYNC_EVERY seconds, 5 minutes)
+    $every = 300; if ($env:AGENT_BRIDGE_SYNC_EVERY -match '^\d{1,7}$') { $every = [int]$env:AGENT_BRIDGE_SYNC_EVERY }
+    $st = "$Mail/.synced-$Peer"; $last = 0L
+    if (Test-Path -LiteralPath $st) { [void][long]::TryParse(([IO.File]::ReadAllText($st)).Trim(), [ref]$last) }
+    $sync = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $last) -ge $every; $script:SyncHave = @()
+    if ($sync) {
+        $keys = Get-SyncKeys $Peer
+        $syn = @(foreach ($k in $keys.Keys) { $ids = @($keys[$k]); "$k $($ids.Count) $(Get-Sha16 ((@($ids | ForEach-Object { "$_`n" })) -join ''))" })
+        $vars.AB_SYNC = B64 $(if ($syn.Count) { ($syn -join "`n") + "`n" } else { '-' })
+    } else { $vars.AB_SYNC = '' }
+    @{ Vars = $vars; Wait = $w; Sync = $sync }
 }
 function Complete-ExchangeOnce($r) {
     $script:ExGot = @(); $script:ExRefused = @(); $script:ExNoRepo = $false; $script:ExLive = $null
     $ob = "$Mail/outbox/$Peer"
     if ($r.Code) { return $r }
-    $got = @(); $bad = @(); $waits = $null; $pv = 'old'; $edits = @()
+    $got = @(); $bad = @(); $waits = $null; $pv = 'old'; $edits = @(); $esigIn = @{}
     foreach ($line in ($r.Out -split "`n")) {
         $line = $line.TrimEnd()
         if ($line -ceq 'NOREPO') { $script:ExNoRepo = $true }
         elseif ($line -cmatch '\AAB_VER=(.{1,24})\z') { $pv = $Matches[1] }
+        # (its signing key, for events that come through other machines later: kept for this peer's name only, D2)
+        elseif ($line -cmatch ('\ASIGNKEY ' + [regex]::Escape($Peer) + ' ssh-ed25519 (\S+)\z')) { Save-SignKey $Peer $Matches[1] }
+        # (replicated logs, D2: a log the peer holds differently, and an event this machine asked for)
+        elseif ($line -cmatch '\AHAVE ((task|log):\S.*)\z') { $script:SyncHave = @($script:SyncHave) + $Matches[1] }
+        elseif ($line -cmatch '\AEVENT ([A-Za-z0-9-]{8,128}) ([A-Za-z0-9+/=]+) ([A-Za-z0-9+/=]+)\z') { Save-SyncEvent $Matches[1] $Matches[2] $Matches[3] }
+        # (a task event's or log entry's event signature: its author's, kept to relay it further)
+        elseif ($line -cmatch '\AESIG ([A-Za-z0-9-]{1,128}) ([A-Za-z0-9+/=]{1,8000})\z') { $esigIn[$Matches[1]] = $Matches[2] }
         # (a file a session there edited lately: the peer's own report, checked again here)
         elseif ($line -cmatch '\AEDITS ([A-Za-z0-9._/-]{1,200} [0-9]{1,12} ([A-Za-z0-9._/-]{1,200}))\z') { if (-not $Matches[2].StartsWith('/') -and "/$($Matches[2])/" -notlike '*/../*') { $edits += $Matches[1] } }   # (the agent-bridge installed there, so what it can take; no line: before 0.12)
         elseif ($line -ceq 'LIVELIST') { $script:ExLive = @(); $waits = @() }
@@ -1369,6 +1520,8 @@ function Complete-ExchangeOnce($r) {
         }
     }
     $script:ExGot = $got
+    # (the event signatures of the messages it brought: kept beside them, for relaying them further)
+    foreach ($id in @($esigIn.Keys)) { if ($got -ccontains $id) { try { [void](New-Item -ItemType Directory -Force "$Mail/esigs"); [IO.File]::WriteAllBytes("$Mail/esigs/$id.sig", [Convert]::FromBase64String($esigIn[$id])) } catch { } } }
     Save-PeerVer $Peer $pv
     if ($null -ne $script:ExLive -and -not $P.Link -and -not $Machine) { Write-Atomic "$Mail/.edits-$Peer" ((@($edits | Select-Object -First 200) | ForEach-Object { "$_`n" }) -join '') }   # (what it listed, or nothing now: for every watch here)
     if ($null -ne $waits) {   # (for every watch here, also the ones that skip this exchange)
@@ -1526,7 +1679,7 @@ function Start-Poll([string]$n, [int]$Interval, [int]$Throttle) {
             if (-not $i) { return $false }
             $script:Peer = $n; $script:P = Get-PeerMap $n; if ($s.Addr) { $P.CurAddr = $s.Addr }
             $w = if ($s.Down) { 0 } else { $script:PollWait }   # (a peer that was down: no hold, so its coming back is said at once)
-            $c = Get-PeerOpCall hold ([ordered]@{ AB_BOXES = (B64 (($boxes -join "`n") + "`n")); AB_WAIT = "$w"; AB_MSG_DEFS = $MsgDefs })
+            $c = Get-PeerOpCall hold ([ordered]@{ AB_BOXES = (B64 (($boxes -join "`n") + "`n")); AB_WAIT = "$w"; AB_MSG_DEFS = $MsgDefs; AB_SIGNKEY = (Get-SignPub) })
             $s.Map = $map; $s.Wait = $w
             $s.Call = Start-SshCall $c.Cmd $c.In (60 + $w) 'hold'
             return $false
@@ -1721,6 +1874,7 @@ function Send-Msg([string]$Kind, [string]$To, [string]$Text, [string]$ReplyTo, [
 # then filed in archive/, so the inbox holds what a person or agent should read.
 function Import-Received {
     Initialize-LocalBridge
+    if (Test-Path -LiteralPath "$Mail/relay") { Import-Relay }   # (events other machines pushed here for this one's logs: D2)
     # Only one at a time (watch and any other command may run together): the bash client's lock, a folder that holds
     # the pid, taken over when that process is gone (or, with no pid in it yet, after a minute)
     $ld = "$Mail/.ingest.lock"; $got = $false; $script:Ingested = $false
@@ -3210,7 +3364,7 @@ try {
                         if ($an -notmatch '^[A-Za-z0-9._][A-Za-z0-9._-]*$' -or $an -match '^\.+$' -or $an -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)' -or $ac -cnotmatch '\A([0-9a-f]{40}|[0-9a-f]{64})\z') { Say "skipped an artifact with an unusable name or id: $an"; continue }
                         if ($fm -cne $Self -and -not (Import-Artifact $ac $fm)) { continue }
                         $target = Join-Path $Opt.out $an; $part = "$target.part"
-                        $psi = [Diagnostics.ProcessStartInfo]::new('git'); foreach ($x in '-C', $Main, 'show', "$($ac):$an") { $psi.ArgumentList.Add($x) }; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false
+                        $psi = [Diagnostics.ProcessStartInfo]::new('git'); $psi.CreateNoWindow = $true; foreach ($x in '-C', $Main, 'show', "$($ac):$an") { $psi.ArgumentList.Add($x) }; $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false
                         $pr = [Diagnostics.Process]::Start($psi); $fs = [IO.File]::Create($part); try { $pr.StandardOutput.BaseStream.CopyTo($fs) } finally { $fs.Dispose() }; $pr.WaitForExit()
                         if ($pr.ExitCode) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue; Say "artifact $an isn't in this repository"; continue }
                         if ((Get-FileSha256 $part) -eq [string]$a.sha256) { [IO.File]::Move($part, $target, $true); "saved $target" }

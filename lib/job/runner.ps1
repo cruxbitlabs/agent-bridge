@@ -112,7 +112,7 @@ foreach ($s in @($job.steps)) {
         [IO.File]::WriteAllText("$jd\steps\$s.exit", 'skipped'); $results += "step ${s}: skipped (an earlier step failed)"
         Add-Log "$tag step ${s}: skipped (an earlier step failed)"; continue
     }
-    $psi = [Diagnostics.ProcessStartInfo]::new($env:ComSpec)
+    $psi = [Diagnostics.ProcessStartInfo]::new($env:ComSpec); $psi.CreateNoWindow = $true
     $psi.Arguments = "/d /s /c `"`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$jd\step.ps1`" `"$jd\steps\$s.ps1`" > `"$slog`" 2>&1`""
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true
     $sstart = [DateTimeOffset]::Now.ToUnixTimeSeconds(); Add-Sample; $lastSample = Get-Date

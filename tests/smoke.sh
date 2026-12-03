@@ -1629,6 +1629,70 @@ run_flow() { # <label> <client a: sh|ps>
   expect_out "$L: an older peer: what to update" "needs 0.13.0 there" A beta task new "x" --run
 }
 if [ -z "$win" ]; then run_flow run-bash sh; [ -z "$have_pwsh" ] || run_flow run-pwsh ps; fi
+# Replicated logs (0.13, D2): three machines, each with its own home (so its own signing key) behind a stand-in ssh. One
+# is cut off while the others work on a pool task and the project log, the mail queued for it is lost, and once it is
+# back one sync with one machine brings it all, each event checked against its author's key; the three fold the same.
+# An event whose author's signature doesn't check out is set aside, not folded.
+echo "== 9k. replicated logs: three machines agree after a partition"
+mesh_flow() { # <label> <client: sh|ps>
+  local L=$1 D="$T/me-$1" C m t x lid
+  if [ "$2" = ps ]; then C=(pwsh -NoProfile -File "$root/bin/agent-bridge.ps1"); else C=("$AB"); fi
+  git init -q --bare "$D/o.git"; git clone -q "$D/o.git" "$D/seed" 2>/dev/null
+  ( cd "$D/seed" && git -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one && git push -q origin HEAD:main )
+  for m in alpha beta gamma; do
+    git clone -q -b main "$D/o.git" "$D/$m/repo" 2>/dev/null; mkdir -p "$D/$m/home" "$D/$m/state" "$D/$m/data/agent-bridge/current/.claude-plugin"
+    printf '{\n  "version": "%s"\n}\n' "$v_plugin" > "$D/$m/data/agent-bridge/current/.claude-plugin/plugin.json"
+    jq -n --arg me "$m" --arg d "$D" '{self: $me, peers: ([("alpha", "beta", "gamma") | select(. != $me) | {key: ., value: {ssh: ("h-" + .), os: "linux", repo: ($d + "/" + . + "/repo")}}] | from_entries)}' > "$D/$m/cfg.json"
+  done
+  mkdir -p "$D/bin"
+  cat > "$D/bin/ssh" <<FAKE
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = -G ] && { echo "hostname 192.0.2.77"; echo "user smoke"; exit 0; }; done
+n=\$#; host="\${@:n-1:1}"; cmd="\${@:n:1}"; m="\${host#h-}"
+case \$m in alpha|beta|gamma) ;; *) cat > /dev/null; echo "ssh: Could not resolve hostname \$host" >&2; exit 255 ;; esac
+[ ! -e "$D/down-\$m" ] || { cat > /dev/null; echo "ssh: connect to host \$host port 22: Connection refused" >&2; exit 255; }
+cd "$D/\$m/home" && HOME="$D/\$m/home" XDG_STATE_HOME="$D/\$m/state" XDG_DATA_HOME="$D/\$m/data" AGENT_BRIDGE_CONFIG="$D/\$m/cfg.json" exec bash -c "\$cmd"
+FAKE
+  chmod +x "$D/bin/ssh"
+  M() { local who=$1; shift; ( cd "$D/$who/repo" && unset AGENT_BRIDGE_TEST_LOCAL && export PATH="$D/bin:$PATH" HOME="$D/$who/home" XDG_STATE_HOME="$D/$who/state" XDG_DATA_HOME="$D/$who/data" XDG_CACHE_HOME="$D/$who/cache" AGENT_BRIDGE_CONFIG="$D/$who/cfg.json" AGENT_BRIDGE_SESSION=lead AGENT_BRIDGE_SYNC_EVERY=0 && "${C[@]}" "$@" < /dev/null ) 2>&1; }
+  # each learns the others' signing keys over its direct links
+  M alpha beta exchange > /dev/null; M alpha gamma exchange > /dev/null; M beta gamma exchange > /dev/null
+  check "$L: each machine kept the others' signing keys" sh -c "grep -q '^alpha ' '$D/gamma/home/.config/agent-bridge/allowed_signers.events' 2>/dev/null || grep -q '^alpha ' '$D/gamma/allowed_signers.events' 2>/dev/null || grep -rq '^alpha ' '$D/gamma' --include=allowed_signers.events"
+  # gamma is cut off; alpha and beta work on a pool task and the project log
+  : > "$D/down-gamma"
+  t="$(M alpha task new "Build the matrix" --pool | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"
+  M alpha beta exchange > /dev/null; M beta task claim "$t" > /dev/null; M alpha beta exchange > /dev/null; M alpha beta exchange > /dev/null
+  M alpha log add --kind decision "Use one matrix for all three OSes" > /dev/null; M beta log add --kind finding "The macOS runner is the slow one" > /dev/null
+  M alpha beta exchange > /dev/null
+  rm -f "$D"/alpha/repo/.git/agent-bridge-mail/outbox/gamma/*.json "$D"/beta/repo/.git/agent-bridge-mail/outbox/gamma/*.json   # (what was queued for gamma is lost)
+  # gamma is back, and syncs with beta only: alpha's events come through beta, checked with alpha's key
+  rm -f "$D/down-gamma"
+  M gamma beta exchange > /dev/null
+  fold() { M "$1" task show "$t" --json | jq -c '{state, assignee, claims: [.claims[]?.from], round, n: (.timeline | length)}' 2>/dev/null; }
+  logs() { M "$1" log --json | jq -c 'map(.id) | sort' 2>/dev/null; }
+  x="$(fold alpha)"
+  if [ -n "$x" ] && [ "$x" = "$(fold beta)" ] && [ "$x" = "$(fold gamma)" ]; then ok "$L: after the partition the three fold the same task ($x)"
+  else bad "$L: the folds differ: alpha $x / beta $(fold beta) / gamma $(fold gamma)"; fi
+  x="$(logs alpha)"
+  if [ "$x" != "[]" ] && [ -n "$x" ] && [ "$x" = "$(logs beta)" ] && [ "$x" = "$(logs gamma)" ]; then ok "$L: and hold the same project log"
+  else bad "$L: the logs differ: alpha $x / beta $(logs beta) / gamma $(logs gamma)"; fi
+  # an entry whose author's signature doesn't check out (spoiled where it passes through) is set aside
+  : > "$D/down-gamma"
+  lid="$(M alpha log add --kind note "a late note" | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"; M beta inbox > /dev/null   # (beta takes it in)
+  rm -f "$D"/alpha/repo/.git/agent-bridge-mail/outbox/gamma/*.json
+  printf 'not a signature\n' > "$D/beta/repo/.git/agent-bridge-mail/esigs/$lid.sig"
+  rm -f "$D/down-gamma"; M gamma beta exchange > /dev/null
+  check "$L: an entry whose author's signature fails is set aside" test -f "$D/gamma/repo/.git/agent-bridge-mail/relay-rejected/$lid.json"
+  check "$L: and isn't in the log" test ! -f "$D/gamma/repo/.git/agent-bridge-mail/log/$lid.json"
+  # its signature intact, its bytes changed by one character on the way: set aside too
+  : > "$D/down-gamma"
+  lid="$(M alpha log add --kind note "the build takes ten minutes" | grep -E '^[0-9]{8}T[0-9]{6}-' | tail -1)"; M beta inbox > /dev/null
+  rm -f "$D"/alpha/repo/.git/agent-bridge-mail/outbox/gamma/*.json
+  for x in "$D"/beta/repo/.git/agent-bridge-mail/{archive,log}/"$lid.json"; do [ ! -f "$x" ] || { sed 's/ten minutes/two minutes/' "$x" > "$x.t" && mv -f "$x.t" "$x"; }; done
+  rm -f "$D/down-gamma"; M gamma beta exchange > /dev/null
+  check "$L: an entry changed on the way (its signature intact) is set aside" test -f "$D/gamma/repo/.git/agent-bridge-mail/relay-rejected/$lid.json"
+}
+if [ -z "$win" ]; then mesh_flow mesh-bash sh; [ -z "$have_pwsh" ] || mesh_flow mesh-pwsh ps; fi
 
 echo "== 9j. one long poll per peer for every mailbox (D1)"
 # Three projects here, each with a watch on the same peer (0.13: it has hold): one of them holds one call for all

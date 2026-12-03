@@ -151,6 +151,8 @@ allow_var() { # <op> <name> <value>
     put:AB_KIND|get:AB_KIND) [[ $3 =~ ^(bundle|back|file)$ ]] ;;
     artifact_take:AB_COMMIT|artifact_cut:AB_COMMIT) [[ $3 =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ;;
     artifact_take:AB_ID|artifact_cut:AB_ID|rm_bundles:AB_ID) [[ $3 =~ ^[0-9a-f]{16}$ ]] ;;
+    exchange:AB_SIGNKEY) [[ $3 =~ ^ssh-ed25519\ AAAA[A-Za-z0-9+/]{20,100}=*$ ]] ;;   # (the asker's signing key: D2)
+    exchange:AB_ESIGS|exchange:AB_SYNC|exchange:AB_WANT|exchange:AB_EVENTS) [[ $3 =~ ^[A-Za-z0-9+/=]*$ ]] && (( ${#3} <= 16777216 )) ;;
     *) return 1 ;;
   esac
 }
@@ -206,7 +208,7 @@ case $op in
     echo "TIER=$tier" ;;   # (what this link is now: a client that noted another one notes this)   # (what it can build with: a safe peer only, from this tier, never from the request)
   exchange)
     if [ -z "$repo" ]; then echo NOREPO; exit 0; fi   # (no clone of this project here: no mailbox, and none is made)
-    peer_side exchange AB_REPO "$repo" AB_INCOMING "$incoming" AB_WAIT "$wait" AB_MSG_DEFS "$(tr -d '\r' < "$plugin/lib/msg/check.jq")" ;;
+    peer_side exchange AB_REPO "$repo" AB_INCOMING "$incoming" AB_WAIT "$wait" AB_MSG_DEFS "$(tr -d '\r' < "$plugin/lib/msg/check.jq")" ${opvars[@]+"${opvars[@]}"} ;;
   confirm)
     [ -n "$repo" ] || exit 0
     peer_side confirm AB_REPO "$repo" AB_IDS "$ids" AB_REFUSED "$refused" ;;
