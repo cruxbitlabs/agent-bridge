@@ -315,9 +315,11 @@ ab_agent_script() { # <job dir>: prints the job's script
   (( $(wc -c < "$jd/prompt.txt") <= 65536 )) || ab_fail "the prompt is larger than 64 KB"
   printf '# step: agent\n'
   printf 'command -v %s > /dev/null 2>&1 || { echo "%s is not installed on %s" >&2; exit 127; }\n' "$AB_AGENT" "$AB_AGENT" "$AB_PEER"
-  # (a watchdog of its own: macOS has no timeout(1))
-  printf '%s < %q &\np=$!\n( sleep %s; kill -TERM "$p" 2>/dev/null; sleep 10; kill -KILL "$p" 2>/dev/null ) &\nw=$!\n' "$cmd" "$jd/prompt.txt" "$t"
-  printf 'wait "$p"; rc=$?\npkill -P "$w" 2>/dev/null; kill "$w" 2>/dev/null; wait "$w" 2>/dev/null\nexit "$rc"\n'
+  # (a watchdog of its own, as macOS has no timeout(1): it looks each second and ends by itself with the agent, so an
+  # agent that finishes is sent no signal at all; one past its time gets TERM, then KILL)
+  printf '%s < %q &\np=$!\n' "$cmd" "$jd/prompt.txt"
+  printf '( n=0; while kill -0 "$p" 2>/dev/null; do sleep 1; n=$((n + 1)); if [ "$n" -ge %s ]; then echo "the agent ran past its %s s" >&2; kill -TERM "$p" 2>/dev/null; sleep 10; kill -KILL "$p" 2>/dev/null; break; fi; done ) &\nw=$!\n' "$t" "$t"
+  printf 'wait "$p"; rc=$?\nwait "$w" 2>/dev/null\nexit "$rc"\n'
 }
 
 # The repo's own build or test command (job --op build|test), from its config: package.json's scripts, a Cargo.toml,
