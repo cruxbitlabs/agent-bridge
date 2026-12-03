@@ -130,7 +130,7 @@ function Test-Ver([string]$v) { $v -match '^\d{1,4}(\.\d{1,4}){1,3}$' }
 # (AB_VER), kept per mailbox in .ver-<peer>: a version, "-" (no plugin there) or "old" (an exchange that didn't say:
 # a peer from before 0.12). A feature needs that version or later. Not known yet (no exchange so far): it still goes
 # (each row is the release that ships the feature: if log and role ship after subscribe, their rows move with them)
-function Get-FeatureMin([string]$F) { switch -CaseSensitive ($F) { 'subscribe' { '0.12.0' } 'log' { '0.12.0' } 'role' { '0.12.0' } 'pool' { '0.12.0' } 'artifact' { '0.13.0' } 'run' { '0.13.0' } default { '0.0.0' } } }
+function Get-FeatureMin([string]$F) { switch -CaseSensitive ($F) { 'subscribe' { '0.12.0' } 'log' { '0.12.0' } 'role' { '0.12.0' } 'pool' { '0.12.0' } 'artifact' { '0.13.0' } 'run' { '0.13.0' } 'hold' { '0.13.0' } default { '0.0.0' } } }
 function Test-VerWord([string]$V) { (Test-Ver $V) -or $V -ceq '-' -or $V -ceq 'old' }
 function Get-PeerVer([string]$Name) {
     $files = @("$MBox/.ver-$Name"); if ($Mail) { $files = @("$Mail/.ver-$Name") + $files }
@@ -977,7 +977,7 @@ function Get-PeerOpCall([string]$Op, [System.Collections.Specialized.OrderedDict
 }
 # One ssh call started in the background (watch's long polls): Complete-SshCall gives what Invoke-Ssh would, once
 # Test-SshCall says it ended. No retry and no other address here: watch falls back to an ordinary exchange for that.
-function Start-SshCall([string]$RemoteCmd, [string]$InputText, [int]$TimeoutSec) {
+function Start-SshCall([string]$RemoteCmd, [string]$InputText, [int]$TimeoutSec, [string]$Op = 'exchange:held') {
     $log = Join-Path $Tmp "ssh-$Peer-$([guid]::NewGuid().ToString('N').Substring(0, 6)).log"; [IO.File]::WriteAllText($log, '')
     if (Test-LocalMode) { $exe = Get-TestBash; $argv = @('-c', $RemoteCmd) }
     else { $exe = $SshExe; $argv = $SshOpts + @(Get-ConnOpts) + @('-E', $log, '--', $P.Ssh, $RemoteCmd) }
@@ -988,7 +988,7 @@ function Start-SshCall([string]$RemoteCmd, [string]$InputText, [int]$TimeoutSec)
     $pr = [Diagnostics.Process]::Start($psi)
     $read = $pr.StandardOutput.ReadToEndAsync()
     try { if ($InputText) { $pr.StandardInput.Write($InputText) }; $pr.StandardInput.Close() } catch { }
-    [pscustomobject]@{ Proc = $pr; Read = $read; Log = $log; Deadline = (Get-Date).AddSeconds($TimeoutSec); Timeout = $TimeoutSec; Watch = [Diagnostics.Stopwatch]::StartNew() }
+    [pscustomobject]@{ Proc = $pr; Read = $read; Log = $log; Deadline = (Get-Date).AddSeconds($TimeoutSec); Timeout = $TimeoutSec; Watch = [Diagnostics.Stopwatch]::StartNew(); Op = $Op }
 }
 function Test-SshCall($Call) { $Call.Proc.HasExited -or (Get-Date) -ge $Call.Deadline }
 function Stop-SshCall($Call) { try { if (-not $Call.Proc.HasExited) { $Call.Proc.Kill($true) } } catch { }; Remove-Item -LiteralPath $Call.Log -Force -ErrorAction SilentlyContinue }
@@ -999,7 +999,7 @@ function Complete-SshCall($Call) {
     $r = [pscustomobject]@{ Code = $(if ($killed) { 124 } else { $Call.Proc.ExitCode }); Killed = $killed; Out = (($Call.Read.GetAwaiter().GetResult()) -replace "`r", ''); Err = ''; Reason = '' }
     $text = try { [IO.File]::ReadAllText($Call.Log) } catch { '' }
     Remove-Item -LiteralPath $Call.Log -Force -ErrorAction SilentlyContinue
-    $script:TraceOp = 'exchange:held'; Add-Trace $r.Code $Call.Watch.ElapsedMilliseconds
+    $script:TraceOp = $Call.Op; Add-Trace $r.Code $Call.Watch.ElapsedMilliseconds
     if ($r.Code -eq 255) { $r.Reason = "ssh $($P.Ssh) failed: $(Get-LinkReason $text)" }
     elseif ($killed) { $r.Reason = "timed out after $($Call.Timeout)s waiting for $Peer" }
     $r
@@ -1397,7 +1397,7 @@ function Invoke-ExchangeAll([int]$Throttle = 0) { # with the chosen peer, or eve
 $script:Polls = @{}
 $script:PollWait = 45; if ($env:AGENT_BRIDGE_WAIT -match '^\d{1,3}$') { $script:PollWait = [Math]::Min(45, [int]$env:AGENT_BRIDGE_WAIT) }
 function Get-PollState([string]$n) {
-    if (-not $script:Polls.ContainsKey($n)) { $script:Polls[$n] = [pscustomobject]@{ Call = $null; Next = [datetime]::MinValue; T0 = [datetime]::MinValue; Down = ''; NoBox = $false; Addr = '' } }
+    if (-not $script:Polls.ContainsKey($n)) { $script:Polls[$n] = [pscustomobject]@{ Call = $null; Next = [datetime]::MinValue; T0 = [datetime]::MinValue; Down = ''; NoBox = $false; Addr = ''; D1 = $false; Map = $null; Wait = 0 } }
     $script:Polls[$n]
 }
 # One watch per mailbox and peer holds the long poll: the lock .poll-<peer>.lock in the mailbox, made atomically
@@ -1408,8 +1408,35 @@ function Get-PollState([string]$n) {
 function Get-ProcStart([int]$ProcId) { try { [DateTimeOffset]::new((Get-Process -Id $ProcId -ErrorAction Stop).StartTime).ToUnixTimeSeconds() } catch { $null } }
 $script:MyStart = Get-ProcStart $PID
 function Get-LockField([string]$Text, [string]$Key) { if ($Text -match "$Key=(\d+)") { [long]$Matches[1] } else { $null } }
+# One long poll per peer for every mailbox here (D1): with a peer that has hold (0.13) over a full link, the lock is
+# the machine's (polls\<peer>.lock in the state folder), and its holder asks for every mailbox whose watch is
+# registered (polls\<peer>\<key>.box: "<its clone there, or ->`t<the mailbox here>`t<edits 0|1>", touched each round,
+# dropped after two minutes). The holder leaves each mailbox's part of the answer in it (.held-<peer>-*), and the watch
+# of that mailbox takes it in, as an exchange's answer. Anything to hand over still goes by an exchange. The bash client
+# keeps the same files, in its own state folder.
+$script:D1Root = Join-Path $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }) 'polls'
+$script:D1Map = @{}
+function Update-D1Map {
+    $script:D1Map = @{}
+    if ($script:PollWait -le 0) { return }
+    foreach ($n in @($Peers.Keys)) {
+        $pm = $Peers[$n]; if ($pm -isnot [Collections.IDictionary] -or $pm.link) { continue }   # (a full link only)
+        $v = Get-PeerVer $n; if (-not (Test-Ver $v) -or ([version]$v).CompareTo([version](Get-FeatureMin 'hold')) -lt 0) { continue }   # (known to have hold)
+        if ($Machine) { $script:D1Map[$n] = @{ Repo = '-'; Edits = '0' }; continue }
+        $r = (Get-PeerMap $n).Repo; if (-not $r) { continue }
+        $script:D1Map[$n] = @{ Repo = $r; Edits = '1' }
+    }
+}
+function Get-BoxKey { $h = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Mail)); [Convert]::ToHexString($h, 0, 8).ToLowerInvariant() }
+function Register-Box([string]$n) {   # this mailbox in that peer's long poll (made: the holder starts again with it; else touched)
+    $d = Join-Path $script:D1Root $n; $f = Join-Path $d "$(Get-BoxKey).box"
+    if (Test-Path -LiteralPath $f) { try { (Get-Item -LiteralPath $f).LastWriteTimeUtc = [DateTime]::UtcNow } catch { }; return }
+    [void](New-Item -ItemType Directory -Force $d)
+    Write-Atomic $f "$($script:D1Map[$n].Repo)`t$Mail`t$($script:D1Map[$n].Edits)`n"
+}
+function Get-PollLockPath([string]$n) { if ($script:D1Map.ContainsKey($n)) { Join-Path $script:D1Root "$n.lock" } else { "$Mail/.poll-$n.lock" } }
 function Enter-PollLock([string]$n) {
-    $f = "$Mail/.poll-$n.lock"; $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $f = Get-PollLockPath $n; $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     if (Test-Path -LiteralPath $f) {
         $t = try { [IO.File]::ReadAllText($f) } catch { '' }
         $holder = Get-LockField $t 'pid'; $st = Get-LockField $t 'start'; $dl = Get-LockField $t 'deadline'
@@ -1426,12 +1453,13 @@ function Enter-PollLock([string]$n) {
     (Get-LockField $(try { [IO.File]::ReadAllText($f) } catch { '' }) 'pid') -eq $PID
 }
 function Update-PollLock([string]$n) {
-    $f = "$Mail/.poll-$n.lock"
+    $f = Get-PollLockPath $n
     if ((Get-LockField $(try { [IO.File]::ReadAllText($f) } catch { '' }) 'pid') -ne $PID) { return }
     try { Write-Atomic $f "pid=$PID start=$($script:MyStart) deadline=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + $script:PollWait + 20)`n" } catch { }
 }
 function Exit-PollLocks {
-    foreach ($f in @(Get-ChildItem -LiteralPath $Mail -Force -File -Filter '.poll-*.lock' -ErrorAction SilentlyContinue)) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $script:D1Root -Directory -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath (Join-Path $f.FullName "$(Get-BoxKey).box") -Force -ErrorAction SilentlyContinue }
+    foreach ($f in @(@(Get-ChildItem -LiteralPath $Mail -Force -File -Filter '.poll-*.lock' -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath $script:D1Root -File -Filter '*.lock' -ErrorAction SilentlyContinue))) {
         if ((Get-LockField $(try { [IO.File]::ReadAllText($f.FullName) } catch { '' }) 'pid') -eq $PID) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
     }
 }
@@ -1441,10 +1469,37 @@ function Start-Poll([string]$n, [int]$Interval, [int]$Throttle) {
     $s = Get-PollState $n
     if ($s.Call -or (Get-Date) -lt $s.Next) { return $false }
     $s.T0 = Get-Date; $s.Next = $s.T0.AddSeconds($Interval)
+    # The shared long poll (D1): something to hand over goes by an ordinary exchange, as below; the holder asks with one
+    # hold for every registered mailbox; anyone else waits for what the holder leaves here
+    $s.D1 = $script:D1Map.ContainsKey($n)
+    if ($s.D1) {
+        Register-Box $n
+        $out = @(Get-ChildItem -LiteralPath "$Mail/outbox/$n" -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
+        if (-not $out) {
+            if (-not (Enter-PollLock $n)) { return $false }
+            Update-PollLock $n
+            $dir = Join-Path $script:D1Root $n
+            Get-ChildItem -LiteralPath $dir -Filter '*.box' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-10) } | Remove-Item -Force -ErrorAction SilentlyContinue   # (watches long gone)
+            $boxes = @(); $map = @{}; $i = 0
+            foreach ($b in @(Get-ChildItem -LiteralPath $dir -Filter '*.box' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -ge [DateTime]::UtcNow.AddMinutes(-2) })) {
+                $bx = @(try { [IO.File]::ReadAllText($b.FullName).TrimEnd("`r", "`n") -split "`t" } catch { @() })   # (not $p: that is $P, the peer, to every function called from here)
+                if ($bx.Count -lt 2 -or -not $bx[0] -or -not (Test-Path -LiteralPath $bx[1] -PathType Container)) { continue }
+                $boxes += "$i`t$($bx[0])`t$(if ($bx.Count -ge 3) { $bx[2] } else { '0' })"; $map["$i"] = $bx[1]; $i++
+                if ($i -ge 64) { break }
+            }
+            if (-not $i) { return $false }
+            $script:Peer = $n; $script:P = Get-PeerMap $n; if ($s.Addr) { $P.CurAddr = $s.Addr }
+            $w = if ($s.Down) { 0 } else { $script:PollWait }   # (a peer that was down: no hold, so its coming back is said at once)
+            $c = Get-PeerOpCall hold ([ordered]@{ AB_BOXES = (B64 (($boxes -join "`n") + "`n")); AB_WAIT = "$w"; AB_MSG_DEFS = $MsgDefs })
+            $s.Map = $map; $s.Wait = $w
+            $s.Call = Start-SshCall $c.Cmd $c.In (60 + $w) 'hold'
+            return $false
+        }
+    }
     # The holder exchanges every time (a long poll); another watch only reads the link state the holder left (a
     # throttle it never reaches, unless there is no stamp yet)
-    $hold = $script:PollWait -gt 0 -and (Enter-PollLock $n)
-    if (-not $hold -and (Test-ExchangedLately $n $(if ($script:PollWait -gt 0) { 999999999 } else { $Throttle }))) { $s.Down = $script:SkipDown; $s.NoBox = Test-Path -LiteralPath "$Mail/.nobox-$n"; return $true }
+    $hold = $script:PollWait -gt 0 -and -not $s.D1 -and (Enter-PollLock $n)
+    if (-not $hold -and (Test-ExchangedLately $n $(if ($s.D1) { 0 } elseif ($script:PollWait -gt 0) { 999999999 } else { $Throttle }))) { $s.Down = $script:SkipDown; $s.NoBox = Test-Path -LiteralPath "$Mail/.nobox-$n"; return $true }
     $script:Peer = $n; $script:P = Get-PeerMap $n
     if (-not $P.Repo -and -not $Machine) { $s.NoBox = $true; $s.Down = ''; return $true }
     if ($Machine -and $P.Link) { return $false }   # (a messages-only or safe link carries a project's mail only)
@@ -1470,6 +1525,20 @@ function Complete-Poll([string]$n, [int]$Interval) {
     if (-not $s.Call -or -not (Test-SshCall $s.Call)) { return $false }
     $script:Peer = $n; $script:P = Get-PeerMap $n; if ($s.Addr) { $P.CurAddr = $s.Addr }
     $r = Complete-SshCall $s.Call; $s.Call = $null
+    if ($s.D1 -and $s.Map) {   # (the shared long poll: each mailbox's part of the answer into that mailbox)
+        $map = $s.Map; $s.Map = $null; $brought = $false
+        if ($r.Code -eq 0) {
+            $parts = @{}
+            foreach ($l in ($r.Out -split "`n")) { $l = $l.TrimEnd("`r"); if ($l -match '^([0-9]{1,2}) (.*)$' -and $map.ContainsKey($Matches[1])) { $k = $Matches[1]; if (-not $parts.ContainsKey($k)) { $parts[$k] = [Text.StringBuilder]::new() }; [void]$parts[$k].Append("$($Matches[2])`n"); if ($Matches[2].StartsWith('MSG ')) { $brought = $true } } }
+            foreach ($k in $parts.Keys) { try { Write-Atomic (Join-Path $map[$k] ".held-$n-$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())-$PID-$k") $parts[$k].ToString() } catch { } }
+            $down = ''
+        }
+        else { $down = "${n}: $(if ($r.Reason) { $r.Reason -replace '^ssh [^ ]+ failed: ', '' } else { "the peer side failed (exit $($r.Code))" })" }
+        try { [void](New-Item -ItemType Directory -Force $script:D1Root); Write-Atomic (Join-Path $script:D1Root "$n.down") $(if ($down) { "$down`n" } else { '' }) } catch { }
+        # (at once again, but a moment later when it brought messages: their mailboxes' watches confirm them first)
+        $s.Next = if ($r.Code -eq 0 -and $s.Wait -gt 0) { if ($brought) { (Get-Date).AddSeconds(2) } else { Get-Date } } else { $s.T0.AddSeconds($Interval) }
+        return $true
+    }
     if ($r.Code -eq 255) {
         # The link failed: an ordinary exchange, which tries the peer's other addresses (the one that works is kept for
         # the next long polls)
@@ -1486,6 +1555,26 @@ function Complete-Poll([string]$n, [int]$Interval) {
     $s.Down = Save-ExchangeState $n $x; $s.NoBox = $x.Code -eq 3
     $s.Next = if ($long) { Get-Date } else { $s.T0.AddSeconds($Interval) }
     $true
+}
+# What a holder left in this mailbox for <n> (the shared long poll, D1), taken in as an exchange's answer would be;
+# then the link state the holder saw. Returns $true when something changed.
+function Receive-Held([string]$n) {
+    $s = Get-PollState $n; $changed = $false
+    foreach ($f in @(Get-ChildItem -LiteralPath $Mail -Force -File -Filter ".held-$n-*" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '\.(tmp|lf)' } | Sort-Object Name)) {
+        $text = try { [IO.File]::ReadAllText($f.FullName) } catch { $null }
+        Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+        if ($null -eq $text) { continue }
+        $script:Peer = $n; $script:P = Get-PeerMap $n
+        $x = Complete-ExchangeOnce ([pscustomobject]@{ Code = 0; Out = $text; Killed = $false; Err = ''; Reason = '' })
+        $s.NoBox = $x.Code -eq 3
+        if ($x.Code -eq 3) { [IO.File]::WriteAllText("$Mail/.nobox-$n", '') } else { Remove-Item -LiteralPath "$Mail/.nobox-$n" -Force -ErrorAction SilentlyContinue }
+        $changed = $true
+    }
+    $d = try { ([IO.File]::ReadAllText((Join-Path $script:D1Root "$n.down"))).Trim() } catch { '' }
+    if ($d -cne [string]$s.Down) { $s.Down = $d; $changed = $true }
+    # (the holder, when a watch joined since its hold began: it starts again, with that mailbox too)
+    if ($s.Call -and $s.Map -and (Get-Item -LiteralPath (Join-Path $script:D1Root $n) -ErrorAction SilentlyContinue).LastWriteTime -gt $s.T0) { Stop-SshCall $s.Call; $s.Call = $null; $s.Map = $null; $s.Next = Get-Date }
+    $changed
 }
 function Stop-Polls { foreach ($s in $script:Polls.Values) { if ($s.Call) { Stop-SshCall $s.Call; $s.Call = $null } }; Exit-PollLocks }
 # Up to <Ms> milliseconds, or less when a long poll ends (what it brought is then read at once, not at the next look)
@@ -3117,6 +3206,7 @@ try {
             $waitLog = "$Mail/waiting.log"; $waitAt = if (Test-Path -LiteralPath $waitLog) { @([IO.File]::ReadAllLines($waitLog)).Count } else { 0 }   # tasks that waited for others
             $poolLog = "$Mail/pool.log"; $poolAt = if (Test-Path -LiteralPath $poolLog) { @([IO.File]::ReadAllLines($poolLog)).Count } else { 0 }   # pool tasks given out or taken back
             $nobox = ''
+            Update-D1Map
             if (-not $Opt.quiet) { Say "watching $Mail/inbox (and $(if ($Peer) { $Peer } else { 'every peer' })'s outbox$(if ($script:PollWait -gt 0) { ', as it fills' } else { " every $($Opt.interval)s" })); one line per event" }
             $only = $Peer; $throttle = [Math]::Max(1, [int]$Opt.interval - 1)
             try {
@@ -3129,11 +3219,13 @@ try {
                 $changed = $false
                 $names = if ($only) { @($only) } else { @($Peers.Keys) }
                 foreach ($n in $names) {
+                    if ($script:D1Map.ContainsKey($n) -and (Receive-Held $n)) { $changed = $true }
                     if (Complete-Poll $n $Opt.interval) { $changed = $true }
                     if (Start-Poll $n $Opt.interval $throttle) { $changed = $true }
                 }
                 $script:Peer = $only; if ($only) { $script:P = Get-PeerMap $only }
                 if ($changed) {
+                    Update-D1Map   # (a peer whose version is newly known may now share the long poll)
                     Get-LinkChanges @(foreach ($n in $names) { $s = Get-PollState $n; if ($s.Down) { $s.Down } })
                     Get-WaitChanges
                     Get-OverlapChanges ([bool]$mine)

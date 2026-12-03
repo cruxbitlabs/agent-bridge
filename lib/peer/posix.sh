@@ -829,7 +829,7 @@ ab_live() {
   # folder only: nothing absolute, nothing with a ".." part.
   [ "${AB_EDITS:-}" = 1 ] && [ -z "${AB_MACHINE:-}" ] || return 0
   local d y; d="$(abj_dir)"; y="$(date -v-1d +%Y%m%d 2>/dev/null || date -d yesterday +%Y%m%d 2>/dev/null)"
-  for f in "$d/events-$y.jsonl" "$d/events-$(date +%Y%m%d).jsonl"; do [ -f "$f" ] && tail -n 3000 "$f"; done 2>/dev/null \
+  for f in "$d/events-$y.jsonl" "$d/events-$(date +%Y%m%d).jsonl"; do [ ! -f "$f" ] || tail -n 3000 "$f"; done 2>/dev/null \
     | awk -v now="$now" -v p="${repo##*/}" '
       function val(k,   r) { if (match($0, "\"" k "\":\"[^\"]*\"")) return substr($0, RSTART + length(k) + 4, RLENGTH - length(k) - 5); return "" }
       /"kind":"tool"/ && /"name":"(Edit|Write|MultiEdit|NotebookEdit|edit_file|write_file|replace|str_replace_based_edit_tool)"/ {

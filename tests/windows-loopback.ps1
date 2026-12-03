@@ -166,6 +166,36 @@ try {
             $o = AB beta clean; Test-Rc "${L}: clean" 0 $o
         }
 
+        # 5. One long poll per peer for every mailbox (D1): two projects, each with a watch on beta (which runs this
+        # version, so it has hold); one call holds for both, and a message landing for either comes at once
+        $env:AGENT_BRIDGE_CONFIG = "$d\a.json"
+        [void](New-Item -ItemType Directory -Force "$d\b-local\agent-bridge"); [IO.File]::WriteAllText("$d\b-local\agent-bridge\current.txt", $r)
+        git init -q --bare "$dd/o2.git"; git clone -q "$dd/o2.git" "$dd/here2" 2>$null
+        git -C "$dd/here2" -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m 'two windows loopback'; git -C "$dd/here2" push -q origin HEAD:main 2>$null
+        git clone -q -b main "$dd/o2.git" "$dd/peer2" 2>$null
+        $a1 = [IO.File]::ReadAllText("$d\a.json") | ConvertFrom-Json -AsHashtable; $a1.peers.beta.repos = @{ here = "$dd/peer"; here2 = "$dd/peer2" }; $a1.peers.beta.Remove('repo')
+        [IO.File]::WriteAllText("$d\a-d1.json", ($a1 | ConvertTo-Json -Depth 6))
+        $b1 = [IO.File]::ReadAllText("$d\b.json") | ConvertFrom-Json -AsHashtable; $b1.serve.repos = @("$dd/peer", "$dd/peer2"); [IO.File]::WriteAllText("$d\b.json", ($b1 | ConvertTo-Json -Depth 6))
+        $env:AGENT_BRIDGE_CONFIG = "$d\a-d1.json"; $env:AGENT_BRIDGE_WAIT = '12'; $env:AGENT_BRIDGE_TRACE = "$d\d1-trace"
+        foreach ($h in "$d\here", "$d\here2") { Push-Location $h; [void](AB beta exchange); Pop-Location }   # (each learns beta's version)
+        [IO.File]::WriteAllText("$d\d1-trace", '')
+        $ws = foreach ($h in "$d\here", "$d\here2") { Start-Process -FilePath $pw -ArgumentList @('-NoProfile', '-File', "$root/bin/agent-bridge.ps1", 'watch', '--new', '--interval', '2', '--timeout', '24') -WorkingDirectory $h -RedirectStandardOutput "$h.d1.out" -RedirectStandardError "$h.d1.err" -NoNewWindow -PassThru }
+        Start-Sleep 7
+        $ids = @()
+        foreach ($k in 1, 2) {
+            $pdir = if ($k -eq 1) { "$d\peer" } else { "$d\peer2" }; $ob = "$pdir\.git\agent-bridge-mail\outbox\alpha"; [void](New-Item -ItemType Directory -Force $ob)
+            $id = "20990101T00000$k-beta-d1d1d1d$k"; $ids += $id
+            [IO.File]::WriteAllText("$ob\.t", "{`"protocol`":`"agent-bridge/3`",`"id`":`"$id`",`"from`":`"beta/x`",`"to`":`"alpha/any`",`"kind`":`"note`",`"subject`":`"for one project`",`"body`":`"d1`",`"created_epoch`":1}")
+            Move-Item -LiteralPath "$ob\.t" -Destination "$ob\$id.json"; Start-Sleep 1
+        }
+        $ws | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue
+        $got = 0; foreach ($k in 1, 2) { $h = if ($k -eq 1) { "$d\here" } else { "$d\here2" }; if ((Get-Content "$h.d1.out" -Raw -ErrorAction SilentlyContinue) -match "msg id=$($ids[$k - 1])") { $got++ } }
+        if ($got -eq 2) { Ok 'D1: each project''s watch got the message for it' } else { Bad "D1: $got of 2 watches got their message" @((Get-Content "$d\here.d1.out" -ErrorAction SilentlyContinue) + (Get-Content "$d\here.d1.err" -ErrorAction SilentlyContinue)) }
+        $tr = @(Get-Content "$d\d1-trace" -ErrorAction SilentlyContinue)
+        if ($tr -match ' hold ') { Ok 'D1: the peer was asked with hold' } else { Bad 'D1: no hold call' $tr }
+        if (-not ($tr -match ' exchange ')) { Ok 'D1: and with no other exchange' } else { Bad 'D1: exchanges besides the hold' $tr }
+        Remove-Item Env:AGENT_BRIDGE_WAIT, Env:AGENT_BRIDGE_TRACE -ErrorAction SilentlyContinue
+
         if ($WithSetup) {   # unpair's part in sshd (elevated): the key goes from administrators' keys, and lets nobody in
             & $pw -NoProfile -ExecutionPolicy Bypass -File "$root/setup/enable-ssh-windows.ps1" -Remove 'agent-bridge alpha to beta'
             $x = "$(& $ssh -F "$d\ssh_config" -o BatchMode=yes lb-real 'Write-Output still-in' 2>&1)"
