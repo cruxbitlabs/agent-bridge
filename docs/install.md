@@ -1,6 +1,6 @@
 # Installing agent-bridge
 
-agent-bridge is a Claude Code plugin. Install it on every machine you want to pair: pairing runs on both sides.
+agent-bridge is a Claude Code plugin and a command of its own. Install it on every machine you want to pair: pairing runs on both sides.
 After pairing, a machine that only *receives* work needs nothing but SSH, git and its shell to run jobs; a peer you
 [set up by hand](pairing.md#setting-up-a-link-by-hand) needs no plugin at all.
 
@@ -16,9 +16,61 @@ After pairing, a machine that only *receives* work needs nothing but SSH, git an
 
 You don't have to check this list by hand: `agent-bridge pair --check` (below) does.
 
-## 1. Install the plugin
+## 1. Install
 
-The repository is a Claude Code plugin marketplace with one plugin. In Claude Code:
+Pick one way per machine. Each puts the same signed release on it; they differ in what updates it.
+
+**The installer** works on any machine, with or without Claude Code:
+
+```
+curl -fsSL https://cruxbitlabs.github.io/agent-bridge/install.sh | sh          # macOS, Linux
+irm https://cruxbitlabs.github.io/agent-bridge/install.ps1 | iex                # Windows, in PowerShell 7
+```
+
+It needs no administrator and never uses sudo:
+1. It finds the newest release tag.
+2. It clones agent-bridge at that tag and checks the tag's signature against the release key written in the
+   installer itself (git's own SSH signing, git 2.34 or later). Nothing is installed when the check fails.
+3. It puts the release in `~/.local/share/agent-bridge/releases/<version>` (Windows: `%LOCALAPPDATA%\agent-bridge\releases\<version>`),
+   and the `agent-bridge` command on your PATH (section 2).
+4. It runs `agent-bridge setup` (below).
+
+It never replaces a newer copy, or a git clone the command already runs, unless you pass `--force` (`-Force`).
+More options:
+
+| | `install.sh` | `install.ps1` |
+|---|---|---|
+| A given version | `--version X.Y.Z` | `-Version X.Y.Z` |
+| Wire every agent CLI found without asking | `--yes` | `-Yes` |
+| No `setup` | `--no-setup` | `-NoSetup` |
+| Only say what it would do | `--dry-run` | `-DryRun` |
+| Update, then remove | `--update`, `--uninstall` | `-Update`, `-Uninstall` |
+
+With options, from the pipe: `curl -fsSL .../install.sh | sh -s -- --yes`, or
+`& ([scriptblock]::Create((irm .../install.ps1))) -Yes`.
+
+To check the installer before running it: every release has `install.sh`, `install.ps1` and `SHA256SUMS` signed with
+the release key (`SHA256SUMS.sig`):
+
+```
+echo 'agent-bridge-release namespaces="file" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMjJkMyZFyyi70Pax1tv6LWYWyq69npKp/UN43HsJpRy' > signers
+ssh-keygen -Y verify -f signers -I agent-bridge-release -n file -s SHA256SUMS.sig < SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+```
+
+The key is the same one in `.claude-plugin/release-signers`.
+
+**Homebrew or Scoop**, if you manage your tools with them:
+
+```
+brew install cruxbitlabs/tap/agent-bridge                                        # macOS, Linux
+scoop bucket add cruxbitlabs https://github.com/cruxbitlabs/scoop-bucket; scoop install agent-bridge   # Windows
+```
+
+They check the checksum their formula pins, and they update agent-bridge themselves (`brew upgrade`,
+`scoop update`): `agent-bridge update` says so and leaves it to them. Run `agent-bridge setup` afterwards.
+
+**The Claude Code plugin**, in Claude Code:
 
 ```
 /plugin marketplace add cruxbitlabs/agent-bridge
@@ -27,10 +79,27 @@ The repository is a Claude Code plugin marketplace with one plugin. In Claude Co
 
 or from a shell: `claude plugin marketplace add cruxbitlabs/agent-bridge`, then
 `claude plugin install agent-bridge@cruxbitlabs`. For a private fork, Claude Code clones it with your own git
-credentials, so `git clone` of it has to work for you first.
+credentials, so `git clone` of it has to work for you first. The installer's `setup` does the same when you say yes to
+Claude Code.
 
-From then on, inside Claude Code sessions, `agent-bridge` is on the PATH, the `/agent-bridge:*` slash commands are
+With the plugin, inside Claude Code sessions, `agent-bridge` is on the PATH, the `/agent-bridge:*` slash commands are
 there, and the `agent-bridge` skill tells Claude how to use it.
+
+### `agent-bridge setup`: the agent CLIs on this machine
+
+```
+agent-bridge setup                  # asks once for each agent CLI it finds
+agent-bridge setup --yes            # wires every one it finds, without asking
+agent-bridge setup --status         # what's here, what you answered, what's wired, which copy the command runs
+agent-bridge setup --forget codex   # asks about Codex again next time
+```
+
+It looks for Claude Code (`claude`), Codex, Gemini CLI, Grok Build and Antigravity (`agy`), on your PATH, on a login
+shell's PATH on macOS (where Homebrew puts them), or by their folders (`~/.codex`...). For each one it hasn't asked
+about, it asks: "Wire agent-bridge into Codex? [Y/n]". A yes installs the plugin in Claude Code, or runs
+[`agent-bridge integrate`](other-clis.md) for the others, which prints every file it changes. Your answers are kept in
+`~/.config/agent-bridge/setup.json`, so a second run asks nothing new. With no terminal to ask on, it wires nothing and
+says so.
 
 ## 2. `agent-bridge` in your terminal
 
@@ -128,6 +197,10 @@ Three ways, on each machine:
   over SSH. For a git clone of agent-bridge it fast-forwards the branch from its upstream instead, and only when the
   clone has no changes of its own.
 - From `/plugin` in Claude Code.
+- **A copy from the installer** updates through its own installer: `agent-bridge update` installs the newest signed
+  release into `releases/<version>` and points the command at it. The two newest releases are kept. It also updates
+  itself once a day from a session's start, like the plugin below. A Homebrew or Scoop copy is updated by `brew
+  upgrade` or `scoop update`.
 - **By itself, from 0.9.** At a session's start, in the background and at most once a day, a plugin installed from a
   marketplace updates itself to a newer *signed* release (`update --self`; its log is `update.log` in the state
   folder). A git clone, a developer's copy, is left to its developer.
@@ -146,16 +219,27 @@ which machine to update, and a pairing whose codes don't match names a version d
 
 ## Uninstalling
 
-On each machine, in this order:
+On each machine:
 
-1. `agent-bridge unpair <peer>` for each peer (it removes the key, host-key pin, ssh config block, `authorized_keys`
-   line and the peer's entry; run it on both machines of a pair).
+1. `agent-bridge unpair <peer>` for each peer. It removes the key, host-key pin, ssh config block, `authorized_keys`
+   line and the peer's entry. Run it on both machines of a pair.
 2. `agent-bridge advertise --uninstall` if you installed the advertiser, and `agent-bridge fleet leave` if you joined
    a fleet.
-3. `agent-bridge install-cli --uninstall` (the command in your terminal and its profile line), and `agent-bridge integrate <cli> --uninstall` for each
-   [other agent CLI](other-clis.md) you set up.
-4. `/plugin uninstall agent-bridge@cruxbitlabs`.
-5. If you want sshd back as it was: delete `/etc/ssh/sshd_config.d/010-agent-bridge.conf` and reload sshd
-   (macOS, Linux); on Windows remove the `agent-bridge` block at the top of `%ProgramData%\ssh\sshd_config` and the
-   `agent-bridge-ssh` and `agent-bridge-mdns` firewall rules (`Remove-NetFirewallRule -Name agent-bridge-ssh`).
-   `~/.config/agent-bridge/` and `~/.cache/agent-bridge/` hold the config and caches.
+3. `agent-bridge uninstall`. It lists what it will take back, and asks:
+   - the wiring in each other agent CLI;
+   - the command and its PATH line (or user PATH entry);
+   - setup's answers;
+   - the releases the installer keeps.
+
+   Your configuration, keys, mail and pairings stay. `--purge` removes those too (`~/.config/agent-bridge`, the state
+   folder, `~/.ssh/agent_bridge_*`), after listing them. It stops while you still have peers, so no key of theirs stays
+   trusted. `--dry-run` only lists; `--yes` doesn't ask.
+4. A plugin, Homebrew or Scoop copy is theirs to remove: `/plugin uninstall agent-bridge@cruxbitlabs`,
+   `brew uninstall agent-bridge`, `scoop uninstall agent-bridge`. `agent-bridge uninstall` says which applies.
+5. If you want sshd back as it was:
+   - macOS, Linux: delete `/etc/ssh/sshd_config.d/010-agent-bridge.conf` and reload sshd.
+   - Windows: remove the `agent-bridge` block at the top of `%ProgramData%\ssh\sshd_config`, and the
+     `agent-bridge-ssh` and `agent-bridge-mdns` firewall rules (`Remove-NetFirewallRule -Name agent-bridge-ssh`).
+
+On Windows, `agent-bridge install-cli --status` also lists user PATH entries of an agent-bridge that's gone (an old
+install's folder), and `agent-bridge install-cli --fix` removes those, and only those.

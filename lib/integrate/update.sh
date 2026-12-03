@@ -42,7 +42,8 @@ verified_release() { # <git folder> <commit>
 if [ "$mode" = self ]; then
   # (at most once a day, and never in the way: a quiet run whose output goes to the state folder's update.log)
   st="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge"; mkdir -p "$st"
-  case "$plugin" in */agent-bridge/releases/[0-9]*) ;; *) [ ! -e "$plugin/.git" ] || exit 0 ;; esac   # (a release install.sh put there updates itself; a developer's clone doesn't)
+  case "$plugin" in */agent-bridge/releases/[0-9]*) ;; *) [ ! -e "$plugin/.git" ] || exit 0 ;; esac
+  case "$plugin" in */Cellar/agent-bridge/*) exit 0 ;; esac   # (Homebrew's: brew updates it)   # (a release install.sh put there updates itself; a developer's clone doesn't)
   [ -s "$pinned" ] || exit 0
   if [ -f "$st/update-checked" ] && (( $(date +%s) - $(head -1 "$st/update-checked" 2>/dev/null || echo 0) < 86400 )); then exit 0; fi
   date +%s > "$st/update-checked"
@@ -50,6 +51,14 @@ if [ "$mode" = self ]; then
 fi
 # One-way trust, kept by itself: a key here that only served as a way back goes (lib/pair/trust.sh says which)
 [ "$mode" != update ] || bash "$plugin/lib/pair/trust.sh" || true
+
+# --- Homebrew's copy: brew updates it (the formula pins the release's checksum) ---
+case "$plugin" in */Cellar/agent-bridge/*)
+  [ "$mode" != self ] || exit 0
+  if [ "$mode" = check ]; then echo "agent-bridge $mine is Homebrew's: brew outdated agent-bridge says whether a newer one is out"
+  else echo "agent-bridge $mine is Homebrew's: brew upgrade agent-bridge updates it"; fi
+  exit 0 ;;
+esac
 
 # --- A release install.sh put in releases/<version>: the newest signed release, through this copy's own installer (so
 # the release key is the one installed now, never the new release's word) ---

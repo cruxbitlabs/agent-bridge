@@ -38,6 +38,7 @@ if ($mode -eq 'self') {
     [void](New-Item -ItemType Directory -Force $st)
     $relInstall = $Plugin -match '[\\/]agent-bridge[\\/]releases[\\/]\d'   # (a release install.ps1 put there updates itself; a developer's clone doesn't)
     if (((Test-Path -LiteralPath (Join-Path $Plugin '.git')) -and -not $relInstall) -or -not $HasPinned) { exit 0 }
+    if ($Plugin -match '[\\/](scoop[\\/]apps|Cellar)[\\/]agent-bridge[\\/]') { exit 0 }   # (Scoop's or Homebrew's: they update it)
     $stamp = Join-Path $st 'update-checked'
     $last = try { [long]([IO.File]::ReadAllLines($stamp)[0]) } catch { 0 }
     if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $last -lt 86400) { exit 0 }
@@ -49,6 +50,14 @@ if ($mode -eq 'self') {
 if ($selfRun) { "--- $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') update --self" }
 # One-way trust, kept by itself: a key here that only served as a way back goes (lib/pair/trust.ps1 says which)
 if ($mode -eq 'update') { try { & (Join-Path $Plugin 'lib/pair/trust.ps1') } catch { } }
+
+# --- Scoop's or Homebrew's copy: they update it (their manifest pins the release's checksum) ---
+foreach ($pm in @(@('[\\/]scoop[\\/]apps[\\/]agent-bridge[\\/]', 'Scoop', 'scoop status agent-bridge', 'scoop update agent-bridge'), @('[\\/]Cellar[\\/]agent-bridge[\\/]', 'Homebrew', 'brew outdated agent-bridge', 'brew upgrade agent-bridge'))) {
+    if ($Plugin -notmatch $pm[0]) { continue }
+    if ($selfRun) { exit 0 }
+    if ($mode -eq 'check') { "agent-bridge $Mine is $($pm[1])'s: $($pm[2]) says whether a newer one is out" } else { "agent-bridge $Mine is $($pm[1])'s: $($pm[3]) updates it" }
+    exit 0
+}
 
 # --- A release install.ps1 put in releases\<version>: the newest signed release, through this copy's own installer (so
 # the release key is the one installed now, never the new release's word) ---

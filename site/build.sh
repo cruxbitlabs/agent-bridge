@@ -27,6 +27,8 @@ cp -R "$root"/site/assets/. "$out/assets/"
 cp "$root"/docs/images/* "$out/docs/images/"
 "$py" "$root/site/render.py" "$out" "$version"
 touch "$out/.nojekyll"   # serve the files as they are
+# the installers, at the address docs/install.md gives (curl -fsSL .../install.sh | sh; irm .../install.ps1 | iex)
+cp "$root/install/install.sh" "$root/install/install.ps1" "$out/"
 
 # mermaid, from the site itself (no CDN at view time)
 if [ -n "${MERMAID_JS:-}" ]; then cp "$MERMAID_JS" "$out/assets/mermaid.min.js"

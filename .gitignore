@@ -8,3 +8,4 @@ tools/ab-link/target/
 specs/
 # the built Pages site (site/build.sh)
 _site/
+dist/

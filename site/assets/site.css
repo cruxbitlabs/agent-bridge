@@ -131,6 +131,7 @@ h1, h2, h3 { line-height: 1.15; margin: 0; text-wrap: balance; }
 .hero-copy .lede { font-size: 19px; }
 .setup .muted { font-size: 14px; margin: 14px 0 8px; }
 .setup .muted:first-of-type { margin-top: 6px; }
+.setup .term + .term { margin-top: 10px; }
 @media (max-width: 900px) { .hero-grid { grid-template-columns: 1fr; gap: 40px; } .hero-copy { padding-top: 0; } }
 
 .quick-links { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px; margin-top: 64px; padding-top: 22px;
