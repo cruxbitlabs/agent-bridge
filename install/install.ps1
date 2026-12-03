@@ -54,6 +54,9 @@ if (-not $Version) {
 }
 if ($Version -notmatch '^\d+(\.\d+){1,3}$') { Die '-Version takes X.Y.Z' }
 $want = [version]$Version
+# The oldest release this installer installs: the first with setup and uninstall, and an update that knows releases\
+$Min = [version]'0.14.0'
+if ($want -lt $Min) { Die "agent-bridge $want is older than $Min, the first release this installer installs (none out yet? until then, the Claude Code plugin: https://cruxbitlabs.github.io/agent-bridge/docs/install.html)" }
 
 # What the command runs now, and whether this may take over (never from a newer copy or a git clone, unless -Force)
 [void](New-Item -ItemType Directory -Force $Rel); $RelFull = (Resolve-Path -LiteralPath $Rel).Path

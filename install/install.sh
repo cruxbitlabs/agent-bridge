@@ -79,6 +79,9 @@ fi
 case $want in *[!0-9.]*|"") die "--version takes X.Y.Z" ;; esac
 ver_of() { sed -n 's/.*"version" *: *"\([0-9][0-9.]*\)".*/\1/p' "$1/.claude-plugin/plugin.json" 2>/dev/null | head -1; }
 newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | vsort | tail -1)" = "$1" ]; }   # <a> <b>: a > b
+# The oldest release this installer installs: the first with setup and uninstall, and an update that knows releases/
+MIN=0.14.0
+! newer "$MIN" "$want" || die "agent-bridge $want is older than $MIN, the first release this installer installs (none out yet? until then, the Claude Code plugin: https://cruxbitlabs.github.io/agent-bridge/docs/install.html)"
 
 # What the command runs now, and whether this may take over (never from a newer copy or a git clone, unless --force).
 # (paths compared as the system resolves them: on macOS /var is /private/var, and install-cli links the resolved one)

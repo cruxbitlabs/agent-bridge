@@ -1981,7 +1981,7 @@ if [ -z "$win" ]; then (
   itag "$IT/key" s "$iv"; ln -sfn "$IT/src" "$ID/current"
   expect_out "install.sh: a git clone the command runs isn't replaced" "runs a git clone" I
   rm -f "$ID/current"; I > /dev/null
-  expect_out "install.sh: an older --version doesn't replace a newer one" "newer than 0.1.0" I --version 0.1.0
+  expect_out "install.sh: a --version older than the first it installs (0.14.0) installs nothing" "older than 0.14.0" I --version 0.1.0
   iv2="${iv%.*}.$(( ${iv##*.} + 1 ))"
   ( cd "$IT/src" && sed -i.bak "s/\"version\": \"$iv\"/\"version\": \"$iv2\"/" .claude-plugin/plugin.json && sed -i.bak "s/^AB_VERSION=$iv\$/AB_VERSION=$iv2/" bin/agent-bridge \
     && rm -f .claude-plugin/plugin.json.bak bin/agent-bridge.bak && git -c user.email=t@t -c user.name=t commit -qam "release $iv2" )

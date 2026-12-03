@@ -34,7 +34,7 @@ if (-not (Test-Path "$D/releases/$v") -and -not (Get-ChildItem "$D/releases" -Fo
 Tag '' $v; $x = I; if ($x -match "isn't signed by the release key") { Ok 'an unsigned tag installs nothing' } else { Bad 'unsigned' $x }
 Tag "$T/key" $v; [IO.File]::WriteAllText("$D/current.txt", "$T/src")
 $x = I; if ($x -match 'runs a git clone') { Ok "a git clone the command runs isn't replaced" } else { Bad 'dev clone' $x }
-Remove-Item "$D/current.txt"; [void](I); $x = I -Version 0.1.0; if ($x -match 'newer than 0.1.0') { Ok "an older -Version doesn't replace a newer one" } else { Bad 'older' $x }
+Remove-Item "$D/current.txt"; [void](I); $x = I -Version 0.1.0; if ($x -match 'older than 0.14.0') { Ok 'a -Version older than the first it installs (0.14.0) installs nothing' } else { Bad 'older' $x }
 # a newer signed release: update --check sees it, update installs it through the installed copy's install.ps1
 $p = [version]$v; $v2 = "$($p.Major).$($p.Minor).$($p.Build + 1)"
 foreach ($f in '.claude-plugin/plugin.json', 'bin/agent-bridge.ps1', 'bin/agent-bridge') { $c = [IO.File]::ReadAllText("$T/src/$f"); [IO.File]::WriteAllText("$T/src/$f", $c.Replace("`"version`": `"$v`"", "`"version`": `"$v2`"").Replace("`$AbVersion = '$v'", "`$AbVersion = '$v2'").Replace("AB_VERSION=$v", "AB_VERSION=$v2")) }
