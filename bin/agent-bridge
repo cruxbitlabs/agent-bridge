@@ -652,7 +652,7 @@ scp_call() {
   fi
   case $b in
     @:*) TRACE_OP=put; ssh_call "$t" "$a" "$(stream_cmd put "${b#@:}")" > /dev/null || rc=$? ;;
-    *) TRACE_OP=get; ssh_call "$t" /dev/null "$(stream_cmd get "${a#@:}")" > "$b.part" || rc=$?
+    *) TRACE_OP="get"; ssh_call "$t" /dev/null "$(stream_cmd get "${a#@:}")" > "$b.part" || rc=$?
        if (( rc == 0 )); then mv -f "$b.part" "$b"; else rm -f "$b.part"; fi ;;
   esac
   # (ssh_call has said why when the link failed or the time ran out; the peer says what else went wrong, above)
@@ -2454,17 +2454,20 @@ caps_lacks() { # <caps> <wanted>
 ping_line() {
   local t0 t1 rc=0 e up skew
   t0="$(now_ms)"
+  # shellcheck disable=SC2046  # (caps_ask is a key and its value, or nothing: two words or none)
   peer_op 25 ping $(caps_ask) > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
   [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
   # Its key there is a messages-only one (it answered a script with SERVE_ONLY=1): noted, and asked again its way
   if (( rc == 78 )) && [ "$(kv_of SERVE_ONLY "$tmpd/ping")" = 1 ] && [ "${p_link:-}" != "$( [ "$(kv_of TIER "$tmpd/ping")" = safe ] && echo safe || echo messages)" ]; then
     save_link "$( [ "$(kv_of TIER "$tmpd/ping")" = safe ] && echo safe || echo messages)"; rc=0; t0="$(now_ms)"
+    # shellcheck disable=SC2046  # (caps_ask is a key and its value, or nothing: two words or none)
     peer_op 25 ping $(caps_ask) > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
     [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
   # A link noted as messages or safe whose key there no longer runs serve (a shell got the request: no such command,
   # or serve without its --peer): the key is a full one again, so the link is dropped and the peer asked as a full one
   elif [ -n "${p_link:-}" ] && (( rc == 127 || rc == 2 )) && { (( rc == 127 )) || grep -q 'sshd runs this, as the command of a key' "$tmpd/ping.err"; }; then
     drop_link; rc=0; t0="$(now_ms)"
+    # shellcheck disable=SC2046  # (caps_ask is a key and its value, or nothing: two words or none)
     peer_op 25 ping $(caps_ask) > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
     [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
   fi
@@ -2656,6 +2659,7 @@ case "$cmd" in
       exit 0
     fi
     pick_peer
+    # shellcheck disable=SC2046  # (caps_ask is a key and its value, or nothing: two words or none)
     peer_op 120 status AB_QUICK "${opt_quick:-0}" $(caps_ask) > "$tmpd/st" || { rc=$?; [ -n "$opt_json" ] || cat "$tmpd/st"; exit $rc; }
     cps="$(sed -n 's/^host=.* caps=\([a-z,-]*\).*/\1/p' "$tmpd/st" | head -1)"; [ -z "$cps" ] || keep_caps "$peer" "$cps"
     if [ -n "$opt_json" ]; then "$jq" -R -s "$KV_JQ" "$tmpd/st"; exit 0; fi
@@ -3379,11 +3383,11 @@ case "$cmd" in
     # goes into that mailbox (.held-<peer>-*), and its link state into polls/<peer>.down for every watch. Anyone else:
     # nothing, until the next interval.
     d1_start() {
-      local p=$1 pf="$polls/$1" a w
+      local p=$1 pf="$polls/$1" ob w
       d1_reg "$p"
-      a=( "$mail/outbox/$p"/*.json )
-      if (( ${#a[@]} )) || ! poll_lock "$p"; then
-        if (( ${#a[@]} )); then return 1; fi   # (the ordinary exchange: poll_start goes on)
+      ob=( "$mail/outbox/$p"/*.json )
+      if (( ${#ob[@]} )) || ! poll_lock "$p"; then
+        if (( ${#ob[@]} )); then return 1; fi   # (the ordinary exchange: poll_start goes on)
         echo $(( $(date +%s) + opt_interval )) > "$pf.next"; return 0
       fi
       poll_renew "$p"; w=$poll_wait; [ ! -s "$d1_root/$p.down" ] || w=0   # (a peer that was down: no hold, so its coming back is said at once)
