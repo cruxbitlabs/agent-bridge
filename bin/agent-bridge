@@ -2027,7 +2027,7 @@ def num: if type == "number" then . else (tonumber? // null) end;
   | map({key: .[0].peer, value: (map(.duration_s) | sort | .[length / 2 | floor])}) | from_entries) as $med
 | [$st | to_entries[] | .key as $p | .value as $s | ($cfg.peers[$p] // {}) as $c
    | if $os != "" and ($c.os // "") != $os then {peer: $p, ok: false, why: "it runs \($c.os // "?")"}
-     elif $s == null then {peer: $p, ok: false, why: "doesn't answer"}
+     elif $s == null then {peer: $p, ok: false, why: "does not answer"}
      else ($s.machine) as $m
        | ($m.cores // $m.threads // 1 | num) as $cores | ($m.cpu_pct // 0 | num) as $cpu
        | ($m.ram_free_gb | num) as $ram | (($m.build_free_gb | num) // ($m.disk_free_gb | num)) as $disk
@@ -2040,7 +2040,7 @@ def num: if type == "number" then . else (tonumber? // null) end;
            (if $max > 0 and $jobs >= $max then "full (\($jobs) of max_jobs \($max))" else empty end),
            (($m.caps // "" | tostring | split(",")) as $cp | [$has | split(",")[] | select(. != "")
              | select(. as $h | ($cp | index($h)) == null and ($h != "gpu" or (($cp | index("nvidia")) == null and ($cp | index("metal")) == null)))]
-             | if length > 0 then "lacks \(join(","))\(if ($m.caps // null) == null then " (it doesn't say what it has)" else "" end)" else empty end) ] as $no
+             | if length > 0 then "lacks \(join(","))\(if ($m.caps // null) == null then " (it does not say what it has)" else "" end)" else empty end) ] as $no
        | ($cores * (1 - $cpu / 100)) as $idle
        | {peer: $p, ok: ($no | length == 0), why: ($no | join(", ")), idle_cores: (($idle * 10 | round) / 10), ram_free_gb: $ram,
           jobs: $jobs, agents: $agents, throttled: (($m.throttled | num) == 1), median_s: $med[$p],

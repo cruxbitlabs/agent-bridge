@@ -1008,6 +1008,11 @@ if [ -z "$(b6_live 1 1)" ]; then ok "ab_live: no EDITS for the machine mailbox";
 if grep -q AB_EDITS "$root/lib/peer/serve.sh" "$root/lib/peer/serve.ps1"; then bad "serve passes AB_EDITS on: messages-only and safe peers would see file paths"
 else ok "serve (messages-only and safe links) never passes AB_EDITS on"; fi
 rm -rf "$b6"
+# bash 3.2 (macOS) scans a heredoc inside $( ) for quotes: one apostrophe there and the whole client fails to parse,
+# which bash 5 never shows. No heredoc inside $( ) in the clients may hold one.
+hq="$(awk 'match($0, /\$\(cat <<'"'"'?[A-Za-z_]+'"'"'?/) { t = substr($0, RSTART, RLENGTH); sub(/.*<</, "", t); gsub(/'"'"'/, "", t); tag = t; f = FILENAME; next }
+  tag != "" { if ($0 == tag) { tag = ""; next } if (index($0, "'"'"'")) print f ":" FNR }' "$root/bin/agent-bridge" "$root/lib/integrate/mcp.sh" "$root/lib/activity/hook.sh" 2>/dev/null)"
+if [ -z "$hq" ]; then ok "no apostrophe in a heredoc inside \$( ) (bash 3.2 on macOS would not parse it)"; else bad "an apostrophe in a heredoc inside \$( ): $hq"; fi
 # Capabilities (E1): only a client that asks gets them; serve answers a safe link for its sandbox (no docker) and a
 # messages-only one never; serve.ps1 (whose safe tier runs no jobs yet) never passes the ask on
 e1_caps() { ( os=Linux; AB_CAPS="$1"; eval "$(sed -n '/^ab_caps() {/,/^}/p' "$root/lib/peer/posix.sh")"; ab_caps ) 2>/dev/null; }

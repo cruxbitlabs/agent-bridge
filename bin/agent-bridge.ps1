@@ -1680,7 +1680,7 @@ function Invoke-Pick([switch]$Quiet) {
     $rows = @(foreach ($n in @($Peers.Keys)) {
             $c = $Peers[$n]
             if ($Opt.os -and [string]$c.os -ne $Opt.os) { [ordered]@{ peer = $n; ok = $false; why = "it runs $($c.os)" }; continue }
-            $s = $st[$n]; if (-not $s -or -not $s.machine) { [ordered]@{ peer = $n; ok = $false; why = "doesn't answer" }; continue }
+            $s = $st[$n]; if (-not $s -or -not $s.machine) { [ordered]@{ peer = $n; ok = $false; why = "does not answer" }; continue }
             $m = $s.machine
             $num = { param($v) $d = 0.0; if ([double]::TryParse("$v", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { $d } else { $null } }
             $cores = & $num $(if ($m.cores) { $m.cores } else { $m.threads }); if (-not $cores) { $cores = 1 }
@@ -1693,7 +1693,7 @@ function Invoke-Pick([switch]$Quiet) {
             if ([int]$Opt.needram -gt 0 -and $ram -lt [int]$Opt.needram) { $no += "$ram GB RAM free, needs $($Opt.needram)" }
             if ([int]$Opt.needdisk -gt 0 -and $disk -lt [int]$Opt.needdisk) { $no += "$disk GB disk free, needs $($Opt.needdisk)" }
             if ($max -gt 0 -and $jobsN -ge $max) { $no += "full ($jobsN of max_jobs $max)" }
-            if ($Opt.has) { $miss = Get-CapsLacks ([string]$m.caps) $Opt.has; if ($miss) { $no += "lacks $miss$(if (-not $m.caps) { " (it doesn't say what it has)" })" } }
+            if ($Opt.has) { $miss = Get-CapsLacks ([string]$m.caps) $Opt.has; if ($miss) { $no += "lacks $miss$(if (-not $m.caps) { " (it does not say what it has)" })" } }
             $idle = $cores * (1 - $cpu / 100); $thr = "$($m.throttled)" -eq '1'
             [ordered]@{ peer = $n; ok = (-not $no.Count); why = ($no -join ', '); idle_cores = [Math]::Round($idle, 1); ram_free_gb = $ram; jobs = $jobsN; agents = $agents; throttled = $thr
                 median_s = $(if ($med.ContainsKey($n)) { $med[$n] } else { $null })
