@@ -227,10 +227,32 @@ ab_machine_line() {
   if [ -n "${AGENT_BRIDGE_TEST_LOAD:-}" ]; then load=$AGENT_BRIDGE_TEST_LOAD; ac=1; fi
   local sd slots=0 sp; sd="${TMPDIR:-/tmp}/agent-bridge-slots-$(id -u)"
   for sp in "$sd"/*/pid; do kill -0 "$(cat "$sp" 2>/dev/null)" 2>/dev/null && slots=$((slots + 1)); done
-  printf 'host=%s os=%s name=%s cpu_pct=%s cores=%s ram_total_gb=%s ram_free_gb=%s mem_free_pct=%s swap_used_gb=%s disk_free_gb=%s cargo=%s rustc=%s node=%s jobs_running=%s load=%s unread=%s outbox=%s load1=%s load5=%s load15=%s ac=%s battery_pct=%s throttled=%s gpu_util=%s gpu_mem_used_gb=%s gpu_mem_total_gb=%s build_free_gb=%s uptime_h=%s max_jobs=%s slots_used=%s top=%s\n' \
+  printf 'host=%s os=%s name=%s cpu_pct=%s cores=%s ram_total_gb=%s ram_free_gb=%s mem_free_pct=%s swap_used_gb=%s disk_free_gb=%s cargo=%s rustc=%s node=%s jobs_running=%s load=%s unread=%s outbox=%s load1=%s load5=%s load15=%s ac=%s battery_pct=%s throttled=%s gpu_util=%s gpu_mem_used_gb=%s gpu_mem_total_gb=%s build_free_gb=%s uptime_h=%s max_jobs=%s slots_used=%s top=%s%s\n' \
     "$AB_PEER" "$( [ "$os" = Darwin ] && echo macos || echo linux )" "$hn" "$cpu" "$cores" "$ram_total" "$ram_free" "${fp:-?}" "$swap" \
     "$disk" "$(ab_count cargo)" "$rustc" "$(ab_count node)" "$running" "$load" "$(ab_unread)" "$out" \
-    "${l1:--}" "${l5:--}" "${l15:--}" "$ac" "$bat" "${thr:--}" "$gu" "$gmu" "$gmt" "${bfree:--}" "$(( ${up:-0} / 3600 ))" "${AB_MAX_JOBS:--}" "$slots" "${top:--}"
+    "${l1:--}" "${l5:--}" "${l15:--}" "$ac" "$bat" "${thr:--}" "$gu" "$gmu" "$gmt" "${bfree:--}" "$(( ${up:-0} / 3600 ))" "${AB_MAX_JOBS:--}" "$slots" "${top:--}" "$( [ -z "${AB_CAPS:-}" ] || printf ' caps=%s' "$(ab_caps)")"
+}
+# What this machine can build with (E1), for the asker's pick --has and pool --needs: only when its client asks
+# (AB_CAPS=full from a full link; serve sets AB_CAPS=safe itself on a safe link, and nothing on a messages-only one).
+# Presence only, with the PATH jobs get (the login shell's, set above): nothing is run but xcode-select -p, which
+# prints a path. python3 on a Mac counts only when it isn't the /usr/bin stub, or the command-line tools are there
+# (running the stub would open an install dialog). A safe link leaves docker out: its sandbox has no docker.
+ab_caps() {
+  local c="" t p
+  case ${AB_CAPS:-} in full|safe) ;; *) return 0 ;; esac
+  for t in cargo go node dotnet docker; do
+    [ "$t" = docker ] && [ "$AB_CAPS" = safe ] && continue
+    command -v "$t" >/dev/null 2>&1 && c+="${c:+,}$t"
+  done
+  if p="$(command -v python3 2>/dev/null)"; then
+    if [ "$os" != Darwin ] || [ "$p" != /usr/bin/python3 ] || xcode-select -p >/dev/null 2>&1; then c+="${c:+,}python"; fi
+  fi
+  if [ "$os" = Darwin ]; then
+    case "$(xcode-select -p 2>/dev/null)" in *.app/*) c+="${c:+,}xcode" ;; esac   # (Xcode itself, not only the command-line tools)
+    [ "$(uname -m)" = arm64 ] && c+="${c:+,}metal"
+  fi
+  command -v nvidia-smi >/dev/null 2>&1 && c+="${c:+,}nvidia"
+  printf '%s' "${c:--}"
 }
 ab_who_lines() {
   local f now jq; now="$(date +%s)"
@@ -854,6 +876,7 @@ op_ping() {
   printf 'PONG=1\nEPOCH=%s\nOS=%s\nHOST=%s\nUSER=%s\nUPTIME_S=%s\nLOAD1=%s\nCORES=%s\nREPO_OK=%s\nAB_VER=%s\n' "$(date +%s)" \
     "$( [ "$os" = Darwin ] && echo macos || echo linux )" "$(hostname -s 2>/dev/null || hostname)" "$USER" "${up:-0}" "${load:-?}" "${cores:-?}" \
     "$( [ -n "${AB_REPO:-}" ] && { [ -d "$repo/.git" ] || [ -f "$repo/.git" ]; } && echo 1 || echo 0)" "$(ab_installed_version)"
+  [ -z "${AB_CAPS:-}" ] || printf 'CAPS=%s\n' "$(ab_caps)"
 }
 
 # The agent-bridge installed on this machine (what its pairing, mail and terminal command run; this script comes from

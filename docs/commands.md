@@ -47,7 +47,7 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `update-checkout [--dry-run]` | Bring the peer owner's own checkout up to the remote's default branch (fast-forward only, only when clean). |
 | `run -c '<cmd>' \| -f <file>` | A one-off read-only command in the peer's repo folder. |
 | `guard <key> (--value N \| --lcov F) [--job J] [--max-drop P] [--force]` | Before publishing a report: refuse when job J crashed or lost an expected output, or the value fell more than P points (default 2) below the last accepted one. |
-| `pick [--preset P]… [--os O] [--need-ram GB] [--need-disk GB] [--allow-battery] [--agent] [--json]` | The best peer right now, with one reason line per peer. Exit 1 when none fits. |
+| `pick [--preset P]… [--os O] [--need-ram GB] [--need-disk GB] [--has xcode,gpu,...] [--allow-battery] [--agent] [--json]` | The best peer right now, with one reason line per peer. Exit 1 when none fits. |
 | `auto <command> <job> …` | Use the peer `pick` chooses; the job's later commands find it again by name. |
 | `status [--json]`, `status --set "<doing>"`, `status --clear` | The peer's load, your jobs, who works there; or publish what you're doing. |
 | `top [--once] [--interval S]` | Every peer's load at a glance, refreshed. |

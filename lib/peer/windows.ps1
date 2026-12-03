@@ -173,6 +173,24 @@ function Get-SlotsUsed {   # max_jobs slots held right now (a lock file that can
     foreach ($f in @(Get-ChildItem -LiteralPath $sd -Filter '*.lock' -File -ErrorAction SilentlyContinue)) { try { $h = [IO.File]::Open($f.FullName, 'Open', 'ReadWrite', 'None'); $h.Dispose() } catch { $n++ } }
     $n
 }
+# What this machine can build with (posix.sh's ab_caps: read it): only when the asker's client asks (AB_CAPS=full; a
+# safe link's serve would set safe, a messages-only one nothing). Presence only, in one pass over PATH (Get-Command per
+# name would scan PATH x PATHEXT each time), kept for 10 minutes in the state folder.
+function Get-AbCaps {
+    $tier = [string](Get-Variable AB_CAPS -ValueOnly -ErrorAction SilentlyContinue); if ($tier -cnotin 'full', 'safe') { return $null }
+    $sd = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $HOME '.agent-bridge' }
+    $cf = Join-Path $sd "caps-$tier.txt"
+    if ((Test-Path -LiteralPath $cf) -and ((Get-Date) - (Get-Item -LiteralPath $cf).LastWriteTime).TotalMinutes -lt 10) { $v = ([IO.File]::ReadAllText($cf)).Trim(); if ($v -cmatch '\A[a-z,-]{1,200}\z') { return $v } }
+    $want = @('cargo', 'go', 'node', 'dotnet', 'docker', 'python', 'nvidia-smi'); $found = @{}
+    foreach ($d in @(([string]$env:PATH) -split ';' | Where-Object { $_ -and $_ -notmatch '\\WindowsApps\\?$'})) {   # (WindowsApps holds python.exe stubs that open the Store)
+        foreach ($n in $want) { if (-not $found.ContainsKey($n) -and (Test-Path -LiteralPath (Join-Path $d "$n.exe") -PathType Leaf)) { $found[$n] = $true } }
+    }
+    $c = @(foreach ($n in 'cargo', 'go', 'node', 'dotnet', 'docker') { if ($found[$n] -and -not ($n -eq 'docker' -and $tier -eq 'safe')) { $n } })
+    if ($found['python']) { $c += 'python' }; if ($found['nvidia-smi']) { $c += 'nvidia' }
+    $v = if ($c.Count) { $c -join ',' } else { '-' }
+    try { [void](New-Item -ItemType Directory -Force $sd); [IO.File]::WriteAllText($cf, $v) } catch { }
+    $v
+}
 function Get-MachineLine {
     $os = Get-CimInstance Win32_OperatingSystem
     $cpu = [int]((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average)
@@ -197,7 +215,7 @@ function Get-MachineLine {
         if ($g.Count -ge 3) { $gu = [int]$g[0]; $gmu = ([double]$g[1] / 1024).ToString('0.0', $Inv); $gmt = ([double]$g[2] / 1024).ToString('0.0', $Inv) }
     }
     $top = (@(Get-Process -ErrorAction SilentlyContinue | Sort-Object CPU -Descending | Select-Object -First 3 | ForEach-Object { "$($_.ProcessName -replace '[^A-Za-z0-9._-]', ''):$([int]$_.CPU)s" }) -join ',')
-    $extra = "load1=$l1 load5=- load15=- ac=$ac battery_pct=$bat throttled=$thr gpu_util=$gu gpu_mem_used_gb=$gmu gpu_mem_total_gb=$gmt build_free_gb=$(Gb (Get-DriveFree $root)) uptime_h=$([long]([Environment]::TickCount64 / 3600000)) max_jobs=$(if ($AB_MAX_JOBS) { $AB_MAX_JOBS } else { '-' }) slots_used=$(Get-SlotsUsed) top=$(if ($top) { $top } else { '-' })"
+    $extra = "load1=$l1 load5=- load15=- ac=$ac battery_pct=$bat throttled=$thr gpu_util=$gu gpu_mem_used_gb=$gmu gpu_mem_total_gb=$gmt build_free_gb=$(Gb (Get-DriveFree $root)) uptime_h=$([long]([Environment]::TickCount64 / 3600000)) max_jobs=$(if ($AB_MAX_JOBS) { $AB_MAX_JOBS } else { '-' }) slots_used=$(Get-SlotsUsed) top=$(if ($top) { $top } else { '-' })$(if ($caps = Get-AbCaps) { " caps=$caps" })"
     "host=$AB_PEER os=windows name=$env:COMPUTERNAME cpu_pct=$cpu threads=$([Environment]::ProcessorCount) ram_total_gb=$(Gb ($os.TotalVisibleMemorySize * 1KB)) ram_free_gb=$(Gb ($os.FreePhysicalMemory * 1KB)) commit_used_gb=$(Gb $commitUsed) commit_limit_gb=$(Gb $commitLimit) disk_free_gb=$(Gb (Get-DriveFree $root)) cargo=$(& $count 'cargo') rustc=$rustc link=$(& $count 'link') node=$(& $count 'node') jobs_running=$running load=$load unread=$(Get-Unread) outbox=$(Get-OutboxCount) cores=$th $extra"
 }
 function Get-WhoLines {
@@ -807,6 +825,7 @@ function Op-Ping {
     "UPTIME_S=$([long]([Environment]::TickCount64 / 1000))"; "LOAD1=$l1"; "CORES=$cores"
     "REPO_OK=$(if ($AB_REPO -and (Test-Path -LiteralPath "$Repo/.git")) { 1 } else { 0 })"
     "AB_VER=$(Get-AbInstalledVersion)"
+    if ($caps = Get-AbCaps) { "CAPS=$caps" }
     $global:LASTEXITCODE = 0
 }
 

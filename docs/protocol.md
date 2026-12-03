@@ -178,6 +178,11 @@ between machines allows.
   without one: a peer from before 0.12). A feature that needs a newer peer is refused at the sender with what to
   update, instead of arriving as something the peer doesn't understand: `notify-idle` needs 0.12 there. Until the
   first exchange it isn't known, and the message goes.
+- **What each machine can build with.** Asked with `AB_CAPS` (`full` from a full link's client; a safe link's
+  `serve` sets `safe` itself; a messages-only link never asks), `ping` answers `CAPS=` and the status line `caps=`:
+  which of cargo, go, node, dotnet, docker, python, xcode, nvidia and metal are there, from the PATH jobs get, by
+  presence only (nothing is run but `xcode-select -p`). The client keeps it in `.caps-<peer>` for `pick --has` and
+  `task new --pool --needs`.
 
 ## Considered, and decided
 

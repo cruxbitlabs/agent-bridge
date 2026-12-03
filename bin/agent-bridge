@@ -108,6 +108,9 @@
 #   task new "<title>" --pool [--lease 30m|2h|<s>] [--to <session>|@<role>]   offered to every peer: the first
 #                                             machine to claim it gets it (this machine decides); an assignee that
 #                                             sends nothing for the lease gives it back to the pool by itself
+#   task new ... --pool --needs xcode,gpu     offered only to peers that have those (their last ping, status or pick)
+#   pick --has xcode,gpu                      only peers that have those: cargo go node dotnet docker python xcode
+#                                             nvidia metal (gpu: nvidia or metal), as each peer's own probe says
 #   task claim <task>                         claim a pool task (it is yours once its creator's machine says so)
 #   task progress <task> <0-100> ["<text>"]; task reassign <task> --to <session>
 #                                             only the assignee's machine moves the work along; only the creator's
@@ -1893,7 +1896,7 @@ POS=()
 opt_cs=(); opt_presets=(); opt_expect=(); opt_f=""; opt_fail_fast=""; opt_step=""; opt_bg=""; opt_n=40; opt_follow=""
 opt_held=""; opt_release=""; opt_prune=""; opt_timeout=0; opt_apply=""; opt_force=""; opt_request=""; opt_kind=""; opt_subject=""; opt_reply_to=""; opt_job=""
 opt_branch=""; opt_json=""; opt_unread=""; opt_to=""; opt_pull=""; opt_once=""; opt_new=""; opt_interval=15; opt_all=""; opt_save=""
-opt_body_file=""; opt_priority=""; opt_due=""; opt_expires=""; opt_op=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""; opt_pool=""; opt_lease=""
+opt_body_file=""; opt_priority=""; opt_due=""; opt_expires=""; opt_op=""; opt_data=""; opt_attach=(); opt_thread=""; opt_out=""; opt_task=""; opt_exit=""; opt_parent=""; opt_after=""; opt_pool=""; opt_lease=""; opt_has=""
 opt_state=""; opt_details=""; opt_mine=""; opt_theirs=""; opt_os=""; opt_need_ram=""; opt_need_disk=""; opt_allow_battery=""; opt_agent=""
 opt_set=""; opt_clear=""; opt_dry_run=""; opt_quick=""; opt_quiet=""; opt_events=""; opt_since=0; opt_stale=7; opt_value=""; opt_lcov=""; opt_max_drop=2
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
@@ -1958,6 +1961,7 @@ while (( $# )); do
     --new) opt_new=1; shift ;;
     --all) opt_all=1; shift ;;
     --pool) opt_pool=1; shift ;;
+    --has|--needs) need "$@"; opt_has="$2"; shift 2; [[ $opt_has =~ ^[a-z,-]{1,200}$ ]] || die "--has and --needs take names like xcode,gpu" ;;
     --lease) need "$@"; opt_lease="$2"; shift 2 ;;
     --clear) opt_clear=1; shift ;;
     --dry-run) opt_dry_run=1; shift ;;
@@ -2033,7 +2037,10 @@ def num: if type == "number" then . else (tonumber? // null) end;
            (if $battery == "" and ($m.ac | num) == 0 then "on battery (\($m.battery_pct)%)" else empty end),
            (if $need_ram > 0 and ($ram // 0) < $need_ram then "\($ram) GB RAM free, needs \($need_ram)" else empty end),
            (if $need_disk > 0 and ($disk // 0) < $need_disk then "\($disk) GB disk free, needs \($need_disk)" else empty end),
-           (if $max > 0 and $jobs >= $max then "full (\($jobs) of max_jobs \($max))" else empty end) ] as $no
+           (if $max > 0 and $jobs >= $max then "full (\($jobs) of max_jobs \($max))" else empty end),
+           (($m.caps // "" | tostring | split(",")) as $cp | [$has | split(",")[] | select(. != "")
+             | select(. as $h | ($cp | index($h)) == null and ($h != "gpu" or (($cp | index("nvidia")) == null and ($cp | index("metal")) == null)))]
+             | if length > 0 then "lacks \(join(","))\(if ($m.caps // null) == null then " (it doesn't say what it has)" else "" end)" else empty end) ] as $no
        | ($cores * (1 - $cpu / 100)) as $idle
        | {peer: $p, ok: ($no | length == 0), why: ($no | join(", ")), idle_cores: (($idle * 10 | round) / 10), ram_free_gb: $ram,
           jobs: $jobs, agents: $agents, throttled: (($m.throttled | num) == 1), median_s: $med[$p],
@@ -2063,7 +2070,7 @@ do_pick() {
   [ -f "$history_file" ] && hist="$("$jq" -s . "$history_file")"
   "$jq" -n --argjson st "$st" --argjson cfg "$CFG" --argjson hist "$hist" --arg proj "$project" --arg key "$key" --arg os "${opt_os:-}" \
     --arg battery "${opt_allow_battery:-}" --argjson need_ram "${opt_need_ram:-0}" --argjson need_disk "${opt_need_disk:-0}" --arg agent "${opt_agent:-}" \
-    "$PICK_JQ" > "$tmpd/pick.json"
+    --arg has "${opt_has:-}" "$PICK_JQ" > "$tmpd/pick.json"
   "$jq" -r '.[] | if .ok then "  \(.peer)  score \(.score): \(.idle_cores) idle cores, \(.ram_free_gb) GB RAM free, \(.jobs) job(s)"
       + (if .median_s != null then ", this ran in \(.median_s)s there" else "" end) + (if .agents > 0 then ", agent there" else "" end) + (if .throttled then ", THROTTLED" else "" end)
       else "  \(.peer)  skipped: \(.why)" end' "$tmpd/pick.json" >&2
@@ -2075,16 +2082,34 @@ now_ms() {
   elif command -v perl >/dev/null 2>&1; then perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'
   else echo $(( $(date +%s) * 1000 )); fi
 }
+# What a peer can build with (its own probe, E1): asked only over a full link (a safe link's serve answers for its
+# sandbox, a messages-only one never says), kept machine-wide in .caps-<peer>. caps_has <caps> <wanted list>: 0 when
+# every wanted one is there (gpu: nvidia or metal); caps_lacks prints the missing ones.
+caps_ask() { [ -n "${p_link:-}" ] || echo "AB_CAPS full"; }
+keep_caps() { # <peer> <caps>
+  [[ ${2:-} =~ ^[a-z,-]{1,200}$ ]] || return 0
+  mkdir -p "$MBOX" && printf '%s\n' "$2" > "$MBOX/.caps-$1.tmp-$$" && mv -f "$MBOX/.caps-$1.tmp-$$" "$MBOX/.caps-$1"
+}
+peer_caps() { local v; [ -f "$MBOX/.caps-$1" ] && v="$(head -c 200 "$MBOX/.caps-$1" | tr -d '\r\n')" && [[ $v =~ ^[a-z,-]{1,200}$ ]] && echo "$v"; }
+caps_lacks() { # <caps> <wanted>
+  local w out=""
+  for w in ${2//,/ }; do
+    case ",$1," in *",$w,"*) continue ;; esac
+    if [ "$w" = gpu ]; then case ",$1," in *,nvidia,*|*,metal,*) continue ;; esac; fi
+    out+="${out:+,}$w"
+  done
+  printf '%s' "$out"
+}
 # ping_line: one line for the chosen peer, "<peer> up rtt_ms=... ..." or "<peer> down <why>"; 0 when it answered
 ping_line() {
   local t0 t1 rc=0 e up skew
   t0="$(now_ms)"
-  peer_op 25 ping > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
+  peer_op 25 ping $(caps_ask) > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
   [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
   # Its key there is a messages-only one (it answered a script with SERVE_ONLY=1): noted, and asked again its way
   if (( rc == 78 )) && [ "$(kv_of SERVE_ONLY "$tmpd/ping")" = 1 ] && [ "${p_link:-}" != "$( [ "$(kv_of TIER "$tmpd/ping")" = safe ] && echo safe || echo messages)" ]; then
     save_link "$( [ "$(kv_of TIER "$tmpd/ping")" = safe ] && echo safe || echo messages)"; rc=0; t0="$(now_ms)"
-    peer_op 25 ping > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
+    peer_op 25 ping $(caps_ask) > "$tmpd/ping" 2> "$tmpd/ping.err" || rc=$?
     [ ! -s "$tmpd/ping" ] || strip_cr "$tmpd/ping"
   fi
   t1="$(now_ms)"
@@ -2095,8 +2120,9 @@ ping_line() {
   e="$(kv_of EPOCH "$tmpd/ping")"; up="$(kv_of UPTIME_S "$tmpd/ping")"
   if ! is_num "${e:-0}" || ! is_num "${up:-0}"; then echo "$peer down its answer isn't one agent-bridge asks for (EPOCH and UPTIME_S must be numbers)"; return 1; fi
   skew=$(( $(date +%s) - 10#${e:-$(date +%s)} )); skew=${skew#-}
-  local abv; abv="$(kv_word AB_VER "$tmpd/ping")"; ver_ok "$abv" || abv=-
-  echo "$peer up rtt_ms=$(( t1 - t0 )) os=$(kv_word OS "$tmpd/ping") host=$(kv_word HOST "$tmpd/ping") load1=$(kv_word LOAD1 "$tmpd/ping") cores=$(kv_word CORES "$tmpd/ping") uptime_h=$(( 10#${up:-0} / 3600 )) clock_skew_s=$skew ab=$abv"
+  local abv cps; abv="$(kv_word AB_VER "$tmpd/ping")"; ver_ok "$abv" || abv=-
+  cps="$(kv_word CAPS "$tmpd/ping")"; [ -z "$cps" ] || keep_caps "$peer" "$cps"
+  echo "$peer up rtt_ms=$(( t1 - t0 )) os=$(kv_word OS "$tmpd/ping") host=$(kv_word HOST "$tmpd/ping") load1=$(kv_word LOAD1 "$tmpd/ping") cores=$(kv_word CORES "$tmpd/ping") uptime_h=$(( 10#${up:-0} / 3600 )) clock_skew_s=$skew ab=$abv$( [ -z "$cps" ] || printf ' caps=%s' "$cps")"
 }
 
 # A message or task that is in the machine's mailbox and not in this project's: the command is about that one
@@ -2271,8 +2297,10 @@ case "$cmd" in
       exit 0
     fi
     pick_peer
-    if [ -n "$opt_json" ]; then peer_op 120 status AB_QUICK "${opt_quick:-0}" > "$tmpd/st" || exit $?; "$jq" -R -s "$KV_JQ" "$tmpd/st"; exit 0; fi
-    peer_op 120 status AB_QUICK "${opt_quick:-0}"
+    peer_op 120 status AB_QUICK "${opt_quick:-0}" $(caps_ask) > "$tmpd/st" || { rc=$?; [ -n "$opt_json" ] || cat "$tmpd/st"; exit $rc; }
+    cps="$(sed -n 's/^host=.* caps=\([a-z,-]*\).*/\1/p' "$tmpd/st" | head -1)"; [ -z "$cps" ] || keep_caps "$peer" "$cps"
+    if [ -n "$opt_json" ]; then "$jq" -R -s "$KV_JQ" "$tmpd/st"; exit 0; fi
+    cat "$tmpd/st"
     ;;
 
   top)   # every peer's machine line, refreshed every --interval seconds (one block per refresh; --once for one)
@@ -3064,6 +3092,12 @@ case "$cmd" in
           pp=""
           for p in $(peer_names); do
             if peer_lacks "$p" pool; then say "not offered to $p: $(lacks_note "$p" pool 'a pool task')"; continue; fi
+            if [ -n "$opt_has" ]; then   # (what it can build with: its last report, else asked now)
+              cps="$(peer_caps "$p")" || cps=""
+              if [ -z "$cps" ]; then ( peer="$p"; load_peer; ping_line > /dev/null 2>&1 ) || true; cps="$(peer_caps "$p")" || cps=""; fi
+              miss="$(caps_lacks "${cps:-}" "$opt_has")"
+              if [ -n "$miss" ]; then say "not offered to $p: it lacks $miss$( [ -n "$cps" ] || echo " (it hasn't said what it has)")"; continue; fi
+            fi
             if [ "${to:0:1}" = @ ] && peer_lacks "$p" role; then say "not offered to $p: $(lacks_note "$p" role 'a task for a role')"; continue; fi
             pp+=" $p"
           done

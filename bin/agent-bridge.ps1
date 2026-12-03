@@ -1657,6 +1657,14 @@ function ConvertFrom-Status([string]$Text) {
 }
 
 # --- pick: the best peer for a job right now, and why (the same rules as the bash client's) ---
+# What a peer can build with: the bash client's caps_ask, keep_caps, peer_caps and caps_lacks (read them)
+function Get-CapsAsk { $v = [ordered]@{}; if (-not $P.Link) { $v.AB_CAPS = 'full' }; $v }
+function Save-Caps([string]$Name, [string]$V) { if ($V -cmatch '\A[a-z,-]{1,200}\z') { try { [void](New-Item -ItemType Directory -Force $MBox); Write-Atomic "$MBox/.caps-$Name" "$V`n" } catch { } } }
+function Get-PeerCaps([string]$Name) { $f = "$MBox/.caps-$Name"; if (Test-Path -LiteralPath $f) { $v = ([IO.File]::ReadAllText($f)).Trim(); if ($v -cmatch '\A[a-z,-]{1,200}\z') { return $v } }; $null }
+function Get-CapsLacks([string]$Caps, [string]$Want) {
+    $have = @($Caps -split ','); @(foreach ($w in @($Want -split ',' | Where-Object { $_ })) {
+            if ($have -ccontains $w) { continue }; if ($w -ceq 'gpu' -and ($have -ccontains 'nvidia' -or $have -ccontains 'metal')) { continue }; $w }) -join ','
+}
 function Invoke-Pick([switch]$Quiet) {
     if (-not $Peers.Count) { Stop-Usage 'no peers configured' }
     $key = if ($Opt.preset.Count) { $Opt.preset -join '+' } else { '' }
@@ -1685,6 +1693,7 @@ function Invoke-Pick([switch]$Quiet) {
             if ([int]$Opt.needram -gt 0 -and $ram -lt [int]$Opt.needram) { $no += "$ram GB RAM free, needs $($Opt.needram)" }
             if ([int]$Opt.needdisk -gt 0 -and $disk -lt [int]$Opt.needdisk) { $no += "$disk GB disk free, needs $($Opt.needdisk)" }
             if ($max -gt 0 -and $jobsN -ge $max) { $no += "full ($jobsN of max_jobs $max)" }
+            if ($Opt.has) { $miss = Get-CapsLacks ([string]$m.caps) $Opt.has; if ($miss) { $no += "lacks $miss$(if (-not $m.caps) { " (it doesn't say what it has)" })" } }
             $idle = $cores * (1 - $cpu / 100); $thr = "$($m.throttled)" -eq '1'
             [ordered]@{ peer = $n; ok = (-not $no.Count); why = ($no -join ', '); idle_cores = [Math]::Round($idle, 1); ram_free_gb = $ram; jobs = $jobsN; agents = $agents; throttled = $thr
                 median_s = $(if ($med.ContainsKey($n)) { $med[$n] } else { $null })
@@ -2116,14 +2125,14 @@ $Opt = @{ c = @(); preset = @(); expect = @(); f = $null; failfast = $false; ste
     to = ''; pull = $false; once = $false; new = $false; interval = 15; all = $false; set = $null; clear = $false; dryrun = $false; staledays = 7
     value = ''; lcov = ''; maxdrop = '2'; peer = ''; save = ''; priority = ''; due = ''; data = ''; attach = @(); thread = ''; bodyfile = ''; out = ''; task = ''
     exit = ''; parent = ''; after = ''; state = ''; details = ''; mine = $false; theirs = $false; os = ''; needram = '0'; needdisk = '0'
-    allowbattery = $false; agent = $false; events = $false; since = '0'; pool = $false; lease = '' }
+    allowbattery = $false; agent = $false; events = $false; since = '0'; pool = $false; lease = ''; has = '' }
 $Pos = @()
 $valued = @{ '-c' = 'c'; '--preset' = 'preset'; '--expect' = 'expect'; '--step' = 'step'; '-f' = 'f'; '-n' = 'n'; '--timeout' = 'timeout'; '--kind' = 'kind'
     '--subject' = 'subject'; '--reply-to' = 'replyto'; '--job' = 'job'; '--branch' = 'branch'; '--to' = 'to'; '--interval' = 'interval'; '--set' = 'set'
     '--stale-days' = 'staledays'; '--value' = 'value'; '--lcov' = 'lcov'; '--max-drop' = 'maxdrop'; '--peer' = 'peer'; '--save' = 'save'
     '--priority' = 'priority'; '--due' = 'due'; '--expires' = 'expires'; '--op' = 'op'; '--data' = 'data'; '--attach' = 'attach'; '--thread' = 'thread'; '--body-file' = 'bodyfile'; '--prune' = 'prune'; '--out' = 'out'; '--task' = 'task'
     '--exit' = 'exit'; '--parent' = 'parent'; '--after' = 'after'; '--state' = 'state'; '-d' = 'details'; '--details' = 'details'
-    '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since'; '--lease' = 'lease' }
+    '--os' = 'os'; '--need-ram' = 'needram'; '--need-disk' = 'needdisk'; '--since' = 'since'; '--lease' = 'lease'; '--has' = 'has'; '--needs' = 'has' }
 $flags = @{ '--pool' = 'pool'; '--mine' = 'mine'; '--theirs' = 'theirs'; '--allow-battery' = 'allowbattery'; '--agent' = 'agent'; '--bg' = 'bg'; '--fail-fast' = 'failfast'; '--follow' = 'follow'; '--apply' = 'apply'; '--force' = 'force'; '--request' = 'request'; '--json' = 'json'
     '--machine' = 'machine'; '--unread' = 'unread'; '--held' = 'held'; '--release' = 'release'; '--pull' = 'pull'; '--once' = 'once'; '--new' = 'new'; '--all' = 'all'; '--clear' = 'clear'; '--dry-run' = 'dryrun'; '--quick' = 'quick'; '--events' = 'events'; '--quiet' = 'quiet' }
 $rc = 0
@@ -2193,10 +2202,10 @@ try {
     # One line for the chosen peer: "<peer> up rtt_ms=... ..." or "<peer> down <why>"
     function Get-PingLine {
         $t0 = Get-NowMs
-        $r = Invoke-PeerOp ping -Timeout 25 -Capture -Quiet
+        $r = Invoke-PeerOp ping (Get-CapsAsk) -Timeout 25 -Capture -Quiet
         # Its key there is a messages-only one (it answered a script with SERVE_ONLY=1): noted, and asked again its way
         $tierSaid = if ((Get-KV TIER $r.Out) -ceq 'safe') { 'safe' } else { 'messages' }
-        if ($r.Code -eq 78 -and $P.Link -cne $tierSaid -and (Get-KV SERVE_ONLY $r.Out) -eq '1') { Save-PeerLink $tierSaid; $t0 = Get-NowMs; $r = Invoke-PeerOp ping -Timeout 25 -Capture -Quiet }
+        if ($r.Code -eq 78 -and $P.Link -cne $tierSaid -and (Get-KV SERVE_ONLY $r.Out) -eq '1') { Save-PeerLink $tierSaid; $t0 = Get-NowMs; $r = Invoke-PeerOp ping (Get-CapsAsk) -Timeout 25 -Capture -Quiet }
         $t1 = Get-NowMs
         if ($r.Code -or (Get-KV PONG $r.Out) -ne '1') { $why = if ($r.Reason) { $r.Reason -replace '^ssh [^ ]+ failed: ', '' } else { "the peer side failed (exit $($r.Code))" }; return "$Peer down $why" }
         # The answer is data: its numbers are checked before they're used as numbers, its words before they're printed
@@ -2204,7 +2213,8 @@ try {
         if (($e -and -not (Test-Num $e)) -or ($up -and -not (Test-Num $up))) { return "$Peer down its answer isn't one agent-bridge asks for (EPOCH and UPTIME_S must be numbers)" }
         $skew = if ($e) { [Math]::Abs([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$e) } else { 0 }
         $abv = Get-KVWord AB_VER $r.Out; if (-not (Test-Ver $abv)) { $abv = '-' }
-        "$Peer up rtt_ms=$($t1 - $t0) os=$(Get-KVWord OS $r.Out) host=$(Get-KVWord HOST $r.Out) load1=$(Get-KVWord LOAD1 $r.Out) cores=$(Get-KVWord CORES $r.Out) uptime_h=$(if ($up) { [long][Math]::Floor([long]$up / 3600) } else { 0 }) clock_skew_s=$skew ab=$abv"
+        $cps = Get-KVWord CAPS $r.Out; if ($cps) { Save-Caps $Peer $cps }
+        "$Peer up rtt_ms=$($t1 - $t0) os=$(Get-KVWord OS $r.Out) host=$(Get-KVWord HOST $r.Out) load1=$(Get-KVWord LOAD1 $r.Out) cores=$(Get-KVWord CORES $r.Out) uptime_h=$(if ($up) { [long][Math]::Floor([long]$up / 3600) } else { 0 }) clock_skew_s=$skew ab=$abv$(if ($cps) { " caps=$cps" })"
     }
     # A message or task that is in the machine's mailbox and not in this project's: the command is about that one
     if (-not $Machine -and $Mail -and $Command -in 'read', 'reply', 'wait-reply', 'archive', 'task') {
@@ -2473,8 +2483,11 @@ try {
             }
             Select-Peer
             $sv = [ordered]@{ AB_QUICK = $(if ($Opt.quick) { '1' } else { '0' }) }   # --quick (pick, top): no CPU sampling there
-            if ($Opt.json) { $r = Invoke-PeerOp status $sv 120 -Capture; $rc = $r.Code; if (-not $rc) { ConvertTo-Json -InputObject (ConvertFrom-Status $r.Out) -Depth 6 }; break }
-            $rc = (Invoke-PeerOp status $sv 120).Code
+            foreach ($kv in (Get-CapsAsk).GetEnumerator()) { $sv[$kv.Key] = $kv.Value }
+            $r = Invoke-PeerOp status $sv 120 -Capture; $rc = $r.Code
+            if ([string]$r.Out -cmatch '(?m)^host=.* caps=([a-z,-]{1,200})') { Save-Caps $Peer $Matches[1] }
+            if ($Opt.json) { if (-not $rc) { ConvertTo-Json -InputObject (ConvertFrom-Status $r.Out) -Depth 6 }; break }
+            $r.Out
         }
         'top' {   # every peer's machine line, refreshed every --interval seconds (one block per refresh; --once for one)
             if (-not $Peers.Count) { Stop-Usage 'no peers configured' }
@@ -3071,6 +3084,12 @@ try {
                         if ($null -eq $lease -or $lease -lt 60 -or $lease -gt 86400) { Stop-Usage '--lease is 1 minute to 1 day (30m, 2h, or seconds)' }
                         $pp = @(foreach ($n in @($Peers.Keys)) {
                                 if (Test-PeerLacks $n 'pool') { Say "not offered to ${n}: $(Get-LacksNote $n 'pool' 'a pool task')"; continue }
+                                if ($Opt.has) {   # (what it can build with: its last report, else asked now)
+                                    $cps = Get-PeerCaps $n
+                                    if (-not $cps) { $savedPeer = $script:Peer; $savedP = $script:P; try { $script:Peer = $n; $script:P = Get-PeerMap $n; [void](Get-PingLine) } catch { } finally { $script:Peer = $savedPeer; $script:P = $savedP }; $cps = Get-PeerCaps $n }
+                                    $miss = Get-CapsLacks ([string]$cps) $Opt.has
+                                    if ($miss) { Say "not offered to ${n}: it lacks $miss$(if (-not $cps) { " (it hasn't said what it has)" })"; continue }
+                                }
                                 if ($to.StartsWith('@') -and (Test-PeerLacks $n 'role')) { Say "not offered to ${n}: $(Get-LacksNote $n 'role' 'a task for a role')"; continue }
                                 $n })
                         if (-not $pp.Count) { Stop-Usage 'no peer here can take a pool task' }

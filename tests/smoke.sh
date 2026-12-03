@@ -1008,6 +1008,14 @@ if [ -z "$(b6_live 1 1)" ]; then ok "ab_live: no EDITS for the machine mailbox";
 if grep -q AB_EDITS "$root/lib/peer/serve.sh" "$root/lib/peer/serve.ps1"; then bad "serve passes AB_EDITS on: messages-only and safe peers would see file paths"
 else ok "serve (messages-only and safe links) never passes AB_EDITS on"; fi
 rm -rf "$b6"
+# Capabilities (E1): only a client that asks gets them; serve answers a safe link for its sandbox (no docker) and a
+# messages-only one never; serve.ps1 (whose safe tier runs no jobs yet) never passes the ask on
+e1_caps() { ( os=Linux; AB_CAPS="$1"; eval "$(sed -n '/^ab_caps() {/,/^}/p' "$root/lib/peer/posix.sh")"; ab_caps ) 2>/dev/null; }
+if [ -z "$(e1_caps "")" ]; then ok "ab_caps: nothing unless the client asks"; else bad "ab_caps: capabilities without AB_CAPS"; fi
+if case ",$(e1_caps safe)," in *,docker,*) false ;; *) true ;; esac; then ok "ab_caps: a safe link's list leaves docker out"; else bad "ab_caps: docker listed for a safe link"; fi
+if [ "$(grep -c AB_CAPS "$root/lib/peer/serve.sh")" = 1 ] && grep -q 'if \[ -n "\$safe" \]; then peer_side ping AB_REPO "\$repo" AB_CAPS safe' "$root/lib/peer/serve.sh" \
+  && ! grep -q AB_CAPS "$root/lib/peer/serve.ps1"; then ok "serve sets AB_CAPS only for a safe link, from its own tier; serve.ps1 never"
+else bad "serve passes AB_CAPS where it shouldn't"; fi
 if [ -z "$win" ]; then
 mbox_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   local L=$1 CA=$2 CB=$3 D="$T/mb-$1" ha hbb tid mid id x n

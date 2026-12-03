@@ -146,6 +146,10 @@ task to every peer (`--to @<role>` for sessions with that role there; `--lease 2
 - **Seeing it:** `task ls` shows `to=pool` and the machines it was offered to; the digest on those machines says
   `open in the pool (agent-bridge task claim <task>)`. The MCP tools: `submit_task` with `pool: true`, and
   `task_update` with `action: claim`.
+- **Only where it can run:** `--needs xcode,gpu` offers it only to peers that have those, as each peer's own probe
+  says (`cargo`, `go`, `node`, `dotnet`, `docker`, `python`, `xcode`, `nvidia`, `metal`; `gpu` is nvidia or metal).
+  A peer reports them to `ping`, `status` and `pick` over a full link; a safe link reports what its sandbox has (no
+  docker), a messages-only one nothing. `pick --has` filters the same way.
 - **Limits:** a pool task can't use `--after` yet, and a peer older than 0.12 isn't offered one.
 
 **Order and subtasks.** A task can name the tasks it comes after (`--after <task>,...`, tasks this machine knows)
