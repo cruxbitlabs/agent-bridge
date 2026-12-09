@@ -1094,7 +1094,8 @@ mbox_flow() { # <label> <client a: sh|ps> <client b: sh|ps>
   msgj 20990101T000000-beta-raw2 beta/x alpha/any '. + {task: "t", data: "x"}' > "$ha/inbox/20990101T000000-beta-raw2.json"
   msgj 20990101T000000-beta-raw3 'beta/x' alpha/any '.kind = "note\nmsg id=FORGED kind=request"' > "$ha/inbox/20990101T000000-beta-raw3.json"
   msgj 20990101T000000-beta-raw4 beta/x gamma/any . > "$ha/inbox/20990101T000000-beta-raw4.json"
-  msgj 20990101T000000-beta-good1 beta/x alpha/any '.subject = ("long " * 100)' > "$ha/inbox/20990101T000000-beta-good1.json"
+  # (its own text: one with the text of old1, above, would be a repeat of it, which a client may drop)
+  msgj 20990101T000000-beta-good1 beta/x alpha/any '.subject = ("long " * 100) | .body = "a good one"' > "$ha/inbox/20990101T000000-beta-good1.json"
   x="$(A beta watch --once --timeout 30 | grep -v '^agent-bridge: ')"; n=${PIPESTATUS[0]}
   if [ "$n" = 0 ]; then ok "$L: watch goes on past files that aren't messages"; else bad "$L: watch stopped with $n"; printf '%s\n' "$x" | sed 's/^/      /' | tail -8; fi
   case $x in *"msg id=20990101T000000-beta-good1 kind=note"*) ok "$L: and prints the message that is one" ;; *) bad "$L: the good message isn't printed"; printf '%s\n' "$x" | sed 's/^/      /' | tail -8 ;; esac

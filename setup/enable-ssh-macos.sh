@@ -19,7 +19,9 @@
 #   com.apple.access_ssh group; it is never created, so "all users" stays as it is);
 # - with a public key: writes it to ~<user>/.ssh/authorized_keys as from="<sources>",restrict <key>, replacing any
 #   earlier line for the same key (so an old from= is never kept). To change the sources later, run it again with the
-#   same key.
+#   same key;
+# - on a laptop: a sudo rule (/etc/sudoers.d/agent-bridge) that lets <user> run `pmset -a disablesleep 1` and
+#   `... 0`, and nothing else, so a job running on AC power may keep it running with the lid closed.
 #
 # Remote Login does NOT get Full Disk Access: leave "Allow full disk access for remote users" off in System Settings >
 # General > Sharing > Remote Login. To turn it all off: `sudo systemsetup -setremotelogin off` (or that switch), and
@@ -96,6 +98,22 @@ if [[ -n $pubkey ]]; then
   { [[ ! -f $ak ]] || grep -vF "$body" "$ak" || true; echo "from=\"$ips\",restrict $pubkey"; } > "$t"
   chown "$user" "$t"; chmod 600 "$t"; mv -f "$t" "$ak"
   echo "Key: allowed from $ips in $ak"
+fi
+
+# The lid, on a laptop: a job that runs while it's on AC power may keep it running with the lid closed (lib/peer/
+# posix.sh, ab_lid_hold). That takes `pmset -a disablesleep`, which only root may run: this rule lets <user> run that
+# one command and its undo, without a password, and nothing else. Checked with visudo before it goes in place.
+if [[ "$(pmset -g batt 2>/dev/null)" == *InternalBattery* && $user =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+  rule=/etc/sudoers.d/agent-bridge users=" "
+  if [[ -f $rule ]]; then for u in $(awk '$1 !~ /^#/ && $2 == "ALL" { print $1 }' "$rule"); do users+="$u "; done; fi
+  [[ $users == *" $user "* ]] || users+="$user "
+  t="$(mktemp /etc/sudoers.d/.agent-bridge.XXXXXX)"   # (a name with a dot: sudo skips it until it's moved in place)
+  { echo "# agent-bridge: a job running on AC power may keep this laptop running with its lid closed. Only these two"
+    echo "# commands, as root, without a password. Written by setup/enable-ssh-macos.sh; delete it to undo."
+    for u in $users; do echo "$u ALL = (root) NOPASSWD: /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0"; done; } > "$t"
+  chown root:wheel "$t"; chmod 440 "$t"
+  if visudo -cf "$t" >/dev/null 2>&1; then mv -f "$t" "$rule"; echo "Lid: jobs on AC power may keep this laptop running with the lid closed ($rule)"
+  else rm -f "$t"; echo "Note: the lid rule for jobs didn't pass visudo; closing the lid sleeps this laptop during jobs." >&2; fi
 fi
 
 # Remote Login on, for this user only

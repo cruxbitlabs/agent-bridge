@@ -320,6 +320,51 @@ if (-not `$pr.WaitForExit($t * 1000)) { `$pr.Kill(`$true); [Console]::Error.Writ
 exit `$pr.ExitCode
 "@
 }
+# Closing the lid while a job runs (lib/peer/posix.sh says why): while any job runs here, the lid action on AC power is
+# "Do nothing", and the owner's own again after the last one. On battery Windows uses its other value, so the lid
+# sleeps the machine as usual: a closed laptop in a bag must not run hot on its battery. No elevation: the active power
+# plan is the account's to change. A hold file per running job ("<pid> <start ticks>"), and "orig" (the plan and the
+# owner's value) while agent-bridge holds it. Each job checks again as it runs; status, doctor, stop and the next job
+# undo a hold that no running job keeps (a crash, a stop, a power cut). powercfg's words are localized: only its GUIDs
+# and 0x values are read. The runner gets these as lid.ps1 (Op-JobStart).
+function Get-AbLidDir { Join-Path $env:LOCALAPPDATA 'agent-bridge\lid' }
+function Test-AbLid { [bool](Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) }   # a laptop
+function Get-AbLidScheme { $m = [regex]::Match((powercfg /getactivescheme 2>$null | Out-String), '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'); if ($m.Success) { $m.Value } }
+function Get-AbLidAc([string]$Scheme) { # the plan's lid action on AC power: 0 nothing, 1 sleep, 2 hibernate, 3 shut down
+    $h = [regex]::Matches((powercfg /qh $Scheme SUB_BUTTONS LIDACTION 2>$null | Out-String), '0x[0-9a-fA-F]{8}')   # (the AC value, then the DC one)
+    if ($h.Count -ge 2) { [Convert]::ToInt32($h[$h.Count - 2].Value, 16) }
+}
+function Set-AbLidAc([string]$Scheme, [int]$Value) {
+    powercfg /setacvalueindex $Scheme SUB_BUTTONS LIDACTION $Value 2>$null | Out-Null
+    $ok = $LASTEXITCODE -eq 0
+    if ((Get-AbLidScheme) -eq $Scheme) { powercfg /setactive $Scheme 2>$null | Out-Null }   # (applies it; a plan the owner left since stays inactive)
+    $ok
+}
+function Sync-AbLid { # holds or releases the lid for the jobs running now; returns 'held', 'released' or nothing
+    $d = Get-AbLidDir; if (-not (Test-Path -LiteralPath $d)) { return }
+    $want = $false
+    foreach ($f in @(Get-ChildItem -LiteralPath $d -Filter 'hold-*' -File -ErrorAction SilentlyContinue)) {
+        $p = @(([IO.File]::ReadAllText($f.FullName)).Trim() -split ' ')
+        $alive = $false
+        try { $alive = (Get-Process -Id ([int]$p[0]) -ErrorAction Stop).StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture) -eq $p[1] } catch { }
+        if ($alive) { $want = $true } else { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    $orig = Join-Path $d 'orig'
+    if ($want -and -not (Test-Path -LiteralPath $orig)) {
+        $s = Get-AbLidScheme; if (-not $s) { return }
+        $v = Get-AbLidAc $s; if ($null -eq $v -or $v -eq 0) { return }   # (the lid does nothing on AC already)
+        [IO.File]::WriteAllText($orig, "$s $v")
+        if (Set-AbLidAc $s 0) { 'held' } else { Remove-Item -LiteralPath $orig -Force -ErrorAction SilentlyContinue }
+    } elseif (-not $want -and (Test-Path -LiteralPath $orig)) {
+        $o = @(([IO.File]::ReadAllText($orig)).Trim() -split ' ')
+        if ($o.Count -eq 2 -and $o[1] -match '^[0-3]$' -and (Get-AbLidAc $o[0]) -eq 0) { [void](Set-AbLidAc $o[0] ([int]$o[1])) }   # (unless the owner changed it meanwhile)
+        Remove-Item -LiteralPath $orig -Force -ErrorAction SilentlyContinue; 'released'
+    }
+}
+function Get-AbLidScript { # these functions, for the runner
+    (@('Get-AbLidDir', 'Test-AbLid', 'Get-AbLidScheme', 'Get-AbLidAc', 'Set-AbLidAc', 'Sync-AbLid') | ForEach-Object { "function $_ {$((Get-Command $_).ScriptBlock)}" }) -join "`n"
+}
+
 function Op-JobStart {
     Assert-Repo
     $wt = Get-Wt $Name
@@ -352,6 +397,8 @@ function Op-JobStart {
     [IO.File]::WriteAllText("$jd/step.ps1", (Get-Unb64 $AB_F_STEP))
     [IO.File]::WriteAllText("$jd/summary.ps1", (Get-Unb64 $AB_F_SUMMARY))
     [IO.File]::WriteAllText("$jd/journal.ps1", (Get-Unb64 $AB_F_JOURNAL))   # the runner writes the job's progress into this machine's journal
+    [IO.File]::WriteAllText("$jd/lid.ps1", (Get-AbLidScript))   # ...and holds the lid with these (a hold an earlier job left is undone first)
+    try { [void](Sync-AbLid) } catch { }
     [IO.File]::WriteAllText("$jd/log.txt", '')
     [IO.File]::WriteAllText("$jd/started", (Get-Date -Format o))
     $procId = Start-Detached "`"$Pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$jdWin\runner.ps1`"" $jdWin
@@ -414,6 +461,8 @@ function Op-Doctor {
     $st = powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 2>$null | Select-String 'Current AC' | ForEach-Object { [Convert]::ToInt32(($_.Line -split ':')[1].Trim(), 16) }
     $hi = powercfg /query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 2>$null | Select-String 'Current AC' | ForEach-Object { [Convert]::ToInt32(($_.Line -split ':')[1].Trim(), 16) }
     foreach ($x in @(@('sleeps', $st), @('hibernates', $hi))) { if ($x[1]) { Say warn "$AB_PEER $($x[0]) after $([int]($x[1] / 60)) min idle (on AC); jobs keep it awake while they run, but between jobs it may be unreachable" } }
+    if (Test-Path -LiteralPath (Join-Path (Get-AbLidDir) 'orig')) { try { [void](Sync-AbLid) } catch { } }   # (a lid hold no running job keeps is undone)
+    if (Test-AbLid) { Say ok "the lid may close during a job: $AB_PEER keeps running it on AC power (on battery, closing the lid sleeps it)" }
     if (-not $noRepo) {
         $n = Get-OutboxCount
         if ($n) { Say warn "$n message(s) wait in $AB_PEER's outbox (agent-bridge $AB_PEER exchange)" } else { Say ok 'outbox empty' }
@@ -425,7 +474,10 @@ function Op-Doctor {
     $global:LASTEXITCODE = 0
 }
 
-function Op-Status { Assert-Repo; Get-MachineLine; foreach ($n in Get-JobNames) { Get-JobLine $n }; Get-WhoLines }
+function Op-Status {
+    Assert-Repo; Get-MachineLine; foreach ($n in Get-JobNames) { Get-JobLine $n }; Get-WhoLines
+    if (Test-Path -LiteralPath (Join-Path (Get-AbLidDir) 'orig')) { try { [void](Sync-AbLid) } catch { } }   # (a lid hold no running job keeps is undone)
+}
 
 # The job worktree as it is now, so the client can refuse to overwrite commits it hasn't fetched
 function Get-WtReport {
@@ -586,6 +638,7 @@ function Op-Stop {
     taskkill /PID $jp /T 2>&1 | Out-Null   # politely first (windowed tools close), then the whole tree by force
     Start-Sleep -Seconds 2
     if (Test-JobProcess $jd) { taskkill /PID $jp /T /F 2>&1 | Out-Null }
+    try { [void](Sync-AbLid) } catch { }   # (the job's lid hold goes with it)
     [IO.File]::WriteAllText("$jd/exit", '143')
     [IO.File]::AppendAllText("$jd/log.txt", "[$AB_PEER job $Name] stopped by agent-bridge stop at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`n")
     if (Get-Command Set-AbjJob -ErrorAction SilentlyContinue) { Set-AbjJob $Pfx $ProjName $Name 'stopped' @{ exit = 143 } }

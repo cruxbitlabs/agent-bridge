@@ -89,7 +89,7 @@ ui_step() { # <n> <done|now|fail> <text> [<the plain line, off a terminal>]
 ui_line() { # <ok|warn|err|detail> <text>: a result or a detail (off a terminal: the text as it always was)
   if [ -z "$UI" ]; then echo "$2"; return 0; fi
   ui_nl
-  if [ "$1" = ok ]; then printf '  %s %s\n' "$(ui_g done)" "$(ui_c 32 "$2")"
+  if [ "$1" = ok ]; then printf '  %s %s\n' "$(ui_g "done")" "$(ui_c 32 "$2")"
   elif [ "$1" = warn ]; then printf '  %s %s\n' "$(ui_g warn)" "$(ui_c 33 "$2")"
   elif [ "$1" = err ]; then printf '  %s %s\n' "$(ui_g fail)" "$(ui_c 31 "$2")"
   else printf '         %s\n' "$(ui_c 2 "$2")"; fi
@@ -460,17 +460,31 @@ admin_dialog() { # <why, shown in the dialog> <program> <args>...
   grep -v '^ *$' "$err" >&2; rm -f "$err"
   return "$rc"
 }
+# The setup script's lid rule (a laptop's jobs may keep it running with the lid closed) is here, or isn't needed: no
+# lid, or (Linux) no polkit. A laptop paired before the rule existed gets it when it pairs again.
+lid_ready() {
+  [ -z "${AGENT_BRIDGE_SSHD_ETC:-}" ] || return 0   # (the tests' sshd isn't this machine's)
+  if [ "$my_os" = macos ]; then
+    case "$(pmset -g batt 2>/dev/null)" in *InternalBattery*) ;; *) return 0 ;; esac
+    [ -e /etc/sudoers.d/agent-bridge ] && sudo -n -l /usr/bin/pmset -a disablesleep 1 > /dev/null 2>&1
+  else
+    { ls -d /proc/acpi/button/lid/* || ls -d /sys/class/power_supply/BAT*; } > /dev/null 2>&1 || return 0
+    [ -d /etc/polkit-1/rules.d ] || [ -d /etc/polkit-1/localauthority ] || return 0
+    [ -e /etc/polkit-1/rules.d/49-agent-bridge.rules ] || [ -e /etc/polkit-1/localauthority/50-local.d/49-agent-bridge.pkla ]
+  fi
+}
 sshd_off() { if [ "$my_os" = macos ]; then echo "Remote Login is off: turn it on in System Settings > General > Sharing > Remote Login"; else echo "nothing listens on port 22: start the SSH server (sudo systemctl enable --now ssh, or sshd)"; fi; }
 sshd_allow() { # <from list>; prints one line: what happened (the explanations for a sudo prompt go to stderr)
-  local s="$plugin/setup/enable-ssh-$my_os.sh" rc
+  local s="$plugin/setup/enable-ssh-$my_os.sh" rc lid=""
+  lid_ready || lid=", and let its jobs keep this laptop running with the lid closed (on AC power)"
   if [ "${AGENT_BRIDGE_PAIR_SSHD:-}" = skip ]; then echo "sshd: left as it is (AGENT_BRIDGE_PAIR_SSHD=skip)"; return 0; fi
-  if sshd_allows "$1" && port_open; then echo "sshd: already allows $my_user from $1"; return 0; fi
+  if sshd_allows "$1" && port_open && [ -z "$lid" ]; then echo "sshd: already allows $my_user from $1"; return 0; fi
   if is_tty && [ -z "${PAIR_BG:-}" ]; then
-    say "sshd must allow $my_user from $1: running sudo $s --add $1 $my_user (your password)"
+    say "sshd must allow $my_user from $1$lid: running sudo $s --add $1 $my_user (your password)"
     sudo "$s" --add "$1" "$my_user" >&2; rc=$?
   elif sudo -n true 2>/dev/null; then sudo -n "$s" --add "$1" "$my_user" >/dev/null 2>&1; rc=$?
   else
-    admin_dialog "agent-bridge pair: let ${peer:-the other machine} in over SSH, as $my_user, from $1 only (key only, no forwarding). Type your password only if you started this pairing." \
+    admin_dialog "agent-bridge pair: let ${peer:-the other machine} in over SSH, as $my_user, from $1 only (key only, no forwarding)$lid. Type your password only if you started this pairing." \
       /bin/bash "$s" --add "$1" "$my_user" 2>/dev/null; rc=$?
   fi
   case $rc in
@@ -968,7 +982,7 @@ pair_run() {
     case "$peer-" in "$n-"*) fail "'$peer' starts with '$n-', a peer already here: job folders could collide" ;; esac
     case "$n-" in "$peer-"*) fail "'$n', a peer already here, starts with '$peer-': job folders could collide" ;; esac
   done
-  if [ -n "$UI" ]; then ui_step 1 done "Looking for machines on the LAN"; ui_step 2 done "Found $peer"; else echo "Found $peer."; fi
+  if [ -n "$UI" ]; then ui_step 1 "done" "Looking for machines on the LAN"; ui_step 2 "done" "Found $peer"; else echo "Found $peer."; fi
   st found "peer=$peer"
 
   # 2. This side's key for that peer, and the commitment
@@ -1080,7 +1094,7 @@ pair_run() {
   fi
   local ok=""
   if [ -n "$fleet_ok" ]; then
-    if [ -n "$UI" ]; then ui_step 3 done "Both machines hold fleet $fl's key: no code needed."; else echo "Both machines hold fleet $fl's key: no code needed."; fi
+    if [ -n "$UI" ]; then ui_step 3 "done" "Both machines hold fleet $fl's key: no code needed."; else echo "Both machines hold fleet $fl's key: no code needed."; fi
     flog "pair $peer ($p_os, $p_user@$p_host, $p_ip): fleet key verified, letting it in from $from"
   elif is_tty && [ -z "${PAIR_BG:-}" ]; then
     printf '%sDoes %s show the same code? [y/N] ' "$(ui_ind)" "$peer" > /dev/tty
@@ -1092,7 +1106,7 @@ pair_run() {
       printf '%sLet %s in from %s only (Enter), or from all of %s, its network, if it moves between addresses there (w)? ' "$(ui_ind)" "$peer" "$from" "$net" > /dev/tty
       read -r ans < /dev/tty; [ "$ans" != w ] || { from="$net"; ui_line detail "Letting $peer in from $from."; }
     fi
-    [ -z "$UI" ] || { echo; ui_step 3 done "The code matches"; }
+    [ -z "$UI" ] || { echo; ui_step 3 "done" "The code matches"; }
   else
     echo "Waiting for the owner: agent-bridge pair --confirm (the owner types the code $peer shows)"
     while :; do
@@ -1146,7 +1160,7 @@ pair_run() {
     (( $(date +%s) < wait_until )) || { st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=unknown: $peer didn't confirm in time (agent-bridge $peer ping shows whether it did; else run pair again on both)"; ui_line warn "$peer didn't confirm in time."; return 0; }
     sleep 1
   done
-  [ -z "$UI" ] || ui_step 4 done "Applied here, and $peer confirmed there"
+  [ -z "$UI" ] || ui_step 4 "done" "Applied here, and $peer confirmed there"
   af="$(ds_get "$ok_line" af)"
   if [ "$p_hk" != - ] && [ -n "$af" ] && [ "$af" != - ] && valid_list valid_cidr "$af"; then cfg_set_peer "$peer" "$p_os" "$p_host" "$p_ip" "$( [ "$hk" != - ] && echo "bridge-$self")" "$af"; fi
   if [ "$p_hk" = - ]; then st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=$peer connects to this machine; this machine doesn't connect to it (it paired with --no-accept)"; ui_line ok "Paired: $peer can now reach $self."; return 0; fi

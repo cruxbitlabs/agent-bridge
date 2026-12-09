@@ -16,7 +16,9 @@
 #   addresses keep the server's own settings; if the server already limits logins with AllowUsers, <user>@<source> is
 #   added to it. Checked with `sshd -t` (the old drop-in comes back if sshd rejects it), then sshd is reloaded;
 # - with a public key: writes it to ~<user>/.ssh/authorized_keys as from="<sources>",restrict <key>, replacing any
-#   earlier line for the same key (a symlinked ~/.ssh or authorized_keys is refused).
+#   earlier line for the same key (a symlinked ~/.ssh or authorized_keys is refused);
+# - a polkit rule that lets <user>'s jobs hold off idle sleep, sleep and (on AC power) the lid switch while they run,
+#   and nothing else (/etc/polkit-1/rules.d/49-agent-bridge.rules, or a .pkla file for polkit 0.105).
 # It needs an sshd that reads sshd_config.d (Debian 11+, Ubuntu 20.04+, Fedora, Arch): it stops otherwise. It doesn't
 # install the server (apt install openssh-server, or your distribution's package) or open a firewall port.
 # To undo: delete the drop-in and reload sshd. Safe to run again. Exit 3: all of the above is in place, but nothing
@@ -98,6 +100,43 @@ if [[ -n $pubkey ]]; then
   { [[ ! -f $ak ]] || grep -vF "$body" "$ak" || true; echo "from=\"$ips\",restrict $pubkey"; } > "$t"
   chown "$user" "$t"; chmod 600 "$t"; mv -f "$t" "$ak"
   echo "Key: allowed from $ips in $ak"
+fi
+
+# Sleep and the lid: a job's processes may hold off idle sleep, sleep and (on AC power) the lid switch while the job
+# runs (systemd-inhibit; lib/job/runner.sh and lib/peer/posix.sh, ab_lid_hold). polkit refuses some of those locks to
+# an SSH session by default: this rule grants <user> those three, and nothing else. polkit 0.106+ reads JavaScript
+# rules; 0.105 (older Ubuntu and Debian) reads .pkla files. Without polkit, nothing is written.
+lid_ids="org.freedesktop.login1.inhibit-block-idle org.freedesktop.login1.inhibit-block-sleep org.freedesktop.login1.inhibit-handle-lid-switch"
+if [[ $user =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+  if [[ -d /etc/polkit-1/rules.d ]]; then
+    rule=/etc/polkit-1/rules.d/49-agent-bridge.rules users=" "
+    if [[ -f $rule ]]; then for u in $(sed -n 's|^// agent-bridge-users:||p' "$rule"); do users+="$u "; done; fi
+    [[ $users == *" $user "* ]] || users+="$user "
+    t="$(mktemp /etc/polkit-1/rules.d/.agent-bridge.XXXXXX)"
+    { echo "// agent-bridge: jobs these users run may hold off idle sleep, sleep and the lid switch while they run."
+      echo "// Written by setup/enable-ssh-linux.sh; delete it to undo."
+      echo "// agent-bridge-users:$users"
+      echo "polkit.addRule(function (action, subject) {"
+      echo "  var ids = [$(printf '"%s", ' $lid_ids | sed 's/, $//')];"
+      echo "  var users = [$(printf '"%s", ' $users | sed 's/, $//')];"
+      echo "  if (ids.indexOf(action.id) >= 0 && users.indexOf(subject.user) >= 0) return polkit.Result.YES;"
+      echo "});"; } > "$t"
+    chmod 644 "$t"; mv -f "$t" "$rule"
+    echo "Sleep and the lid: jobs may hold them off while they run ($rule)"
+  elif [[ -d /etc/polkit-1/localauthority ]]; then
+    rule=/etc/polkit-1/localauthority/50-local.d/49-agent-bridge.pkla users=""
+    mkdir -p "${rule%/*}"
+    if [[ -f $rule ]]; then users="$(sed -n 's|^Identity=||p' "$rule" | tr ';' '\n' | sed -n 's|^unix-user:||p' | paste -sd' ' -)"; fi
+    [[ " $users " == *" $user "* ]] || users="${users:+$users }$user"
+    { echo "# agent-bridge: jobs these users run may hold off idle sleep, sleep and the lid switch while they run."
+      echo "# Written by setup/enable-ssh-linux.sh; delete it to undo."
+      echo "[agent-bridge jobs]"
+      echo "Identity=$(printf 'unix-user:%s;' $users | sed 's/;$//')"
+      echo "Action=$(printf '%s;' $lid_ids | sed 's/;$//')"
+      echo "ResultAny=yes"; echo "ResultInactive=yes"; echo "ResultActive=yes"; } > "$rule.tmp"
+    chmod 644 "$rule.tmp"; mv -f "$rule.tmp" "$rule"
+    echo "Sleep and the lid: jobs may hold them off while they run ($rule)"
+  fi
 fi
 
 if command -v systemctl >/dev/null 2>&1; then

@@ -23,6 +23,9 @@ fi
 
 tag="[$job_peer job $job_name]"
 log() { printf '%s\n' "$*" >> "$jd/log.txt"; }
+# The lid (lib/peer/posix.sh, ab_lid_hold): may close while this job runs on AC power. Held by a process of its own,
+# outside this one's tree (the subshell exits at once), so a stop can't skip the release.
+if [ -s "$jd/lid.sh" ]; then . "$jd/lid.sh"; ( ab_lid_hold $$ "$jd" "$tag" < /dev/null > /dev/null 2>&1 & ); fi
 json_str() { # a JSON string literal of $1
   printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' | awk 'BEGIN { ORS = ""; printf "\"" }
     { n = split($0, p, /\\/); s = p[1]; for (i = 2; i <= n; i++) s = s "\\\\" p[i]; $0 = s; gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r"); if (NR > 1) printf "\\n"; printf "%s", $0 }
@@ -69,7 +72,14 @@ sample() {
   printf '%s %s %s\n' "$(date +%s)" "${cpu:-0}" "${ram:-0}" >> "$jd/metrics.tsv"
 }
 : > "$jd/metrics.tsv"
-( while :; do sample; sleep 5; done ) </dev/null >/dev/null 2>&1 &
+# A gap of more than a minute between two samples is the machine asleep (a closed lid, or put to sleep): said in the
+# log as it wakes, and each step's slept_s (step_metrics) counts it
+( last=$(date +%s)
+  while :; do
+    sample; sleep 5; now=$(date +%s)
+    (( now - last > 65 )) && log "$tag this machine slept for about $(( (now - last + 30) / 60 )) min (its lid closed, or it was put to sleep); the job went on when it woke"
+    last=$now
+  done ) </dev/null >/dev/null 2>&1 &
 sampler=$!
 slot=""; sdir="${TMPDIR:-/tmp}/agent-bridge-slots-$(id -u)"
 trap 'kill $sampler 2>/dev/null; [ -z "$slot" ] || rm -rf "${sdir:?}/$slot"' EXIT
@@ -90,10 +100,13 @@ if [[ ${job_max:-} =~ ^[1-9][0-9]*$ ]]; then
   done
   [ ! -e "$jd/queued" ] || { rm -f "$jd/queued"; log "$tag got a slot ($slot of $job_max)"; }
 fi
-step_metrics() { # <step> <start epoch>: one "metrics" line for result.txt
+step_metrics() { # <step> <start epoch>: one "metrics" line for result.txt (slept_s: time asleep, gaps in the samples)
   local now; now=$(date +%s); sample
-  awk -v a="$2" -v b="$now" -v s="$1" '$1 >= a && $1 <= b { if ($2 > p) p = $2; if (m == "" || $3 < m) m = $3 }
-    END { printf "metrics %s: duration_s=%d peak_cpu=%d min_ram_free_gb=%s\n", s, b - a, p, (m == "" ? "-" : m) }' "$jd/metrics.tsv"
+  awk -v a="$2" -v b="$now" -v s="$1" '$1 >= a && $1 <= b { if ($2 > p) p = $2; if (m == "" || $3 < m) m = $3; if (t != "" && $1 - t > 65) z += $1 - t - 5; t = $1 }
+    END { printf "metrics %s: duration_s=%d peak_cpu=%d min_ram_free_gb=%s%s\n", s, b - a, p, (m == "" ? "-" : m), (z > 0 ? " slept_s=" z : "") }' "$jd/metrics.tsv"
+}
+slept_note() { # <metrics line>: " (this machine slept N min during it)", or nothing
+  printf '%s\n' "$1" | awk '{ for (i = 3; i <= NF; i++) if ($i ~ /^slept_s=/) { sub("slept_s=", "", $i); printf " (this machine slept %d min during it)", ($i + 30) / 60 } }'
 }
 # "started" once it holds a slot (a queued job is not running yet)
 [ -z "${job_task:-}" ] || { tid="$(new_id)"; stamp; post "$tid" task "$job_peer job $job_name: started" "Job $job_name started on $job_peer ($nsteps step(s))." '{"event": "started", "pct": 0}' 0; push "$tid" & }
@@ -115,10 +128,11 @@ while IFS= read -r s; do
   code=${PIPESTATUS[0]}
   [ -e "$jd/stopped" ] && exit 143
   echo "$code" > "$jd/steps/$s.exit"
-  line="step $s: exit $code$(awk -f "$jd/summary.awk" "$jd/steps/$s.log")"
+  mline="$(step_metrics "$s" "$sstart")"
+  line="step $s: exit $code$(awk -f "$jd/summary.awk" "$jd/steps/$s.log")$(slept_note "$mline")"
   echo "$line" >> "$jd/result.txt"; log "$tag $line"
   je step "$s" "${line#step "$s": }" exit "$code" dur_s "$(( $(date +%s) - sstart ))"
-  step_metrics "$s" "$sstart" >> "$jd/result.txt"
+  echo "$mline" >> "$jd/result.txt"
   if [ "$code" -ne 0 ] && [ "$first" -eq 0 ]; then first=$code; fi
   si=$(( si + 1 ))
   if [ -n "${job_task:-}" ] && (( si < nsteps )); then

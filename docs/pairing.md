@@ -128,6 +128,9 @@ something:
 
 It runs the plugin's own setup script (`setup/enable-ssh-<os>.sh --add`, `enable-ssh-windows.ps1 -Add`) for the
 other machine's addresses and your user, only after the code was confirmed, and it never asks for anything wider.
+On a macOS laptop the same step adds a sudo rule for `pmset -a disablesleep 1` and `0` only, and on Linux a polkit
+rule for the sleep and lid locks only, so a job on AC power keeps the machine running with the lid closed
+([jobs](jobs.md)). A laptop paired before those rules existed gets them, with this same prompt, when it pairs again.
 Before the code, the only request ever made is on a machine without SSH host keys (`ssh-keygen -A`, which turns
 nothing on and opens nothing). Cancel it, and pairing still writes the rest; the result says
 `sshd: NOT updated. The owner runs, on this machine: ...` with the command to run yourself later. On a server that

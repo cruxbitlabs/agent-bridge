@@ -26,7 +26,25 @@ try {
     Add-Type -Namespace AgentBridge -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'
     [void][AgentBridge.Power]::SetThreadExecutionState([uint32]2147483649)   # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
 } catch { }
+# The lid (lib/peer/windows.ps1, Sync-AbLid): may close while this job runs on AC power. Checked again as it runs.
+$lidHold = $null
+function Sync-Lid { if ($lidHold) { try { [void](Sync-AbLid) } catch { } } }
+if ((Test-Path -LiteralPath "$jd/lid.ps1") -and $IsWindows) {
+    try {
+        . "$jd/lid.ps1"
+        if (Test-AbLid) {
+            $ld = Get-AbLidDir; [void](New-Item -ItemType Directory -Force $ld)
+            $lidHold = Join-Path $ld "hold-$PID"
+            [IO.File]::WriteAllText($lidHold, "$PID $((Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture))")
+            [void](Sync-AbLid)
+            $ls = Get-AbLidScheme
+            if ($ls -and (Get-AbLidAc $ls) -eq 0) { $lidMsg = "the lid may close: this machine keeps running the job while it's on AC power (on battery, closing the lid sleeps it)" }
+            else { $lidMsg = "closing the lid sleeps this machine, even during a job (its power plan couldn't be changed)" }
+        }
+    } catch { }
+}
 function Add-Log([string]$s) { $o = [IO.FileStream]::new($log, 'Append', 'Write', 'ReadWrite'); try { $b = [Text.Encoding]::UTF8.GetBytes("$s`n"); $o.Write($b, 0, $b.Length) } finally { $o.Dispose() } }
+if ($lidMsg) { Add-Log "$tag $lidMsg" }
 function Copy-New([string]$From, [long]$Pos) {
     if (-not (Test-Path -LiteralPath $From)) { return $Pos }
     $in = [IO.FileStream]::new($From, 'Open', 'Read', 'ReadWrite, Delete')
@@ -78,10 +96,10 @@ function Add-Sample {
         [IO.File]::AppendAllText($metrics, "$([DateTimeOffset]::Now.ToUnixTimeSeconds()) $c $r`n")
     } catch { }
 }
-function Get-StepMetrics([string]$Step, [long]$From) {
+function Get-StepMetrics([string]$Step, [long]$From, [long]$Slept = 0) { # (slept_s: time asleep during the step)
     Add-Sample; $now = [DateTimeOffset]::Now.ToUnixTimeSeconds(); $peak = 0; $min = $null
     foreach ($l in [IO.File]::ReadAllLines($metrics)) { $f = $l -split ' '; if ($f.Count -lt 3 -or [long]$f[0] -lt $From -or [long]$f[0] -gt $now) { continue }; if ([int]$f[1] -gt $peak) { $peak = [int]$f[1] }; if ($null -eq $min -or [double]$f[2] -lt $min) { $min = [double]$f[2] } }
-    "metrics ${Step}: duration_s=$($now - $From) peak_cpu=$peak min_ram_free_gb=$(if ($null -eq $min) { '-' } else { $min.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) })"
+    "metrics ${Step}: duration_s=$($now - $From) peak_cpu=$peak min_ram_free_gb=$(if ($null -eq $min) { '-' } else { $min.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) })$(if ($Slept -gt 0) { " slept_s=$Slept" })"
 }
 # The peer's cap on parallel jobs (max_jobs), shared by every project and machine sending jobs here: hold a slot (a lock
 # file opened exclusively, released by Windows when this process ends) before the first step, or wait as "queued"
@@ -118,16 +136,23 @@ foreach ($s in @($job.steps)) {
     $sstart = [DateTimeOffset]::Now.ToUnixTimeSeconds(); Add-Sample; $lastSample = Get-Date
     Set-JobState 'running' @{ step = $s; steps = $nsteps; started = $t0 }
     $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
-    $pos = 0L
-    while (-not $p.WaitForExit(500)) { $pos = Copy-New $slog $pos; if (((Get-Date) - $lastSample).TotalSeconds -ge 5) { Add-Sample; $lastSample = Get-Date } }
+    $pos = 0L; $slept = 0L; $tick = Get-Date; $lastLid = Get-Date
+    while (-not $p.WaitForExit(500)) {
+        $pos = Copy-New $slog $pos
+        # A gap of more than a minute in this half-second loop is the machine asleep (a closed lid, or put to sleep)
+        $gap = ((Get-Date) - $tick).TotalSeconds; $tick = Get-Date
+        if ($gap -gt 65) { $slept += [long]$gap; Add-Log "$tag this machine slept for about $([int][Math]::Round($gap / 60)) min (its lid closed, or it was put to sleep); the job went on when it woke" }
+        if (((Get-Date) - $lastSample).TotalSeconds -ge 5) { Add-Sample; $lastSample = Get-Date }
+        if (((Get-Date) - $lastLid).TotalSeconds -ge 30) { Sync-Lid; $lastLid = Get-Date }
+    }
     $p.WaitForExit(); $pos = Copy-New $slog $pos
     if (Test-Path -LiteralPath "$jd/stopped") { exit 143 }
     $code = $p.ExitCode
     [IO.File]::WriteAllText("$jd\steps\$s.exit", "$code")
-    $line = "step ${s}: exit $code$(Get-StepSummary $slog)"
+    $line = "step ${s}: exit $code$(Get-StepSummary $slog)$(if ($slept -ge 60) { " (this machine slept $([int][Math]::Round($slept / 60)) min during it)" })"
     $results += $line; Add-Log "$tag $line"
     Add-JobEvent 'step' $s ($line -replace "^step $([regex]::Escape($s)): ", '') @{ exit = $code; dur_s = ([DateTimeOffset]::Now.ToUnixTimeSeconds() - $sstart) }
-    $results += Get-StepMetrics $s $sstart
+    $results += Get-StepMetrics $s $sstart $slept
     if ($code -ne 0 -and $first -eq 0) { $first = $code }
     $si++
     # Progress waits in the outbox (the starting machine's watch or next exchange takes it): no push between steps
@@ -141,6 +166,7 @@ foreach ($p in $expect) {
 $min = ((Get-Date) - $started).TotalMinutes.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
 [IO.File]::WriteAllText("$jd/result.txt", ($results -join "`n") + "`n")
 Add-Log "$tag exit $first after $min min"
+if ($lidHold) { Remove-Item -LiteralPath $lidHold -Force -ErrorAction SilentlyContinue; Sync-Lid }   # (the lid sleeps the machine again, unless another job runs)
 [IO.File]::WriteAllText("$jd/exit", "$first")
 Set-JobState $(if ($first -eq 0) { 'done' } else { 'failed' }) @{ exit = $first; started = $t0 }
 Add-JobEvent 'end' $job.name "exit $first after $min min" @{ exit = $first; dur_s = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $t0) }

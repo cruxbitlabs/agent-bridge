@@ -122,7 +122,7 @@ ab_state() {
   [ -s "$jd/exit" ] && { echo "exit=$(cat "$jd/exit")"; return; }
   if [ -s "$jd/pid" ]; then
     p="$(cat "$jd/pid")"
-    ps -p "$p" -o command= 2>/dev/null | grep -q 'runner\.sh' && { echo running; return; }
+    grep -q 'runner\.sh' <<< "$(ps -p "$p" -o command= 2>/dev/null)" && { echo running; return; }
   fi
   [ -e "$jd/started" ] && echo died || echo none
 }
@@ -337,6 +337,84 @@ ab_op_cmd() { # <build|test> <folder>
   if [ "$o" = test ] && [ -f "$d/pyproject.toml" ]; then printf 'python3 -m pytest'; return 0; fi
   return 1
 }
+# Closing the lid while a job runs. The runner's own lock (caffeinate, systemd-inhibit) stops idle sleep, but a laptop's
+# lid sleeps it anyway. While a job runs and the machine is on AC power, the lid is held too:
+# - macOS: `pmset -a disablesleep 1`, through the one sudo rule pairing's setup adds (that command and its undo, and
+#   nothing else). The setting outlives the process, so it's counted: a hold file per running job, and "ours" while
+#   agent-bridge set it. Every holder checks again every 10 s, and status, doctor, stop and the next job undo a hold
+#   that no running job keeps (a crash, a stop, a power cut). A setting the owner made is left alone.
+# - Linux: a handle-lid-switch lock (systemd-inhibit), which polkit grants through the rule pairing's setup adds. It
+#   ends with its process, so nothing outlives the job.
+# On battery the lid sleeps the machine as usual: a closed laptop in a bag must not run hot on its battery.
+ab_lid_ac() { # 0 on AC power, or on a machine without a battery
+  if [ "$(uname -s)" = Darwin ]; then case "$(pmset -g batt 2>/dev/null)" in *"'Battery Power'"*) return 1 ;; esac; return 0; fi
+  local s seen=""
+  for s in /sys/class/power_supply/*; do
+    case "$(cat "$s/type" 2>/dev/null)" in Mains|USB*) seen=1; [ "$(cat "$s/online" 2>/dev/null)" = 1 ] && return 0 ;; esac
+  done
+  [ -z "$seen" ]
+}
+ab_lid_has() { # 0 on a machine with a lid (a laptop)
+  if [ "$(uname -s)" = Darwin ]; then case "$(pmset -g batt 2>/dev/null)" in *InternalBattery*) return 0 ;; *) return 1 ;; esac; fi
+  { ls -d /proc/acpi/button/lid/* || ls -d /sys/class/power_supply/BAT*; } > /dev/null 2>&1
+}
+ab_lid_dir() { printf '%s/.cache/agent-bridge/lid' "$HOME"; }
+ab_lid_mac_off() { pmset -g 2>/dev/null | awk '$1 == "SleepDisabled" { v = $2 } END { print v + 0 }'; }   # 1 while sleep is disabled
+ab_lid_mac_may() { sudo -n -l /usr/bin/pmset -a disablesleep 1 > /dev/null 2>&1; }   # the sudo rule is there
+ab_lid_linux_may() { command -v systemd-inhibit > /dev/null 2>&1 && systemd-inhibit --what=handle-lid-switch --who=agent-bridge --why=check --mode=block true > /dev/null 2>&1; }
+ab_lid_sync() { # macOS: holds or releases `pmset disablesleep` for the jobs running now; prints "held" or "released"
+  [ "$(uname -s)" = Darwin ] || return 0
+  local d f p want=0 cur; d="$(ab_lid_dir)"
+  [ -d "$d" ] || return 0
+  for f in "$d"/hold-*; do   # (a hold whose runner is gone, or whose pid now belongs to something else, is dropped)
+    [ -e "$f" ] || continue; p="${f##*/hold-}"
+    case "$(ps -p "$p" -o command= 2>/dev/null)" in *runner.sh*) want=1 ;; *) rm -f "$f" ;; esac
+  done
+  ab_lid_ac || want=0
+  cur="$(ab_lid_mac_off)"
+  if [ "$want" = 1 ]; then
+    [ "$cur" = 1 ] && return 0   # (held already: by a job, or by the owner)
+    sudo -n /usr/bin/pmset -a disablesleep 1 > /dev/null 2>&1 || return 1
+    : > "$d/ours"; echo held
+  elif [ -e "$d/ours" ]; then
+    [ "$cur" = 0 ] || sudo -n /usr/bin/pmset -a disablesleep 0 > /dev/null 2>&1 || return 1
+    rm -f "$d/ours"; echo released
+  fi
+}
+ab_lid_hold() { # <runner pid> <job dir> <log tag>: holds the lid while that runner lives. Started detached (its parent
+  # exits at once), so a stop that ends the job's processes doesn't end it: it sees the runner gone and lets go.
+  local r=$1 jd=$2 tag=$3 d="" ih="" st="" now mac="" may=""
+  lid_log() { printf '%s %s\n' "$tag" "$1" >> "$jd/log.txt"; }
+  ab_lid_has || return 0
+  if [ "$(uname -s)" = Darwin ]; then mac=1; ab_lid_mac_may && may=1
+  elif ! command -v systemd-inhibit > /dev/null 2>&1; then lid_log "closing the lid sleeps this machine, even during a job (no systemd here to hold it)"; return 0
+  else ab_lid_linux_may && may=1; fi
+  if [ -z "$may" ]; then
+    lid_log "closing the lid sleeps this machine, even during a job: pairing it again lets a job keep it running with the lid closed (on AC power)"
+    return 0
+  fi
+  if [ -n "$mac" ]; then d="$(ab_lid_dir)"; mkdir -p "$d" && echo "$jd" > "$d/hold-$r" || return 0; fi
+  while kill -0 "$r" 2>/dev/null; do
+    if ab_lid_ac; then now=ac; else now=battery; fi
+    if [ -n "$mac" ]; then ab_lid_sync > /dev/null
+    elif [ "$now" = ac ]; then
+      if [ -z "$ih" ] || ! kill -0 "$ih" 2>/dev/null; then
+        systemd-inhibit --what=handle-lid-switch --who=agent-bridge --why="agent-bridge job: the lid may close" --mode=block \
+          sh -c "while kill -0 $r 2>/dev/null; do sleep 5; done" < /dev/null > /dev/null 2>&1 &
+        ih=$!
+      fi
+    elif [ -n "$ih" ]; then kill "$ih" 2>/dev/null; ih=""; fi
+    if [ "$now" != "$st" ]; then
+      if [ "$now" = ac ]; then lid_log "the lid may close: this machine keeps running the job while it's on AC power"
+      else lid_log "on battery: closing the lid sleeps this machine (the job pauses until it wakes)"; fi
+      st=$now
+    fi
+    sleep 10
+  done
+  if [ -n "$mac" ]; then rm -f "$d/hold-$r"; ab_lid_sync > /dev/null; fi
+  [ -z "$ih" ] || kill "$ih" 2>/dev/null
+  return 0
+}
 op_job_start() {
   local wt jd s tp
   need_repo
@@ -371,6 +449,9 @@ op_job_start() {
   } > "$jd/job.env"
   # The runner writes the job's progress into this machine's activity journal with the same functions
   declare -f abj_dir abj_str abj_redact abj_short abj_today abj_add abj_job > "$jd/journal.sh" 2>/dev/null || : > "$jd/journal.sh"
+  # ...and holds the lid with these (a hold some earlier job left behind is undone first)
+  declare -f ab_lid_ac ab_lid_has ab_lid_dir ab_lid_mac_off ab_lid_mac_may ab_lid_linux_may ab_lid_sync ab_lid_hold > "$jd/lid.sh" 2>/dev/null || : > "$jd/lid.sh"
+  ab_lid_sync > /dev/null 2>&1 || true
   {
     printf 'export AGENT_BRIDGE_JOB=%q AGENT_BRIDGE_BUILD_DIR=%q\n' "bridge-$pfx-$name" "$(bd_of "$name")"
     [ "${AB_CARGO_TARGET:-1}" = 1 ] && printf 'export CARGO_TARGET_DIR=%q\n' "$(bd_of "$name")"
@@ -457,6 +538,16 @@ op_doctor() {
     [ "$(loginctl show-user "$USER" -p Linger 2>/dev/null)" = Linger=yes ] \
       || say warn "systemd may stop background jobs when the SSH session ends; 'loginctl enable-linger $USER' keeps them (owner's OK first)"
   fi
+  [ ! -e "$(ab_lid_dir)/ours" ] || ab_lid_sync > /dev/null 2>&1 || true   # (a lid hold no running job keeps is undone)
+  if ab_lid_has; then
+    if { [ "$os" = Darwin ] && ab_lid_mac_may; } || { [ "$os" != Darwin ] && ab_lid_linux_may; }; then
+      say ok "the lid may close during a job: $AB_PEER keeps running it on AC power (on battery, closing the lid sleeps it)"
+    elif [ "$os" != Darwin ] && ! command -v systemd-inhibit > /dev/null 2>&1; then
+      say warn "closing $AB_PEER's lid sleeps it, even during a job (no systemd there to hold it)"
+    else
+      say warn "closing $AB_PEER's lid sleeps it, even during a job: pairing it again lets a job keep it running with the lid closed (on AC power)"
+    fi
+  fi
   local n=0 f d names=""
   if [ -n "${AB_REPO:-}" ]; then
     for f in "$mail"/outbox/*/*.json; do n=$((n + 1)); done
@@ -469,7 +560,10 @@ op_doctor() {
   echo "EPOCH=$(date +%s)"; echo "AB_VER=$(ab_installed_version)"
 }
 
-op_status() { need_repo; ab_machine_line; local n; for n in $(ab_job_names); do ab_job_line "$n"; done; ab_who_lines; }
+op_status() {
+  need_repo; ab_machine_line; local n; for n in $(ab_job_names); do ab_job_line "$n"; done; ab_who_lines
+  [ ! -e "$(ab_lid_dir)/ours" ] || ab_lid_sync > /dev/null 2>&1 || true   # (a lid hold no running job keeps is undone)
+}
 
 # The job worktree as it is now, so the client can refuse to overwrite commits it hasn't fetched
 ab_wt_report() {
@@ -629,6 +723,7 @@ op_stop() {
   pids="$(tree "$(cat "$jd/pid")")"
   # shellcheck disable=SC2086
   kill -TERM $pids 2>/dev/null; sleep 2; kill -KILL $pids 2>/dev/null
+  ab_lid_sync > /dev/null 2>&1 || true   # (the job's lid hold goes with it)
   echo 143 > "$jd/exit"
   echo "[$AB_PEER job $name] stopped by agent-bridge stop at $(date '+%Y-%m-%d %H:%M:%S')" >> "$jd/log.txt"
   if declare -F abj_job >/dev/null; then abj_job "$pfx" "${repo##*/}" "$name" stopped exit 143; fi
@@ -986,7 +1081,7 @@ $(ab_unb64 "$AB_SYNC")
 EOF
     printf '%s\n' "$mine" | while read -r k ids; do
       [ -n "$k" ] || continue
-      ab_unb64 "$AB_SYNC" | grep -q "^$k " || echo "HAVE $k $ids"
+      grep -q "^$k " < <(ab_unb64 "$AB_SYNC") || echo "HAVE $k $ids"
     done
   fi
   # (what the asker lacks: each with its author's event signature, or not at all)

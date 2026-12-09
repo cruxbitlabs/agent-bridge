@@ -1620,10 +1620,10 @@ LINK_DOWN=""
 link_changes() { # <file of "<peer>: <reason>" lines>
   local l n now=""
   while IFS= read -r l; do [ -n "$l" ] || continue; n="${l%%:*}"; now+="$n"$'\n'
-    printf '%s' "$LINK_DOWN" | grep -qxF "$n" || echo "link down: $l"
+    grep -qxF "$n" <<< "$LINK_DOWN" || echo "link down: $l"
   done < "$1"
   while IFS= read -r n; do [ -n "$n" ] || continue
-    printf '%s' "$now" | grep -qxF "$n" || echo "link up: $n"
+    grep -qxF "$n" <<< "$now" || echo "link up: $n"
   done <<< "$LINK_DOWN"
   LINK_DOWN="$now"
 }
@@ -2009,7 +2009,7 @@ history_from_msg() { # <message file>
   [[ $p =~ ^[a-z0-9][a-z0-9-]{0,23}$ && $j =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || return 0   # names from a message, never a path
   [ ! -f "$history_file" ] || ! grep -qF "\"id\":\"$id\"" "$history_file" || return 0   # counted already
   k="$(cat "$(job_key_file "$p" "$j")" 2>/dev/null)" || return 0
-  read -r d pk <<< "$("$jq" -r .body "$1" 2>/dev/null | awk '/^metrics / { for (i = 1; i <= NF; i++) { if ($i ~ /^duration_s=/) { sub("duration_s=", "", $i); d += $i } if ($i ~ /^peak_cpu=/) { sub("peak_cpu=", "", $i); if ($i + 0 > p) p = $i + 0 } } } END { print d + 0, p + 0 }')"
+  read -r d pk <<< "$("$jq" -r .body "$1" 2>/dev/null | awk '/^metrics / { for (i = 1; i <= NF; i++) { if ($i ~ /^duration_s=/) { sub("duration_s=", "", $i); d += $i } if ($i ~ /^peak_cpu=/) { sub("peak_cpu=", "", $i); if ($i + 0 > p) p = $i + 0 } if ($i ~ /^slept_s=/) { sub("slept_s=", "", $i); d -= $i } } } END { print d + 0, p + 0 }')"
   history_add "$id" "$p" "$k" "$d" "$e" "$pk"
 }
 # Tasks that wait for others (task new --after): the creation stays in waiting/<peer>/ until every task it waits on
@@ -2607,7 +2607,7 @@ case "$cmd" in
           "") warn "key exchange: ssh didn't say which one it used" ;;
           *) warn "key exchange: $LINK_KEX (classical, not post-quantum: here $LINK_CLIENT, on $peer ${LINK_SERVER:-unknown}; OpenSSH 9.0 or later on both sides has a post-quantum one, except Windows' built-in 9.5)" ;;
         esac
-        if printf '%s\n' "${SSH_OPTS[@]}" | grep -q '^ControlMaster=auto$'; then
+        if grep -q '^ControlMaster=auto$' < <(printf '%s\n' "${SSH_OPTS[@]}"); then
           if ssh "${SSH_OPTS[@]}" ${CONN[@]+"${CONN[@]}"} -O check -- "$p_ssh" > /dev/null 2>&1; then ok "connection sharing: on, and open (calls reuse one login)"
           else ok "connection sharing: on (the next call opens it, and it stays a minute)"; fi
         else warn "connection sharing: off ($( [ "${AGENT_BRIDGE_MUX:-}" = off ] && echo 'AGENT_BRIDGE_MUX=off' || echo "the cache folder's path is too long for its socket")): every call logs in again"; fi

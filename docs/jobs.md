@@ -94,9 +94,22 @@ two while a session's `watch` runs: it holds a long poll there; otherwise at you
 monitor shows it in your session. Nothing comes back from the peer by itself: it needs no key into this machine.
 
 A job runs detached from the SSH session, so a dropped link never kills it, and it keeps the peer awake while it
-runs: macOS (`caffeinate`), Windows (`SetThreadExecutionState`), and Linux with systemd (`systemd-inhibit`, where the
-system grants a sleep lock to a session that isn't at the screen; if it doesn't, turn suspend off there). On Windows it runs in PowerShell 7.4+; on macOS and
-Linux in the peer's login shell (bash or zsh; `shell` in the peer config chooses).
+runs: macOS (`caffeinate`), Windows (`SetThreadExecutionState`), and Linux with systemd (`systemd-inhibit`). On Windows
+it runs in PowerShell 7.4+; on macOS and Linux in the peer's login shell (bash or zsh; `shell` in the peer config
+chooses).
+
+**The lid.** A laptop peer on AC power keeps running a job with its lid closed: Windows sets the lid action on AC
+power to "Do nothing" while any job runs and puts the owner's back after the last one; macOS uses
+`pmset disablesleep`, and Linux a `handle-lid-switch` lock. Those two need a rule that pairing's admin step adds (a
+sudo rule for that one `pmset` command and its undo; a polkit rule for the sleep and lid locks), so a laptop paired
+before the rule existed gets it when it pairs again; until then the job's log and `doctor` say the lid sleeps it. On battery,
+closing the lid sleeps the machine as usual: a closed laptop in a bag mustn't run hot on its battery. A hold that
+outlives its job (a crash, a stop, a power cut) is undone by the peer's next `status`, `doctor`, `stop` or job.
+
+**When the peer sleeps anyway** (on battery, or put to sleep by hand), the job pauses and goes on when it wakes. The
+job's log says so (`this machine slept for about 42 min`), the step's result line ends with
+`(this machine slept 42 min during it)`, and its metrics line gets `slept_s=`. A step that was using the network at
+that moment may fail. Nothing wakes a sleeping peer: Wake-on-LAN isn't part of agent-bridge.
 
 `--expect <path>` names an output the job must produce: it's deleted before the first step, and the job exits 65 if
 it isn't there at the end (when a step failed, that step's code comes first), so a run that fails early can never leave an old report that looks new. A plain relative

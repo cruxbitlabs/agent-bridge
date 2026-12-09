@@ -69,7 +69,8 @@ right now, and why the others don't.
 ## The link
 
 - **"doesn't answer" / timed out.** The peer is asleep or off, off the LAN, or its firewall drops your address. A
-  running job keeps the peer awake; between jobs it may sleep (`doctor` shows the peer's sleep settings). Wake it;
+  running job keeps the peer awake (on AC power, with its lid closed too); between jobs it may sleep (`doctor` shows
+  the peer's sleep settings). A job the peer slept through says so in its log and step results. Wake it;
   Wake-on-LAN isn't part of agent-bridge.
 - **Your address is outside what the peer accepts: it fails closed.** `Permission denied (publickey)` (the key's
   `from=`) or a timeout (the Windows firewall); `doctor` says "this machine's addresses aren't the ones <peer>

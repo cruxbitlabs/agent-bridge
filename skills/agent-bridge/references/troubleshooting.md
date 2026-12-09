@@ -13,7 +13,9 @@ Part of the agent-bridge skill ([../SKILL.md](../SKILL.md)); its Rules apply thr
 - **`pair` doesn't find the other machine:** both must run it within 5 minutes on the same LAN, with mDNS allowed
   (on Windows the network must be Private). `discover` shows what this machine sees.
 - **"doesn't answer" / timeout:** the peer sleeps, is off, left the LAN, or its firewall drops this machine's address.
-  A running job keeps a macOS or Windows peer awake (not a Linux one), but between jobs it may sleep or hibernate (doctor warns). Ask the owner to wake
+  A running job keeps the peer awake (a laptop on AC power even with its lid closed; on battery the lid still sleeps
+  it), but between jobs it may sleep or hibernate (doctor warns). A step result ending `(this machine slept N min
+  during it)` means the peer slept mid-job: the job went on when it woke. Ask the owner to wake
   it; don't change its power settings.
 - **"Permission denied (publickey)":** this machine's address is outside the key's `from=` (and the firewall), which
   fail closed. The owner reruns the setup script on the peer with the new address, or a network if this machine moves

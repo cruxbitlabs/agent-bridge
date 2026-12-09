@@ -1836,8 +1836,15 @@ function Complete-Poll([string]$n, [int]$Interval) {
             foreach ($l in ($r.Out -split "`n")) { $l = $l.TrimEnd("`r"); if ($l -match '^([0-9]{1,2}) (.*)$' -and $map.ContainsKey($Matches[1])) { $k = $Matches[1]; if (-not $parts.ContainsKey($k)) { $parts[$k] = [Text.StringBuilder]::new() }; [void]$parts[$k].Append("$($Matches[2])`n"); if ($Matches[2].StartsWith('MSG ')) { $brought = $true } } }
             foreach ($k in $parts.Keys) { try { Write-Atomic (Join-Path $map[$k] ".held-$n-$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())-$PID-$k") $parts[$k].ToString() } catch { } }
             $down = ''; Set-ReachStamp $n   # (this machine reached it: D3's LINKS)
+            if ($s.Addr) { Save-PeerAddr }   # (a fallback address that worked is kept)
         }
-        else { $down = "${n}: $(if ($r.Reason) { $r.Reason -replace '^ssh [^ ]+ failed: ', '' } else { "the peer side failed (exit $($r.Code))" })" }
+        else {
+            $down = "${n}: $(if ($r.Reason) { $r.Reason -replace '^ssh [^ ]+ failed: ', '' } else { "the peer side failed (exit $($r.Code))" })"
+            # The link failed: the next round goes to the peer's next address (the last one that worked, one found on
+            # the LAN, its "addresses"), as an ordinary exchange would; after the last, its name again. (The bash
+            # client's peer_op does the same.)
+            if ($r.Code -eq 255) { $P.Tried = @(if ($s.Addr) { $s.Addr }); $s.Addr = if (Select-NextAddr -Quiet) { $P.CurAddr } else { '' } }
+        }
         try { [void](New-Item -ItemType Directory -Force $script:D1Root); Write-Atomic (Join-Path $script:D1Root "$n.down") $(if ($down) { "$down`n" } else { '' }) } catch { }
         # (at once again, but a moment later when it brought messages: their mailboxes' watches confirm them first)
         $s.Next = if ($r.Code -eq 0 -and $s.Wait -gt 0) { if ($brought) { (Get-Date).AddSeconds(2) } else { Get-Date } } else { $s.T0.AddSeconds($Interval) }
@@ -2229,7 +2236,7 @@ function Add-HistoryFromMsg($m) {
     $kf = Get-JobKeyFile $pn $j; if (-not (Test-Path -LiteralPath $kf)) { return }
     $d = 0; $pk = 0
     foreach ($l in ([string]$m.body -split "`n")) {
-        if ($l -match '^metrics ') { if ($l -match 'duration_s=(\d+)') { $d += [int]$Matches[1] }; if ($l -match 'peak_cpu=(\d+)' -and [int]$Matches[1] -gt $pk) { $pk = [int]$Matches[1] } }
+        if ($l -match '^metrics ') { if ($l -match 'duration_s=(\d+)') { $d += [int]$Matches[1] }; if ($l -match 'peak_cpu=(\d+)' -and [int]$Matches[1] -gt $pk) { $pk = [int]$Matches[1] }; if ($l -match 'slept_s=(\d+)') { $d -= [int]$Matches[1] } }
     }
     $e = if ($null -ne $m.refs.exit) { [int]$m.refs.exit } elseif ($null -ne $m.data.exit) { [int]$m.data.exit } else { 0 }
     Add-History ([string]$m.id) $pn ([IO.File]::ReadAllText($kf).Trim()) $d $e $pk

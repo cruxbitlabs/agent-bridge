@@ -128,10 +128,10 @@ if [ "$mode" = auto ]; then
   # Where Claude Code reads it, first that answers: a settings file's extraKnownMarketplaces entry, then the
   # /plugin toggle (known_marketplaces.json), then its default (on only for Anthropic's own marketplaces)
   v="" from=""
-  for f in "$HOME/.claude/settings.json"; do
-    [ -f "$f" ] || continue
-    x="$("$jq" -r --arg m "$mkt" '.extraKnownMarketplaces[$m].autoUpdate // empty' "$f" 2>/dev/null)"; [ -z "$x" ] || { v=$x; from="$f (extraKnownMarketplaces)"; break; }
-  done
+  f="$HOME/.claude/settings.json"
+  if [ -f "$f" ]; then
+    x="$("$jq" -r --arg m "$mkt" '.extraKnownMarketplaces[$m].autoUpdate // empty' "$f" 2>/dev/null)"; [ -z "$x" ] || { v=$x; from="$f (extraKnownMarketplaces)"; }
+  fi
   if [ -z "$v" ] && [ -f "$HOME/.claude/plugins/known_marketplaces.json" ]; then
     x="$("$jq" -r --arg m "$mkt" '.[$m].autoUpdate // empty' "$HOME/.claude/plugins/known_marketplaces.json" 2>/dev/null)"; [ -z "$x" ] || { v=$x; from="the /plugin toggle"; }
   fi
