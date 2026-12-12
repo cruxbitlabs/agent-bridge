@@ -14,7 +14,11 @@
 #
 # ab-link is found as AGENT_BRIDGE_AB_LINK, else on PATH (build it with cargo build --release in tools/ab-link).
 set -o pipefail
-die() { echo "agent-bridge: $*" >&2; exit 2; }
+die() {   # (in a terminal, as lib/ui/ui.sh draws it; piped, the plain line)
+  if [ -t 2 ] && [ "${TERM:-dumb}" != dumb ] && [ -r "${BASH_SOURCE[0]%/*}/../ui/ui.sh" ]; then { . "${BASH_SOURCE[0]%/*}/../ui/ui.sh"; ui_err "$*"; } >&2
+  else echo "agent-bridge: $*" >&2; fi
+  exit 2
+}
 jq="$(command -v jq)" || die "jq is needed"
 cfg="${AGENT_BRIDGE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-bridge/peers.json}"
 ablink="${AGENT_BRIDGE_AB_LINK:-$(command -v ab-link 2>/dev/null)}"

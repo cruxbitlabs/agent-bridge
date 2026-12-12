@@ -45,6 +45,19 @@ try {
             try { [void](& "$abRoot/lib/integrate/integrate.ps1" install-cli --auto *>&1) } catch { }
         }
     }
+    # Each machine keeps itself up to date: at every session's start, in the background (update.ps1 --self looks at most
+    # once a day, and leaves a git clone to its developer)
+    $abPlug = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    if ($ev -eq 'session-start' -and $env:AGENT_BRIDGE_CLI -ne 'off') {
+        try { $sp = @{ FilePath = (Get-Process -Id $PID).Path; ArgumentList = "-NoProfile -ExecutionPolicy Bypass -File `"$abPlug/lib/integrate/update.ps1`" --self" }; if ($IsWindows) { $sp.WindowStyle = 'Hidden' } else { $sp.RedirectStandardOutput = '/dev/null' }; [void](Start-Process @sp) } catch { }
+    }
+    if ($ev -eq 'mail') {   # a newer version that is out: the session can tell its owner
+        $abSt = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }
+        try {
+            $abNew = [IO.File]::ReadAllText((Join-Path $abSt 'update-available')).Trim(); $abNow = [string]([IO.File]::ReadAllText("$abPlug/.claude-plugin/plugin.json") | ConvertFrom-Json).version
+            if ($abNew -cmatch '^\d{1,4}(\.\d{1,4}){1,3}$' -and [version]$abNew -gt [version]$abNow) { "agent-bridge: version $abNew is out, and this machine runs $abNow. Mention it to the owner: agent-bridge update installs it (then /reload-plugins in open sessions)." }
+        } catch { }
+    }
     # UTF-8 whatever the console's code page (Windows reads stdin as the OEM one, which garbles prompts' text)
     $payload = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)).ReadToEnd()
     if ($payload.Length -gt 1MB) { exit 0 }

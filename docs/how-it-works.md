@@ -134,6 +134,7 @@ host name, addresses and public keys. Pairing itself is commit-then-reveal over 
 | `lib/activity/` | The activity journal and the hooks that feed it. |
 | `lib/msg/` | The one rule for what a message is, in jq and in PowerShell. |
 | `lib/integrate/` | `install-cli` and `integrate`. |
+| `lib/ui/` | How it looks in a terminal: colors, marks, frames, the welcome screen, the monitor, errors. |
 | `setup/` | The SSH server setup scripts (one per OS), run with administrator rights by pairing or by you. |
 | `skills/agent-bridge/` | The skill: how an agent uses agent-bridge, its rules, and references loaded when needed. |
 | `commands/` | The `/agent-bridge:*` slash commands, each a short guide for the agent. |

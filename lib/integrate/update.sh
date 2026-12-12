@@ -21,7 +21,13 @@
 # vouch for itself. Without it (a copy from before 0.9), update installs as before, and --self installs nothing.
 set -o pipefail
 here_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"; plugin="$(cd "$here_dir/../.." && pwd -P)"
-die() { echo "agent-bridge: $*" >&2; exit 2; }
+die() {   # (in a terminal, as lib/ui/ui.sh draws it; piped, the plain line)
+  if [ -t 2 ] && [ "${TERM:-dumb}" != dumb ] && [ -r "${plugin:-}/lib/ui/ui.sh" ]; then { . "$plugin/lib/ui/ui.sh"; ui_err "$*"; } >&2
+  else echo "agent-bridge: $*" >&2; fi
+  # (--self that couldn't: again in an hour, not tomorrow)
+  [ "${mode:-}" != self ] || [ -z "${stamp:-}" ] || echo $(( $(date +%s) - 82800 )) > "$stamp"
+  exit 2
+}
 mode=update
 while (( $# )); do case $1 in --check) mode=check ;; --auto) mode=auto ;; --self) mode=self ;; *) die "update [--check | --auto]" ;; esac; shift; done
 
@@ -39,14 +45,33 @@ verified_release() { # <git folder> <commit>
   done
   return 1
 }
+# The newest signed release among a folder's tags: its tag. A tag counts when its signature verifies and the version in
+# it is the one its name says (so an old release's tag under a new name is no release)
+newest_release() { # <git folder>
+  local t v
+  [ -s "$pinned" ] || return 2
+  while IFS= read -r t; do
+    v="${t#v}"; [[ $v =~ ^[0-9]{1,4}(\.[0-9]{1,4}){1,3}$ ]] || continue
+    git -C "$1" -c gpg.ssh.allowedSignersFile="$pinned" verify-tag "$t" > /dev/null 2>&1 || continue
+    [ "$(git -C "$1" show "$t:.claude-plugin/plugin.json" 2>/dev/null | sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' | head -1)" = "$v" ] || continue
+    echo "$t"; return 0
+  done < <(git -C "$1" tag -l 'v*' 2>/dev/null | sed 's/^v//' | sort -t. -k1,1nr -k2,2nr -k3,3nr -k4,4nr | sed 's/^/v/')
+  return 1
+}
+# What the owner is told (bin/agent-bridge in a terminal, the session hook in a session): "update-available" holds a
+# newer version than this copy's, "update-done" what an update by itself did: <old> <new>
+st="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge"
+tell_available() { if ver_lt "$mine" "$1"; then mkdir -p "$st" && echo "$1" > "$st/update-available"; else rm -f "$st/update-available"; fi; }
+tell_done() { rm -f "$st/update-available"; [ "$mode" != self ] || echo "$mine $1" > "$st/update-done"; }
 if [ "$mode" = self ]; then
   # (at most once a day, and never in the way: a quiet run whose output goes to the state folder's update.log)
-  st="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge"; mkdir -p "$st"
-  case "$plugin" in */agent-bridge/releases/[0-9]*) ;; *) [ ! -e "$plugin/.git" ] || exit 0 ;; esac
+  mkdir -p "$st"; stamp="$st/update-checked"
+  case "$plugin" in */agent-bridge/releases/[0-9]*) stamp="$st/update-checked-release" ;; *) [ ! -e "$plugin/.git" ] || exit 0 ;; esac
   case "$plugin" in */Cellar/agent-bridge/*) exit 0 ;; esac   # (Homebrew's: brew updates it)   # (a release install.sh put there updates itself; a developer's clone doesn't)
   [ -s "$pinned" ] || exit 0
-  if [ -f "$st/update-checked" ] && (( $(date +%s) - $(head -1 "$st/update-checked" 2>/dev/null || echo 0) < 86400 )); then exit 0; fi
-  date +%s > "$st/update-checked"
+  last="$(head -1 "$stamp" 2>/dev/null)"; [[ $last =~ ^[0-9]{1,12}$ ]] || last=0
+  (( $(date +%s) - 10#$last >= 86400 )) || exit 0
+  date +%s > "$stamp"
   exec >> "$st/update.log" 2>&1; echo "--- $(date '+%Y-%m-%d %H:%M:%S') update --self"
 fi
 # One-way trust, kept by itself: a key here that only served as a way back goes (lib/pair/trust.sh says which)
@@ -65,13 +90,17 @@ esac
 case "$plugin" in */agent-bridge/releases/[0-9]*)
   [ -f "$plugin/install/install.sh" ] || die "$plugin came from install.sh but has no install/install.sh: run the installer again"
   repo="$(git -C "$plugin" remote get-url origin 2>/dev/null || true)"
+  latest=""; case $mode in check|self) latest="$(git ls-remote --tags --refs "${repo:-https://github.com/cruxbitlabs/agent-bridge.git}" 'v*' 2>/dev/null | sed -n 's|.*refs/tags/v\([0-9][0-9.]*\)$|\1|p' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -1)"
+    [ -n "$latest" ] || die "couldn't read the releases (offline?)"; tell_available "$latest" ;; esac
   case $mode in
     auto) echo "agent-bridge $mine was installed by install.sh: it updates itself (agent-bridge update, and once a day by itself from a session's start)"; exit 0 ;;
     check)
-      latest="$(git ls-remote --tags --refs "${repo:-https://github.com/cruxbitlabs/agent-bridge.git}" 'v*' 2>/dev/null | sed -n 's|.*refs/tags/v\([0-9][0-9.]*\)$|\1|p' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -1)"
-      [ -n "$latest" ] || die "couldn't read the releases (offline?)"
       if ver_lt "$mine" "$latest"; then echo "agent-bridge $mine (install.sh): $latest is out: agent-bridge update"; else echo "agent-bridge $mine (install.sh): up to date"; fi
       exit 0 ;;
+    self)
+      ver_lt "$mine" "$latest" || { echo "agent-bridge $mine is up to date (install.sh)."; exit 0; }
+      AGENT_BRIDGE_REPO="${repo:-https://github.com/cruxbitlabs/agent-bridge.git}" sh "$plugin/install/install.sh" --update || die "the installer didn't finish: agent-bridge $mine stays"
+      tell_done "$latest"; exit 0 ;;
   esac
   AGENT_BRIDGE_REPO="${repo:-https://github.com/cruxbitlabs/agent-bridge.git}" exec sh "$plugin/install/install.sh" --update ;;
 esac
@@ -152,6 +181,17 @@ if [ -n "$loc" ]; then
   s="$("$jq" -r '.plugins[]? | select(.name == "agent-bridge") | .source | strings' "$loc/.claude-plugin/marketplace.json" 2>/dev/null | head -1)"
   [ -z "$s" ] || latest="$(ver_of "$loc/${s#./}")"
 fi
+# What counts is the newest signed release, not the newest commit: commits after a release (work for the next one)
+# must not keep anybody from that release, and aren't installed either
+rel=""
+if [ -s "$pinned" ] && [ -n "$loc" ] && [ "$(git -C "$loc" rev-parse --show-toplevel 2>/dev/null)" = "$loc" ]; then
+  git -C "$loc" fetch -q --tags 2>/dev/null || true
+  rel="$(newest_release "$loc" || true)"; [ -z "$rel" ] || latest="${rel#v}"
+  # (a newer tag none of this copy's keys signed: never installed, and never passed over in silence)
+  odd="$(git -C "$loc" tag -l 'v[0-9]*' | sed 's/^v//' | grep -E '^[0-9]{1,4}(\.[0-9]{1,4}){1,3}$' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -1)"
+  if ver_lt "${rel#v}" "$odd" && ver_lt "$mine" "$odd"; then echo "agent-bridge: $odd is out, but no release key this copy knows signed it: not installed (docs/install.md, Updating, says what to do)" >&2; fi
+fi
+[ -z "$latest" ] || tell_available "$latest"
 if [ "$mode" = check ]; then
   if [ -z "$latest" ]; then echo "agent-bridge $mine ($id): the $mkt marketplace doesn't say its version here: agent-bridge update gets the latest"
   elif ver_lt "$mine" "$latest"; then echo "agent-bridge $mine ($id): $latest is out: agent-bridge update"
@@ -162,13 +202,21 @@ if [ -n "$latest" ] && ! ver_lt "$mine" "$latest"; then echo "agent-bridge $mine
 # Only a release: the marketplace's clone must sit on a commit a signed tag points at
 if [ -s "$pinned" ]; then
   [ -n "$loc" ] && git -C "$loc" rev-parse -q --verify HEAD > /dev/null 2>&1 || die "the $mkt marketplace isn't a git clone here, so its release can't be verified: nothing updated"
-  git -C "$loc" fetch -q --tags 2>/dev/null || true
-  verified_release "$loc" HEAD || die "the $mkt marketplace's newest commit isn't a signed release (no tag on it that release-signers verifies): nothing updated"
+  [ -n "$rel" ] || die "the $mkt marketplace has no signed release (no tag that release-signers verifies): nothing updated"
+  # Claude Code installs what the marketplace's clone holds: that is the release for this one update, then its branch again
+  if ! verified_release "$loc" HEAD || [ "$(git -C "$loc" rev-parse HEAD)" != "$(git -C "$loc" rev-parse "$rel^{commit}")" ]; then
+    [ -z "$(git -C "$loc" status --porcelain --untracked-files=no)" ] || die "the $mkt marketplace's clone ($loc) has changes of its own: nothing updated"
+    back="$(git -C "$loc" symbolic-ref -q --short HEAD)" || back="$(git -C "$loc" rev-parse HEAD)"
+    trap 'git -C "$loc" checkout -q "$back" > /dev/null 2>&1 || true' EXIT
+    git -C "$loc" checkout -q --detach "$rel" 2>/dev/null || die "couldn't put the $mkt marketplace's clone on $rel: nothing updated"
+  fi
 fi
 # No -y: a marketplace-declared install command is shown to a person and confirmed, never accepted for them
 out="$(claude plugin update "$id" --scope "$scope" 2>&1)" || die "claude plugin update $id failed: $(grep -v '^$' <<< "$out" | tail -1)"
 new="$(claude plugin list --json 2>/dev/null | "$jq" -r --arg i "$id" --arg s "$scope" '[.[] | select(.id == $i)] | (map(select(.scope == $s)) + .)[0].installPath // empty')"
 [ -n "$new" ] && new="$(real "$new")" && [ -d "$new" ] || die "claude plugin update $id ran, but Claude Code doesn't say where agent-bridge is now: start a Claude Code session once (its hook finds it)"
+[ -z "$rel" ] || [ "$(ver_of "$new")" = "${rel#v}" ] || die "Claude Code installed agent-bridge $(ver_of "$new"), not the release ${rel#v}: look at it with claude plugin list"
+tell_done "$(ver_of "$new")"
 # The terminal command, on the new folder (what the session hook does at the next session, now)
 bash "$new/lib/integrate/integrate.sh" install-cli --auto > /dev/null 2>&1 || true
 echo "Updated: agent-bridge $mine -> $(ver_of "$new") ($id). The terminal command runs it now; Claude Code sessions open now load it after /reload-plugins."

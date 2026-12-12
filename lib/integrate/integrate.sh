@@ -28,7 +28,11 @@
 # JSON files are merged (a backup of each, once, as <file>.agent-bridge.bak) and never replaced when they don't parse.
 set -eo pipefail
 here_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"; plugin="$(cd "$here_dir/../.." && pwd -P)"
-die() { echo "agent-bridge: $*" >&2; exit 2; }
+die() {   # (in a terminal, as lib/ui/ui.sh draws it; piped, the plain line)
+  if [ -t 2 ] && [ "${TERM:-dumb}" != dumb ] && [ -r "${plugin:-}/lib/ui/ui.sh" ]; then { . "$plugin/lib/ui/ui.sh"; ui_err "$*"; } >&2
+  else echo "agent-bridge: $*" >&2; fi
+  exit 2
+}
 what="${1:-}"; shift || true   # "integrate" or "install-cli"
 cli=""; mode=install
 while (( $# )); do case $1 in --dry-run) mode=dry ;; --uninstall) mode=uninstall ;; --status) mode=status ;; --auto) mode=auto ;; -*) die "integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status | install-cli [--dry-run|--uninstall|--status]" ;; *) cli=$1 ;; esac; shift; done
@@ -110,8 +114,6 @@ if [ "$what" = install-cli ]; then
     auto)   # from the plugin's session hook: quiet, and never in the owner's way
       # (one-way trust, kept by itself: a key here that only served as a way back goes; lib/pair/trust.sh, logged)
       bash "$(cd "$(dirname "${BASH_SOURCE[0]}")/../pair" && pwd)/trust.sh" --quiet > /dev/null 2>&1 || true
-      # (each machine keeps itself up to date: a signed release at most once a day, in the background; update.sh --self)
-      ( nohup bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/update.sh" --self < /dev/null > /dev/null 2>&1 & ) || true
       [ ! -e "$no_cli" ] || exit 0
       [ ! -e "$wrapper" ] || [ -L "$wrapper" ] || is_ours "$wrapper" || exit 0
       cli_install > /dev/null 2>&1 || true ;;

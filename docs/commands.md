@@ -7,7 +7,11 @@ agent-bridge [<peer>] <command> [options]
 `<peer>` is a name from the config; leave it out with a single peer, or set `default_peer` (or pass `--peer <name>`
 after the command). Most commands run inside the project's git repo; the machine-wide ones (pairing, `ping`, `peers`,
 `monitor`, `install-cli`...) work anywhere. Both clients, `bin/agent-bridge` and `bin/agent-bridge.ps1`, take the
-same commands and options. `agent-bridge help` prints this list in the terminal.
+same commands and options. `agent-bridge help` shows the everyday commands in the terminal, `agent-bridge help --all` every one. Just `agent-bridge`
+shows this machine, the ones it's paired with, and what to type next.
+
+In a terminal the output is laid out for a person (`NO_COLOR=1` turns the colors off). Piped, or run by a script or an
+agent, every command prints plain lines, and those don't change with the look. Exit codes are the same either way.
 
 ## Machines and pairing
 
@@ -27,7 +31,7 @@ same commands and options. `agent-bridge help` prints this list in the terminal.
 | `ping [--all]` | The peer answers: round trip, OS, load, cores, uptime, clock skew. |
 | `peers [--json]` | Every configured peer at once (up, or down and why), and unpaired machines seen on the LAN. Exit 1 when one is down (not with `--json`). |
 | `locate-repo [--save <path>]` | Find this project's clone on the peer (by its first commit); `--save` keeps one. |
-| `doctor` | Check everything, both directions, one `ok`/`warn`/`FAIL` line each with the fix. Exit 1 on a FAIL. |
+| `doctor` | Check everything, both directions, with the fix under each problem: a checklist in a terminal, one `ok`/`warn`/`FAIL` line each when piped. Exit 1 on a FAIL. |
 | `check` | The link works; the peer's hardware, tool versions, repo, your jobs, inboxes. |
 
 ## Jobs

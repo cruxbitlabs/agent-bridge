@@ -4,7 +4,8 @@
 # tools/release.sh: tag the current commit as a release, signed with the release key (git's own SSH signing), and make
 # what the release ships.
 #
-#   tools/release.sh            checks that the three version strings agree and the tree is clean, makes the signed tag
+#   tools/release.sh            checks that the three version strings agree, the tree is clean and the release before
+#                               this one knows the key, makes the signed tag
 #                               v<version> on HEAD, then the files below
 #   tools/release.sh --package  only the files below, for the tag v<version> made before (it must verify)
 #
@@ -38,6 +39,13 @@ if [ -z "$package_only" ]; then
   grep -qF "\$AbVersion = '$v'" bin/agent-bridge.ps1 || die "\$AbVersion in bin/agent-bridge.ps1 isn't $v"
   [ -z "$(git status --porcelain --untracked-files=no)" ] || die "the tree has changes: commit them first"
   ! git rev-parse -q --verify "refs/tags/v$v" >/dev/null || die "v$v is tagged already (tools/release.sh --package makes its files)"
+  # Installed copies trust the keys their own release listed: a key they don't know yet would leave them all behind. So a
+  # new key is listed in one release, signed with a key that was known before, and signs from the next one on
+  git fetch -q --tags origin 2>/dev/null || true
+  prev="$(git tag -l 'v[0-9]*' | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -1)"
+  if [ -n "$prev" ] && ! git show "v$prev:.claude-plugin/release-signers" 2>/dev/null | grep -qF "$(cut -d' ' -f2 "$key.pub")"; then
+    die "installed copies don't know this machine's release key yet: v$prev doesn't list it, so they would all refuse v$v. Sign v$v on a machine whose key v$prev lists; from the release after it, this key works"
+  fi
   git -c gpg.format=ssh -c "user.signingkey=$key.pub" tag -s -m "agent-bridge $v" "v$v"
   verify || die "the new tag doesn't verify against release-signers"
   echo "Tagged v$v (signed)."

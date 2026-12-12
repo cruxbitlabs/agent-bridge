@@ -12,7 +12,8 @@
 $ErrorActionPreference = 'Stop'
 $Here = $PSScriptRoot; $Plugin = (Resolve-Path -LiteralPath (Join-Path $Here '../..')).Path
 $Pwsh = (Get-Process -Id $PID).Path
-function Stop-Usage([string]$m) { [Console]::Error.WriteLine("agent-bridge: $m"); exit 2 }
+function Stop-Usage([string]$m) { . (Join-Path $PSScriptRoot '../ui/ui.ps1'); if (-not (Write-UiErr $m)) { [Console]::Error.WriteLine("agent-bridge: $m") }; exit 2 }
+. (Join-Path $Plugin 'lib/ui/ui.ps1'); if ([Console]::IsErrorRedirected) { $script:UI = $false }   # how setup looks in a console; piped, the plain lines
 $Usage = 'setup [--yes] | setup --status | setup --forget <cli> | uninstall [--yes] [--dry-run] [--purge]'
 $What = if ($args.Count) { [string]$args[0] } else { '' }
 $Mode = 'run'; $Yes = $false; $Purge = $false; $Dry = $false; $Forget = ''
@@ -50,7 +51,8 @@ $CanAsk = $env:AGENT_BRIDGE_SETUP_INPUT -eq '-' -or -not [Console]::IsInputRedir
 function Ask([string]$q, [string]$def = 'y') {   # 0 yes, 1 no, 2 nobody to ask
     if ($Yes) { return 0 }
     if (-not $CanAsk) { return 2 }
-    [Console]::Error.Write("$q $(if ($def -eq 'y') { '[Y/n]' } else { '[y/N]' }) ")
+    if ($script:UI) { Write-UiQ $q; [Console]::Error.Write("    $(Get-UiC 2 $(if ($def -eq 'y') { 'Type y or n (just Enter means yes):' } else { 'Type y or n (just Enter means no):' })) ") }
+    else { [Console]::Error.Write("$q $(if ($def -eq 'y') { '[Y/n]' } else { '[y/N]' }) ") }
     $a = if ($env:AGENT_BRIDGE_SETUP_INPUT -eq '-') { [Console]::In.ReadLine() } else { Read-Host }
     if ($null -eq $a) { [Console]::Error.WriteLine(''); return 2 }
     switch -Regex ($a.Trim()) { '^(?i)y(es)?$' { 0 } '^(?i)no?$' { 1 } '^$' { if ($def -eq 'y') { 0 } else { 1 } } default { 1 } }
@@ -80,7 +82,7 @@ function Invoke-Integrate { $null | & $Pwsh -NoProfile -ExecutionPolicy Bypass -
 function Set-Wired([string]$c) {
     if ($c -eq 'claude') { Install-ClaudePlugin; return }
     if (-not (Test-Path -LiteralPath $HomeOf[$c])) { "$($Label[$c]): $($HomeOf[$c]) isn't there yet (it hasn't been run here): integrate makes what agent-bridge needs" }
-    Invoke-Integrate integrate $c | Out-Host
+    if ($script:UI) { Invoke-Integrate integrate $c 2>&1 | ForEach-Object { "$_" } } else { Invoke-Integrate integrate $c | Out-Host }
     if ($LASTEXITCODE) { "$($Label[$c]): integrate didn't finish (above): agent-bridge integrate $c tries again" }
 }
 
@@ -102,6 +104,19 @@ switch ($What) {
             if ($Forget -notin $Clis) { Stop-Usage "setup --forget <$($Clis -join '|')>" }
             Set-Answer $Forget ''; "agent-bridge setup asks about $($Label[$Forget]) again next time"; exit 0
         }
+        if ($Mode -eq 'status' -and $script:UI) {
+            Write-UiHead 'agent-bridge setup' "v$(Get-VerOf $Plugin)$(Get-UiDot)$(Get-SourceOf $Plugin)"
+            $st = Get-IntegrateStatus
+            foreach ($c in $Clis) {
+                $w = Find-Cli $c; $n = Get-UiC 1 $Label[$c].PadRight(12)
+                if (-not $w) { Out-Line "  $(Get-UiG todo) $n  $(Get-UiC 2 'not on this machine')"; continue }
+                $on = if ($c -eq 'claude') { Test-ClaudePlugin } else { $st[$c] -match 'skill: yes' }
+                if ($on) { Out-Line "  $(Get-UiG done) $n  connected      $(Get-UiC 2 $w)" } else { Out-Line "  $(Get-UiG warn) $n  $(Get-UiC 33 'not connected')  $(Get-UiC 2 $w)" }
+            }
+            Out-Line ''
+            foreach ($l in @(Invoke-Integrate install-cli --status)) { if ("$l" -match '^(current|link|on PATH|stale):') { Write-UiWrap 2 "$l" } }
+            Out-Line ''; exit 0
+        }
         if ($Mode -eq 'status') {
             "agent-bridge $(Get-VerOf $Plugin), from $Plugin ($(Get-SourceOf $Plugin))"
             foreach ($l in @(Invoke-Integrate install-cli --status)) { if ("$l" -match '^(current|link|on PATH|stale):') { "$l" } }
@@ -113,16 +128,29 @@ switch ($What) {
             }
             exit 0
         }
-        $any = $false; $asked = $false; $nobody = $false; $ans = Get-Answers
+        $any = $false; $asked = $false; $nobody = $false; $again = $false; $ans = Get-Answers
+        if ($script:UI) { Write-UiHead 'Set up agent-bridge' 'in the agent tools on this machine' }
         foreach ($c in $Clis) {
             $w = Find-Cli $c; if (-not $w) { continue }; $any = $true
+            if ($ans[$c] -and -not $Yes -and $script:UI) {
+                if ($ans[$c] -ceq 'yes') { Write-UiCheck ok "$($Label[$c]): you said yes before" } else { Out-Line "  $(Get-UiG todo) $($Label[$c])  $(Get-UiC 2 'you said no before')" }
+                $again = $true; continue
+            }
             if ($ans[$c] -and -not $Yes) { "$($Label[$c]): $($ans[$c]) (answered before; agent-bridge setup --forget $c asks again)"; continue }
             $q = if ($c -eq 'claude') { "Install the agent-bridge plugin in Claude Code ($w)?" } else { "Wire agent-bridge into $($Label[$c]) ($w)?" }
+            if ($script:UI) { $q = "Connect agent-bridge to $($Label[$c])?"; if (-not $Yes) { Out-Line ''; Write-UiWrap 4 "found at $w" } }
             switch (Ask $q) {
-                0 { Set-Answer $c 'yes'; $asked = $true; Set-Wired $c }
-                1 { Set-Answer $c 'no'; $asked = $true; "$($Label[$c]): left as it is" }
+                0 { Set-Answer $c 'yes'; $asked = $true; if ($script:UI) { Out-Line ''; Set-Wired $c | ForEach-Object { Write-UiWrap 4 "$_" } } else { Set-Wired $c } }
+                1 { Set-Answer $c 'no'; $asked = $true; if ($script:UI) { Out-Line "  $(Get-UiG todo) $($Label[$c]): skipped, nothing changed" } else { "$($Label[$c]): left as it is" } }
                 default { $nobody = $true }
             }
+        }
+        if ($script:UI) {
+            Out-Line ''
+            if (-not $any) { Write-UiLine warn 'No agent tools found here'; Write-UiWrap 4 'Looked for Claude Code, Codex, Gemini CLI, Grok Build and Antigravity. The agent-bridge command works on its own.' '0' }
+            elseif ($nobody) { Write-UiLine warn 'Nothing was connected'; Write-UiWrap 4 'There was no terminal to ask on. Run agent-bridge setup in a terminal, or agent-bridge setup --yes.' '0' }
+            else { Write-UiLine ok 'Setup is done'; Out-Line ''; Write-UiTitle 'What next'; Write-UiCmd 'agent-bridge setup --status' "see what's connected" 34; if ($again) { Write-UiCmd 'agent-bridge setup --forget <cli>' 'be asked about a tool again' 34 }; Write-UiCmd 'agent-bridge pair' 'connect another machine' 34 }
+            Out-Line ''; exit 0
         }
         if (-not $any) { 'agent-bridge setup: no agent CLI found here (Claude Code, Codex, Gemini CLI, Grok Build, Antigravity); the command works on its own' }
         if ($nobody) { 'agent-bridge setup: no terminal to ask on, so nothing was wired: run agent-bridge setup in a terminal (or setup --yes)' }
@@ -134,7 +162,7 @@ switch ($What) {
         $st = Get-IntegrateStatus
         $wired = @(foreach ($c in 'codex', 'gemini', 'grok', 'antigravity') { if ($st[$c] -match 'skill: yes|hooks: yes|commands: [1-9]') { $c } })
         $rel = Join-Path $Data 'releases'
-        'agent-bridge uninstall takes back, on this machine:'
+        if ($script:UI) { Write-UiHead 'Uninstall agent-bridge' 'from this machine'; Write-UiTitle 'This will be removed' } else { 'agent-bridge uninstall takes back, on this machine:' }
         foreach ($c in $wired) { "  - agent-bridge's wiring in $($Label[$c]) (integrate $c --uninstall)" }
         '  - the agent-bridge command and the PATH entry install-cli added (install-cli --uninstall)'
         if (Test-Path -LiteralPath $rel) { "  - the releases $(if ($OnWindows) { 'install.ps1' } else { 'install.sh' }) keeps ($rel)" }
@@ -160,7 +188,8 @@ switch ($What) {
         }
         if ($src -ne 'Claude Code plugin' -and (Test-ClaudePlugin)) { '  The Claude Code plugin stays too: claude plugin uninstall agent-bridge@cruxbitlabs removes it.' }
         if ($Dry) { exit 0 }
-        switch (Ask 'Go ahead?' 'n') { 0 { } 1 { 'nothing removed'; exit 0 } default { Stop-Usage 'no terminal to ask on: agent-bridge uninstall --yes' } }
+        if ($script:UI) { Out-Line '' }
+        switch (Ask $(if ($script:UI) { 'Remove agent-bridge from this machine?' } else { 'Go ahead?' }) 'n') { 0 { } 1 { if ($script:UI) { Out-Line ''; Out-Line "  $(Get-UiG todo) Nothing was removed"; Out-Line '' } else { 'nothing removed' }; exit 0 } default { Stop-Usage 'no terminal to ask on: agent-bridge uninstall --yes' } }
         foreach ($c in $wired) { Invoke-Integrate integrate $c --uninstall | Out-Host; if ($LASTEXITCODE) { "($($Label[$c]): integrate $c --uninstall didn't finish)" } }
         Invoke-Integrate install-cli --uninstall | Where-Object { "$_" -notlike '(other agent CLIs*' } | Out-Host
         Remove-Item -LiteralPath $SJ -Force -ErrorAction SilentlyContinue
@@ -175,6 +204,7 @@ switch ($What) {
             # (the off switch install-cli --uninstall wrote lives there too: kept while a Claude Code plugin would put the command back)
             if ($OnWindows -and (Test-ClaudePlugin)) { [void](New-Item -ItemType Directory -Force $Data); [IO.File]::WriteAllText((Join-Path $Data 'no-cli'), '') }
         }
+        if ($script:UI) { Out-Line ''; Write-UiLine ok 'agent-bridge is uninstalled'; Write-UiWrap 4 'Open a new terminal: this one still remembers the old command.'; Out-Line ''; exit 0 }
         'agent-bridge is uninstalled from this machine (open a new terminal: the old PATH stays in this one)'
         exit 0
     }

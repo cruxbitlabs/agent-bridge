@@ -25,7 +25,7 @@ the remote over SSH (credential helpers and keychains can need the owner's deskt
 the PowerShell 7 client, which Git Bash reaches too). Other agent CLIs get it on PATH with `agent-bridge integrate`.
 Run it inside the project's git repo (`peers`, `ping` and `monitor` work anywhere). The peer comes first when there
 are several: `agent-bridge buildbox status`, `agent-bridge linuxbox job ...`; with one peer, or a `default_peer`, leave
-it out. `agent-bridge config` shows the configuration in effect; `agent-bridge help` lists every command.
+it out. `agent-bridge config` shows the configuration in effect; `agent-bridge help --all` lists every command.
 
 **Job commands are in the peer's shell:** PowerShell 7 on a Windows peer, the login shell (zsh or bash) on macOS and
 Linux. Write `-c` for the peer, not for this machine; quoting rules: [references/commands.md](references/commands.md#quoting).

@@ -6,30 +6,39 @@ machine you see what the Mac's agent did there, and the other way round. In Clau
 summarizes it.
 
 ```
-agent-bridge monitor  14:02:11   every 5s, q quits
-MACHINES
-  laptop         macos   idle   cpu 12%  ram 9.1/32.0 GB  (this machine)
-  buildbox       windows busy   cpu 64%  ram 21.0/64.0 GB  jobs 2
-AGENTS
-  laptop/claude          feat-login@app                 working Edit: src/auth.rs  8s  "Fix the login redirect"
-  buildbox/codex         main@app                       waiting Codex needs your approval  1m
-CONNECTED
-  buildbox <- laptop/feat-login  job_start  4s ago  (app)
-JOBS
-  laptop -> buildbox  tests (app)  running  02-cargo-test of 3  4m
-FEED
-  14:02:07  buildbox     laptop/feat-login ->         sync 3f2a9c1b7d0e
-  14:02:09  buildbox     job tests from laptop        started 01-lint,02-cargo-test,03-doc
-  14:02:10  laptop       claude feat-login            Bash: cargo build -p core
+  ⇄ Monitor  14:02:11 · refreshes every 5s · q to quit
+
+  Machines
+  ✓ laptop    macOS    idle   CPU 12%   memory 22.9 of 32 GB  (this one)
+  ✓ buildbox  Windows  busy   CPU 64%   memory 43 of 64 GB · 2 jobs running
+
+  Agents
+  ! needs you  codex     app (main)                      on buildbox · 1m ago
+      Waiting for Codex needs your approval
+  ● working    claude    app (feat-login)                on laptop · now
+      Task        Fix the login redirect
+      Right now   editing src/auth.rs
+
+  Jobs
+  ● running    tests                 laptop → buildbox · step 02-cargo-test of 3 · 4m ago
+
+  Recent activity
+    14:01  laptop    claude    made 3 edits
+    14:02  buildbox  laptop    sent code: 3f2a9c1b7d0e
+    14:02  buildbox  job       tests: started 01-lint,02-cargo-test,03-doc
+    14:02  laptop    claude    ran cargo build -p core
 ```
 
 | Section | What it shows |
 |---|---|
-| MACHINES | Each machine: OS, idle or busy, CPU, memory, battery, its jobs; a machine that doesn't answer, and why. |
-| AGENTS | Each agent session: machine and CLI, branch and project, its state (`working`, `waiting` for a permission prompt, `idle`), what it last did, for how long, and the first line of what it was asked. A `waiting` session needs its owner at that machine. |
-| CONNECTED | Which machine (and session) used which, in the last minutes, and for what. |
-| JOBS | Jobs from every machine to every machine: step, state, how long. |
-| FEED | The latest events, newest last. |
+| Machines | Each machine: OS, idle or busy, CPU, memory in use, battery, its jobs; a machine that doesn't answer, and why. |
+| Agents | Each agent session: its state (`needs you`: it waits for a permission prompt or its owner, at that machine; `working`; `idle`), CLI, project and branch, what it was asked, and what it does now. Those that need you come first. |
+| Jobs | Jobs running or ended in the last hour, from every machine to every machine: step, result, how long ago. |
+| In use by another machine | Shown when there is one: which machine used which in the last minutes, and for what. |
+| Recent activity | The latest events, newest last; the same thing several times in a row is one line with a count. |
+
+Piped (a script, an agent), it prints the same facts as plain lines, under `MACHINES`, `AGENTS`, `CONNECTED`, `JOBS` and
+`FEED`.
 
 ```
 agent-bridge monitor                 # redrawn every 5 s; q quits

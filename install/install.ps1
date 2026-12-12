@@ -17,7 +17,18 @@
 param([string]$Version = '', [switch]$Yes, [switch]$NoSetup, [switch]$Force, [switch]$DryRun, [switch]$Update, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 function Say([string]$m) { Write-Host "agent-bridge install: $m" }
-function Die([string]$m) { [Console]::Error.WriteLine("agent-bridge install: $m"); exit 1 }
+# How it looks: in a console, steps with marks (NO_COLOR: without colors); piped, the plain lines. (Its own few lines: it
+# runs before there is a lib/ui/ui.ps1 to use, and in Windows PowerShell 5.1 up to the check below.)
+$Tty = -not [Console]::IsOutputRedirected; $script:Open = $false; $E = [char]27; $Utf = [Console]::OutputEncoding.CodePage -eq 65001
+function Paint([string]$Sgr, [string]$T) { if ($Tty -and -not $env:NO_COLOR) { "$E[${Sgr}m$T$E[0m" } else { $T } }
+function Mark([string]$S) { switch ($S) { 'ok' { Paint 32 $(if ($Utf) { [string][char]0x2713 } else { '[ok]' }) } 'no' { Paint 31 $(if ($Utf) { [string][char]0x2717 } else { '[!!]' }) } default { Paint 36 $(if ($Utf) { [string][char]0x25D0 } else { '[..]' }) } } }
+function Now([string]$T) { if ($Tty) { [Console]::Write("  $(Mark now) $T"); $script:Open = $true } }   # a step that is going on
+function Ok([string]$T) { if ($Tty) { if ($script:Open) { [Console]::Write("`r$E[K"); $script:Open = $false }; [Console]::WriteLine("  $(Mark ok) $T") } }   # ...and done
+function Die([string]$m) {
+    if ($Tty -and -not [Console]::IsErrorRedirected) { if ($script:Open) { [Console]::Write("`r$E[K") }; [Console]::Error.WriteLine("`n  $(Mark no) $(Paint '1;31' 'Not installed')`n    $m`n") }
+    else { [Console]::Error.WriteLine("agent-bridge install: $m") }
+    exit 1
+}
 if ($PSVersionTable.PSVersion -lt [version]'7.4') {
     Die "this needs PowerShell 7.4 or later (this is $($PSVersionTable.PSVersion)): winget install Microsoft.PowerShell, then run it from pwsh"
 }
@@ -25,7 +36,7 @@ if (-not $IsWindows) { Die 'this is the Windows installer: on macOS and Linux us
 
 $Repo = if ($env:AGENT_BRIDGE_REPO) { $env:AGENT_BRIDGE_REPO } else { 'https://github.com/cruxbitlabs/agent-bridge.git' }
 # The release key (agent-bridge-release): a release is installed only when its tag verifies against it
-$Signers = 'agent-bridge-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMjJkMyZFyyi70Pax1tv6LWYWyq69npKp/UN43HsJpRy'
+$Signers = 'agent-bridge-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMjJkMyZFyyi70Pax1tv6LWYWyq69npKp/UN43HsJpRy' + "`n" + 'agent-bridge-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBAfh0ptvAZXKVgpuQO10hr4YC7We611GISU/os+QetJ'
 if ($env:AGENT_BRIDGE_TEST_SIGNERS) { $Signers = [IO.File]::ReadAllText($env:AGENT_BRIDGE_TEST_SIGNERS).Trim() }   # (the tests' own key)
 
 $Data = Join-Path $env:LOCALAPPDATA 'agent-bridge'; $Rel = Join-Path $Data 'releases'; $CurFile = Join-Path $Data 'current.txt'
@@ -37,6 +48,8 @@ if ($Uninstall) {
     & $Pwsh -NoProfile -ExecutionPolicy Bypass -File "$c/bin/agent-bridge.ps1" uninstall; exit $LASTEXITCODE
 }
 
+if ($Tty) { [Console]::WriteLine("`n  $(Paint '1;94' $(if ($Utf) { [string][char]0x21C4 } else { '<->' })) $(Paint 1 'Installing agent-bridge')`n") }
+
 # 1. What it needs (it installs none of it: it says how)
 $missing = @(foreach ($t in 'git', 'ssh-keygen') { if (-not (Get-Command $t -CommandType Application -ErrorAction SilentlyContinue)) { $t } })
 if ($missing) {
@@ -44,6 +57,7 @@ if ($missing) {
     Die "install what's missing, then run this again"
 }
 if ("$(git --version)" -match 'version (\d+)\.(\d+)' -and ([int]$Matches[1] -lt 2 -or ([int]$Matches[1] -eq 2 -and [int]$Matches[2] -lt 34))) { Die "git $($Matches[1]).$($Matches[2]) is too old to check a signed release (2.34 or later: winget upgrade Git.Git)" }
+Ok 'This machine has what it needs'
 
 # 2. The release: the newest v<version> tag (or -Version), from git itself
 function Get-VerOf([string]$Root) { try { $v = [string]([IO.File]::ReadAllText((Join-Path $Root '.claude-plugin/plugin.json')) | ConvertFrom-Json).version; if ($v -match '^\d+(\.\d+){1,3}$') { [version]$v } } catch { $null } }
@@ -74,7 +88,7 @@ if ($DryRun) { Say "would install $want into $Rel\$want, point $CurFile at it, p
 Get-ChildItem -LiteralPath $Rel -Directory -Filter '.tmp-*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue   # (what an interrupted run left)
 $tmp = Join-Path $Rel ".tmp-$Version-$PID"; $sig = "$tmp.signers"
 try {
-    Say "fetching agent-bridge $Version"
+    if ($Tty) { Now "Downloading agent-bridge $Version" } else { Say "fetching agent-bridge $Version" }
     git -c advice.detachedHead=false clone -q --depth 1 --branch "v$Version" $Repo $tmp 2>$null
     if ($LASTEXITCODE) { Die "couldn't fetch v$Version from $Repo" }
     [IO.File]::WriteAllText($sig, "$Signers`n")
@@ -82,6 +96,7 @@ try {
     if ($LASTEXITCODE) { Die "v$Version isn't signed by the release key this installer pins: nothing installed" }
     if ("$(git -C $tmp rev-parse HEAD)" -ne "$(git -C $tmp rev-parse "v$Version^{commit}")") { Die "the clone isn't at v${Version}: nothing installed" }
     if ((Get-VerOf $tmp) -ne $want) { Die "v$Version's plugin.json says $(Get-VerOf $tmp): nothing installed" }
+    Ok "Downloaded agent-bridge $Version, and its signature is genuine"
 
     # 4. In place: the release, what the command runs, the command on PATH
     $dest = Join-Path $Rel $Version
@@ -94,7 +109,11 @@ if ($LASTEXITCODE) { Die "the release is in $dest, but agent-bridge couldn't be 
 # (the two newest releases stay: a way back if this one misbehaves)
 @(Get-ChildItem -LiteralPath $Rel -Directory | Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' } | Sort-Object { [version]$_.Name }) | Select-Object -SkipLast 2 |
     Where-Object { $_.Name -ne $Version } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
-Say "installed agent-bridge $Version ($dest); the command is agent-bridge (open a new terminal if it isn't found)"
+if ($Tty) {
+    Ok "Installed: the command is agent-bridge (open a new terminal if it isn't found)"
+    # (the welcome screen, unless setup is next, which ends with what to do then; a release from before it has none)
+    if ($NoSetup -and -not $Update -and (Test-Path -LiteralPath "$dest/lib/ui/welcome.ps1")) { & $Pwsh -NoProfile -ExecutionPolicy Bypass -File "$dest/bin/agent-bridge.ps1" }
+} else { Say "installed agent-bridge $Version ($dest); the command is agent-bridge (open a new terminal if it isn't found)" }
 
 # 5. The agent CLIs on this machine, each wired in if you say so (asked once each)
 if (-not $NoSetup -and -not $Update) {

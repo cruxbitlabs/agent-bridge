@@ -172,7 +172,7 @@
 set -eo pipefail
 shopt -s nullglob
 
-AB_VERSION=0.14.1
+AB_VERSION=0.14.2
 src="${BASH_SOURCE[0]}"
 while [ -L "$src" ]; do d="$(cd "$(dirname "$src")" && pwd)"; src="$(readlink "$src")"; case $src in /*) ;; *) src="$d/$src" ;; esac; done
 plugin="$(cd "$(dirname "$src")/.." && pwd -P)"   # the plugin's real folder (not install-cli's link to it, which can move)
@@ -189,7 +189,11 @@ tmp_ref=""
 cleanup() { rm -rf "$tmpd"; [ -z "$tmp_ref" ] || git -C "$here" update-ref -d "$tmp_ref" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-die() { echo "agent-bridge: $*" >&2; exit 2; }
+die() {   # (in a terminal, as lib/ui/ui.sh draws it; piped, the plain line)
+  if [ -t 2 ] && [ "${TERM:-dumb}" != dumb ] && [ -r "${plugin:-}/lib/ui/ui.sh" ]; then { . "$plugin/lib/ui/ui.sh"; ui_err "$*"; } >&2
+  else echo "agent-bridge: $*" >&2; fi
+  exit 2
+}
 say() { echo "agent-bridge: $*" >&2; }
 strip_cr() { tr -d '\r' < "$1" > "$1.lf"; cat "$1.lf" > "$1"; }   # PowerShell prints CRLF
 check_name() { [[ "${1:-}" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "a job name is lowercase letters, digits and dashes (up to 31): '${1:-}'"; }
@@ -249,7 +253,25 @@ my_ips() {
     else ip -4 -o addr show 2>/dev/null | awk '{ sub("/.*", "", $4); print $4 }'; fi; } | grep -vE '^(127|169\.254)\.' | paste -sd, -
 }
 
+ORIG=("$@")
 # --- The repo, the configuration, this machine ---
+# In a terminal: says when a newer version is out, or what an update by itself did; and starts the daily look for one
+# (lib/integrate/update.sh --self, in the background), so a machine where nobody opens an agent session hears of it too
+case "${1:-}" in update|uninstall|hook|serve|watch|version|--version) ;; *) if [ -t 1 ] && [ -t 2 ] && [ "${TERM:-dumb}" != dumb ] && [ "${AGENT_BRIDGE_CLI:-}" != off ]; then
+  us="${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge"
+  if [ -s "$us/update-done" ]; then
+    read -r uo un < "$us/update-done" || true; rm -f "$us/update-done"
+    if ver_ok "$uo" && ver_ok "$un"; then ( . "$plugin/lib/ui/ui.sh"; echo; ui_line ok "agent-bridge updated itself from $uo to $un"; ui_wrap 4 "Agent sessions that are open load it after /reload-plugins." ) >&2; fi
+  fi
+  un="$(head -c 24 "$us/update-available" 2>/dev/null | tr -d '\r\n')" || true
+  if ver_lt "$AB_VERSION" "$un"; then ( . "$plugin/lib/ui/ui.sh"; echo; ui_line warn "agent-bridge $un is out (this machine runs $AB_VERSION)"; ui_cmd "agent-bridge update" "installs it" ) >&2; fi
+  ( nohup bash "$plugin/lib/integrate/update.sh" --self < /dev/null > /dev/null 2>&1 & ) || true
+fi ;; esac
+# Just "agent-bridge", in a terminal: the welcome screen (piped, or run by an agent: the full help, as always)
+if [ $# = 0 ] && [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then rm -rf "$tmpd"; AB_VERSION="$AB_VERSION" exec bash "$plugin/lib/ui/welcome.sh"; fi
+case "${1:-}" in help|-h|--help)   # in a terminal, the short help (help --all: everything, as when piped)
+  if [ "${2:-}" != --all ] && [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then rm -rf "$tmpd"; . "$plugin/lib/ui/ui.sh"; ui_help "$plugin/lib/ui/help.txt"; exit 0; fi ;;
+esac
 case "${1:-}" in ""|help|-h|--help) sed -n '4,/^set -eo/p' "$src" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;; version|--version) echo "agent-bridge $AB_VERSION"; exit 0 ;; esac
 if [ "${1:-}" = is-job ]; then
   p="${2:-}"; [ -n "$p" ] || die "is-job <path>"
@@ -338,6 +360,7 @@ is_peer() { [ -n "${1:-}" ] && "$jq" -e --arg p "$1" '(.peers // {}) | has($p)' 
 peer=""
 if is_peer "${1:-}" || [ "${1:-}" = auto ]; then peer="$1"; shift; fi
 cmd="${1:-}"; shift || true
+ui_tty() { [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; }
 auto_file() { printf '%s/jobs/%s/auto-%s.peer' "$cache_dir" "$project" "$1"; }
 pick_peer() {
   if [ "$peer" = auto ] && [ -n "${name:-}" ] && [ -f "$(auto_file "$name")" ] && [ "$cmd" != sync ]; then
@@ -2499,6 +2522,20 @@ if [ -z "$machine" ] && [ -n "${mail:-}" ]; then
   esac
 fi
 
+# In a terminal these run as themselves with their output piped (so plain), restyled as it comes (lib/ui/ui.sh)
+case "$cmd" in doctor|job|wait|ls) if ui_tty && [ -z "$opt_json" ]; then
+  [ "$peer" = auto ] || LOAD_NO_REPO=1 pick_peer
+  . "$plugin/lib/ui/ui.sh"; UI_PEER="$peer"; rc=0; on="$peer"; [ "$peer" != auto ] || on="another machine"
+  case $cmd in
+    doctor) ui_head "Checking $on" "both ways"; { AGENT_BRIDGE_PEER="$peer" "$src" ${ORIG[@]+"${ORIG[@]}"} || echo "$?" > "$tmpd/rc"; } | ui_doctor ;;
+    ls) ui_head "Your jobs on $on"; { "$src" ${ORIG[@]+"${ORIG[@]}"} || echo "$?" > "$tmpd/rc"; } | ui_ls "$on" ;;
+    *) ui_head "Job ${name:-}" "on $on"; { "$src" ${ORIG[@]+"${ORIG[@]}"} || echo "$?" > "$tmpd/rc"; } | ui_job "$cmd" ;;
+  esac
+  [ ! -s "$tmpd/rc" ] || rc="$(cat "$tmpd/rc")"
+  case $cmd in job|wait) ui_job_end "$on" "${name:-}" "$rc" "$opt_bg" ;; esac
+  exit "$rc"
+fi ;; esac
+
 case "$cmd" in
   pick)
     for v in "${opt_need_ram:-0}" "${opt_need_disk:-0}"; do [[ $v =~ ^[0-9]+$ ]] || die "--need-ram and --need-disk take GB"; done
@@ -2514,9 +2551,14 @@ case "$cmd" in
     ;;
 
   peers)
-    all="$(peer_names)"
+    all="$(peer_names)"; UI=""
+    if [ -z "$opt_json" ] && [ -t 1 ]; then . "$plugin/lib/ui/ui.sh"; fi   # (how it looks in a terminal; piped, the plain lines)
     if [ -n "$all" ]; then for p in $all; do AGENT_BRIDGE_SESSION="$session" "$src" "$p" ping > "$tmpd/peer.$p" 2>&1 & done; fi
     [ "${AGENT_BRIDGE_DISCOVERY:-}" = off ] || bash "$plugin/lib/pair/pair.sh" discover --porcelain --seconds 3 > "$tmpd/disc" 2>/dev/null &
+    if [ -n "$UI" ]; then
+      ui_head "Your machines" "seen from $self"; ui_wait "Checking which ones are up"
+      while [ -n "$(jobs -r)" ]; do sleep 0.5; ui_tick; done; ui_clear
+    fi
     wait
     if [ -n "$opt_json" ]; then
       { for p in $all; do tail -1 "$tmpd/peer.$p"; done; } | "$jq" -R -s '
@@ -2528,6 +2570,22 @@ case "$cmd" in
           | {name: .[0], up: null, unpaired: true, mode: .[1], os: .[2], host: .[3], addresses: (.[4] | split(","))}]' "$tmpd/disc"
       else cat "$tmpd/peers.json"; fi
       exit 0
+    fi
+    if [ -n "$UI" ]; then
+      down=0; up=0; notes=""
+      for p in $all; do
+        l="$(tail -1 "$tmpd/peer.$p" | safe_text)"
+        if ui_peer "$l"; then up=$((up + 1)); n="$(ver_note "$p" "$(sed -n 's/.* ab=\([^ ]*\).*/\1/p' <<< "$l")")"; [ -z "$n" ] || notes+="$n"$'\n'; else down=$((down + 1)); fi
+      done
+      if [ -z "$all" ]; then ui_wrap 2 "No machines paired yet." 0; echo; ui_cmd "agent-bridge pair" "run it on both machines"
+      elif (( down )); then echo; ui_wrap 2 "$up of $((up + down)) up"; fi
+      [ -z "$notes" ] || { echo; while IFS= read -r n; do [ -z "$n" ] || { printf '  %s %s\n' "$(ui_g warn)" "$(ui_c 33 "Version")"; ui_wrap 4 "$n"; }; done <<< "$notes"; }
+      if awk -F'\t' '$6 == "no" { f = 1 } END { exit !f }' "$tmpd/disc" 2>/dev/null; then
+        echo; ui_title "Also on this network, not paired"
+        while IFS=$'\t' read -r n _ o h _ k; do [ "$k" = no ] || continue; printf '  %s %s  %s\n' "$(ui_g todo)" "$(printf '%-20s' "$n")" "$(ui_c 2 "$(ui_os "$o")$(ui_dot)$h")"; done < <(safe_text < "$tmpd/disc")
+        ui_wrap 4 "To pair: agent-bridge pair <name>, on both machines"
+      fi
+      echo; (( down == 0 )); exit
     fi
     [ -n "$all" ] || echo "No peers configured yet (agent-bridge pair)."
     down=0
@@ -2785,6 +2843,17 @@ case "$cmd" in
       done
     fi
     tty=""; [ -t 1 ] && [ -z "$opt_once" ] && [ -r /dev/tty ] && tty=1
+    UI=""
+    if ui_tty; then . "$plugin/lib/ui/ui.sh"; echo; ui_busy "Looking at every machine..."; fi
+    while [ -n "$UI" ]; do   # (in a terminal: lib/ui/monitor.jq; piped, the plain view below)
+      mon_fetch; ui_cols; rows="$({ stty size < /dev/tty; } 2>/dev/null | cut -d' ' -f1)"; [[ $rows =~ ^[1-9][0-9]{0,3}$ ]] || rows=40
+      "$jq" -r --argjson now "$(date +%s)" --argjson w "$UI_W" --argjson h "$rows" --arg color "$UC" --arg uni "$UU" \
+        --arg hint "$( [ -z "$tty" ] || echo "refreshes every ${opt_interval}s$(ui_dot)q to quit")" -f "$plugin/lib/ui/monitor.jq" "$tmpd/mon.model" > "$tmpd/mon.out"
+      if [ -z "$tty" ]; then ui_clear; cat "$tmpd/mon.out"; echo; exit 0; fi
+      if [ -n "$UI_OPEN" ]; then UI_OPEN=""; printf '\033[H\033[2J'; fi   # (then drawn over, line by line: no flicker)
+      printf '\033[H'; head -n "$((rows - 1))" "$tmpd/mon.out" | while IFS= read -r l; do printf '%s\033[K\n' "$l"; done; printf '\033[J'
+      IFS= read -rsn1 -t "$opt_interval" k < /dev/tty && case $k in q|Q) exit 0 ;; esac
+    done
     while :; do
       mon_fetch
       rows=40; [ -z "$tty" ] || rows="$(tput lines 2>/dev/null || echo 40)"

@@ -134,6 +134,7 @@ The version is in three places, which must agree (the tests check it): `.claude-
 to offer an update), `AB_VERSION` in `bin/agent-bridge`, and `$AbVersion` in `bin/agent-bridge.ps1` (what
 `agent-bridge version` prints). Bump all three in one commit, run `tests/smoke.sh`, then `tools/release.sh`: it checks
 that the three agree and the tree is clean, and tags the commit `v<version>`, signed with the release key
-(`~/.ssh/agent_bridge_release_ed25519` on the machine releases come from; its public half is
-`.claude-plugin/release-signers`). Push with `git push --follow-tags`: the marketplace serves the repository's default
+(`~/.ssh/agent_bridge_release_ed25519` on a machine releases come from: each has its own, and its public half is a line
+in `.claude-plugin/release-signers`, `install/install.sh` and `install/install.ps1`; installed copies know a new key only
+after an update to a release that lists it). Push with `git push --follow-tags`: the marketplace serves the repository's default
 branch, and `agent-bridge update` installs only a commit a verified release tag points at, so push the tag with it.

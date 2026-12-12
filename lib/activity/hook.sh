@@ -49,6 +49,18 @@ if [ "$ev" = session-start ] && [ "$agent" = claude ] && [ "${AGENT_BRIDGE_CLI:-
     bash "$ab_root/lib/integrate/integrate.sh" install-cli --auto < /dev/null > /dev/null 2>&1 || true
   fi
 fi
+# Each machine keeps itself up to date: at every session's start, in the background (update.sh --self looks at most once
+# a day, and leaves a git clone to its developer)
+if [ "$ev" = session-start ] && [ "${AGENT_BRIDGE_CLI:-}" != off ] && [ -z "$ab_win" ]; then
+  ( nohup bash "$here_dir/../integrate/update.sh" --self < /dev/null > /dev/null 2>&1 & ) || true
+fi
+if [ "$ev" = mail ] && [ -z "${AB_HOOK_KEY:-}" ]; then   # a newer version that is out: the session can tell its owner
+  ab_new="$(head -c 24 "${XDG_STATE_HOME:-$HOME/.local/state}/agent-bridge/update-available" 2>/dev/null | tr -d '\r\n')"
+  ab_now="$(sed -n 's/.*"version" *: *"\([0-9][0-9.]*\)".*/\1/p' "$here_dir/../../.claude-plugin/plugin.json" 2>/dev/null | head -1)"
+  if [[ $ab_new =~ ^[0-9]{1,4}(\.[0-9]{1,4}){1,3}$ ]] && [ -n "$ab_now" ] && [ "$ab_new" != "$ab_now" ] && [ "$(printf '%s\n%s\n' "$ab_new" "$ab_now" | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -1)" = "$ab_new" ]; then
+    echo "agent-bridge: version $ab_new is out, and this machine runs $ab_now. Mention it to the owner: agent-bridge update installs it (then /reload-plugins in open sessions)."
+  fi
+fi
 jq="$(command -v jq || echo /usr/bin/jq)"; [ -x "$jq" ] || exit 0
 payload="$(head -c 1048576)"
 if [ "$ev" = pull ]; then   # new mail since this session was last told: the mail lines, as the CLI's hook JSON

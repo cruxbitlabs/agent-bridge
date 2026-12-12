@@ -40,11 +40,15 @@
 #      --messages-only also command="<agent-bridge> serve --peer <peer>": that key then runs this machine's own
 #      serve, which exchanges messages and nothing else; `pair <peer> --limit messages|full` changes it later); the
 #      sshd allow list gets the peer's addresses through setup/enable-ssh-<os>.sh --add (sudo, the owner's password).
+# A side that stops after step 2 and before it writes anything (its owner said no, or cancelled) announces "<self>_no"
+# with its own commitment and why, so the other side ends at once instead of waiting out its time. An older agent-bridge
+# doesn't know that record and waits as before.
 # With a fleet key on both sides (the same one), each also announces "<self>_m": an HMAC-SHA256 of both sides' fields
 # and nonces under the fleet key. When both check out, no code is needed: the key is the owner's earlier yes. The
 # key itself never travels, and only its id (a hash) is announced.
 # Nothing in the announcements is secret; a project, path or token is never in them.
 set -uo pipefail
+UI_LOCALE="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"   # the terminal's own, for lib/ui/ui.sh (the next line hides it)
 export LC_ALL=C   # byte order for comparisons and sorting: the code must be computed the same on every machine
 shopt -s nullglob
 
@@ -57,59 +61,13 @@ plugin="$(cd "$(dirname "$src")/../.." && pwd -P)"
 
 # The background worker (pair --bg) also records why it stopped, so pair --bg and pair --status can say it
 die() {
-  echo "agent-bridge: $*" >&2
+  if [ -t 2 ] && [ -z "${PAIR_BG:-}" ] && [ "${TERM:-dumb}" != dumb ] && [ -r "${plugin:-}/lib/ui/ui.sh" ]; then { . "$plugin/lib/ui/ui.sh"; ui_err "$*"; } >&2
+  else echo "agent-bridge: $*" >&2; fi
   if [ -n "${PAIR_BG:-}" ] && [ -n "${st_file:-}" ] && declare -F st >/dev/null; then st failed "reason=$*" 2>/dev/null; fi
   exit 2
 }
 say() { echo "agent-bridge: $*" >&2; }
-# --- How pairing looks in a terminal. Look only: off a terminal (pair --bg, its log, a pipe, an agent) every line is
-# the plain one it always was. NO_COLOR turns the colors off; a locale that isn't UTF-8 gets ASCII marks and frame.
-UI=""; UC=""; UU=""; UI_OPEN=""
-if [ -t 1 ] && [ -z "${PAIR_BG:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
-  UI=1; [ -n "${NO_COLOR:-}" ] || UC=1
-  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) UU=1 ;; esac
-fi
-ui_c() { if [ -n "$UC" ]; then printf '\033[%sm%s\033[0m' "$1" "$2"; else printf '%s' "$2"; fi; }   # <SGR> <text>
-ui_g() { # <done|now|todo|fail|warn>: a step's mark
-  local u a c
-  case $1 in
-    done) u='✓'; a='[ok]'; c=32 ;; now) u='●'; a='[..]'; c=36 ;; todo) u='○'; a='[  ]'; c=2 ;;
-    fail) u='✗'; a='[!!]'; c=31 ;; *) u='!'; a='[!]'; c=33 ;;
-  esac
-  if [ -n "$UU" ]; then ui_c "$c" "$u"; else ui_c "$c" "$a"; fi
-}
-ui_nl() { [ -z "$UI_OPEN" ] || { echo; UI_OPEN=""; }; }   # (a step still on its line: the next output starts below it)
-ui_step() { # <n> <done|now|fail> <text> [<the plain line, off a terminal>]
-  if [ -z "$UI" ]; then [ -z "${4:-}" ] || echo "$4"; return 0; fi
-  if [ -n "$UI_OPEN" ]; then printf '\r\033[K'; UI_OPEN=""; fi   # (the step that was going on: its line, now done)
-  local t="$3"; [ "$2" != now ] || t="$(ui_c 1 "$3")"
-  printf '  %s %s  %s' "$(ui_g "$2")" "$(ui_c 2 "$1/4")" "$t"
-  if [ "$2" = now ]; then UI_OPEN=1; else echo; fi
-}
-ui_line() { # <ok|warn|err|detail> <text>: a result or a detail (off a terminal: the text as it always was)
-  if [ -z "$UI" ]; then echo "$2"; return 0; fi
-  ui_nl
-  if [ "$1" = ok ]; then printf '  %s %s\n' "$(ui_g "done")" "$(ui_c 32 "$2")"
-  elif [ "$1" = warn ]; then printf '  %s %s\n' "$(ui_g warn)" "$(ui_c 33 "$2")"
-  elif [ "$1" = err ]; then printf '  %s %s\n' "$(ui_g fail)" "$(ui_c 31 "$2")"
-  else printf '         %s\n' "$(ui_c 2 "$2")"; fi
-}
-ui_box() { # <line>...: a frame around them (a line with CODE in it in bold), on a terminal only
-  local l s w=0 h="" i tl tr bl br hz vt
-  ui_nl
-  for l in "$@"; do (( ${#l} <= w )) || w=${#l}; done; w=$((w + 4))
-  if [ -n "$UU" ]; then tl='╭' tr='╮' bl='╰' br='╯' hz='─' vt='│'; else tl='+' tr='+' bl='+' br='+' hz='-' vt='|'; fi
-  for ((i = 0; i < w; i++)); do h+="$hz"; done
-  printf '\n  %s\n' "$(ui_c 2 "$tl$h$tr")"
-  for l in "$@"; do
-    if [[ $l == *CODE* ]]; then s="$(ui_c '1;36' "$l")"; else s="$l"; fi
-    printf '  %s  %s%*s  %s\n' "$(ui_c 2 "$vt")" "$s" $(( w - 4 - ${#l} )) '' "$(ui_c 2 "$vt")"
-  done
-  printf '  %s\n\n' "$(ui_c 2 "$bl$h$br")"
-}
-ui_arrow() { if [ -n "$UU" ]; then printf '⇄'; else printf '<->'; fi; }
-ui_dot() { if [ -n "$UU" ]; then printf ' · '; else printf ', '; fi; }
-ui_ind() { [ -z "$UI" ] || printf '  '; }   # (a prompt's indent, on a terminal)
+. "$plugin/lib/ui/ui.sh"   # how pairing looks in a terminal (ui_*)
 jq="$(command -v jq || true)"; [ -n "$jq" ] || { [ -x /usr/bin/jq ] && jq=/usr/bin/jq; } || true
 if [ -z "$jq" ]; then
   case " $* " in *" pair "*" --check "*) echo "needs the owner: jq (macOS 15+ ships /usr/bin/jq; on Linux install it with your package manager)"; exit 1 ;; esac
@@ -576,8 +534,9 @@ cli_check() { # <ok fn> <warn fn>
 }
 do_check() { # <accept: 1, or "" for --no-accept>
   local accept=$1 needs=0 b ips fk
-  c_ok() { printf '%s%s\n' "$(ui_c 32 'ok    ')" "$*"; }; c_warn() { printf '%s%s\n' "$(ui_c 33 'warn  ')" "$*"; }
-  c_need() { printf '%s%s\n' "$(ui_c 31 'needs the owner: ')" "$*"; needs=$((needs + 1)); }
+  c_ok() { if [ -n "$UI" ]; then ui_check ok "$*"; else echo "ok    $*"; fi; }; c_warn() { if [ -n "$UI" ]; then ui_check warn "$*"; else echo "warn  $*"; fi; }
+  c_need() { if [ -n "$UI" ]; then ui_check need "$*"; else echo "needs the owner: $*"; fi; needs=$((needs + 1)); }
+  [ -z "$UI" ] || ui_head "Ready to pair?" "what this machine needs; nothing is changed"
   c_ok "jq: $jq"
   if command -v ssh-keygen >/dev/null 2>&1; then c_ok "OpenSSH: $(command -v ssh-keygen)"; else c_need "OpenSSH (ssh-keygen): install it with your package manager"; fi
   if b="$(ds_backend 2>/dev/null)"; then c_ok "finding machines on the LAN: $b"; else c_need "$(ds_backend 2>&1 >/dev/null)"; fi
@@ -607,6 +566,11 @@ do_check() { # <accept: 1, or "" for --no-accept>
     elif [ "$my_os" = linux ] && { [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || ! { command -v zenity >/dev/null 2>&1 || command -v kdialog >/dev/null 2>&1; }; }; then
       c_warn "no desktop with zenity or kdialog here: the owner confirms in a terminal on this machine (agent-bridge pair --confirm, an SSH login is fine), which shows this machine's code too"
     fi
+  fi
+  if [ -n "$UI" ]; then
+    echo
+    if (( needs )); then printf '  %s\n' "$(ui_c '1;31' "Not ready yet: $needs to fix first (marked $(if [ -n "$UU" ]; then echo '✗'; else echo '[!!]'; fi) above)")"; echo; return 1; fi
+    printf '  %s\n' "$(ui_c '1;32' "Ready to pair")"; ui_wrap 2 "Run this here and on the other machine, at about the same time:"; echo; ui_cmd "agent-bridge pair" ""; echo; return 0
   fi
   if (( needs )); then echo "Not ready to pair: $needs thing(s) above need the owner first."; return 1; fi
   echo "Ready to pair: run 'agent-bridge pair' here and on the other machine at about the same time."
@@ -689,7 +653,7 @@ do_pair() {
   if [ -n "$bg" ]; then
     worker_alive && die "a pairing is already running here (agent-bridge pair --status, or --cancel)"
     # What would stop it, before the other machine is asked to start: said now, with what the owner does about it
-    local pre prc=0; pre="$(do_check "$accept")" || prc=$?
+    local pre prc=0; pre="$(UI=""; do_check "$accept")" || prc=$?
     grep -E '^(warn|needs)' <<< "$pre" || true
     if (( prc )); then
       rm -f "$state_dir/confirm" "$state_dir/cancel"
@@ -738,7 +702,7 @@ pair_fleet() {
   (( failed == 0 ))
 }
 
-PUBS=(); WATCH=""; NEW_KEY=""; APPLIED=""; RAW=""; OK_AT=0; CODE_PID=""
+PUBS=(); WATCH=""; NEW_KEY=""; APPLIED=""; RAW=""; OK_AT=0; CODE_PID=""; TELL_C=""; TELL_TO=""; TELLING=""
 # --- Pairing by address: pair --host <ssh target> ---
 # Two machines that can't hear each other's mDNS (a VPN, another subnet) can still pair when this one already has an
 # SSH login on the other: the announcements each side would send on the LAN are carried over that login instead. This
@@ -800,13 +764,15 @@ pair_cleanup() {
   local p left=$(( OK_AT + 6 - $(date +%s) ))
   [ -z "$CODE_PID" ] || kill "$CODE_PID" 2>/dev/null   # this machine's code window: the pairing is over
   rm -f "$state_dir/code"
+  if [ -n "$NEW_KEY" ] && [ -z "$APPLIED" ]; then rm -f "$NEW_KEY" "$NEW_KEY.pub"; fi
   # Keep "<self>_ok" up a few seconds after it went out, so the other side sees it even when this side ends first
+  [ -z "$TELLING" ] || ui_wait "Letting $TELL_TO know"
   (( OK_AT == 0 || left <= 0 )) || sleep "$left"
+  [ -z "$TELLING" ] || ui_clear
   for p in ${PUBS[@]+"${PUBS[@]}"}; do ds_unpublish "$p"; done
   [ -z "$WATCH" ] || ds_unpublish "$WATCH"
   [ -z "$RELAY_PID" ] || { kill "$RELAY_PID" 2>/dev/null; RELAY_PID=""; }
   [ -z "$RAW" ] || rm -f "$RAW" "$RAW.new"
-  if [ -n "$NEW_KEY" ] && [ -z "$APPLIED" ]; then rm -f "$NEW_KEY" "$NEW_KEY.pub"; fi
   rm -f "$state_dir/pid"
 }
 # The code from the owner, for pair --confirm: typed at this terminal, or into a dialog on this machine's desktop.
@@ -858,7 +824,7 @@ ask_owner_code() {
       printf '%s\nCode: ' "$msg" > /dev/tty
     fi
     IFS= read -r c < /dev/tty
-    if [ -n "$net" ]; then printf '%sLet %s in from %s only (Enter), or from all of %s (w)? ' "$(ui_ind)" "$peer" "$from" "$net" > /dev/tty; IFS= read -r w < /dev/tty; [ "$w" != w ] || wide=1; fi
+    if [ -n "$net" ]; then if [ -n "$UI" ]; then ui_q_net "$peer" "$from" "$net"; else printf 'Let %s in from %s only (Enter), or from all of %s (w)? ' "$peer" "$from" "$net"; fi > /dev/tty; IFS= read -r w < /dev/tty; [ -z "$UI" ] || case $w in [Yy]|[Yy][Ee][Ss]) w=w ;; *) w="" ;; esac; [ "$w" != w ] || wide=1; fi
   elif command -v osascript >/dev/null 2>&1; then
     out="$(osascript -e 'on run argv' -e 'if item 2 of argv is "" then' -e 'set b to {"Cancel", "Pair"}' -e 'else' \
       -e 'set b to {"Cancel", "Pair: all of " & item 2 of argv, "Pair"}' -e 'end if' \
@@ -901,9 +867,25 @@ show_code_window() { # <peer> <code, "123 456"> <seconds to show it>
   fi
 }
 st() { { echo "phase=$1"; shift; (( $# == 0 )) || printf '%s\n' "$@"; } > "$st_file.tmp" && mv -f "$st_file.tmp" "$st_file"; }   # phase, then key=value lines
+# This side stops after it committed and before it applied: "<self>_no" says so, so the other one needn't wait for its
+# time to run out. It names this side's commitment, so one from another pairing doesn't count; it stops a pairing, as
+# anything on the LAN already could, and never confirms one. (An older agent-bridge doesn't read it, and waits.)
+tell_no() { # <why: no (the owner's answer) or stopped>
+  [ -n "$TELL_C" ] && [ -z "$APPLIED" ] || return 0
+  PUBS+=("$(ds_publish "${self}_no" "$PT" 22 v=1 "name=$self" "to=$TELL_TO" "c=$TELL_C" "why=$1" 2>/dev/null)") || true
+  TELL_C=""; TELLING=1; OK_AT=$(date +%s)
+}
+check_no() { # <peer> <its commitment>: did it stop?
+  local l w; l="$(latest "${1}_no")"
+  [ -n "$l" ] && [ "$(ds_get "$l" to)" = "$self" ] && [ "$(ds_get "$l" c)" = "$2" ] || return 0
+  TELL_C=""; w="stopped the pairing"; [ "$(ds_get "$l" why)" != no ] || w="answered no"
+  if [ -n "$APPLIED" ]; then fail "$1 $w. This machine had said yes already and let it in: agent-bridge unpair $1 takes that back"
+  else fail "$1 $w. Nothing was written"; fi
+}
 fail() {
   st failed "reason=$*"
-  if [ -n "$UI" ] && [ -t 2 ]; then ui_nl; printf '\n  %s %s\n' "$(ui_g fail)" "$(ui_c 31 "pairing stopped: $*")" >&2; else say "pairing stopped: $*"; fi
+  case $* in "not confirmed"*|"the code entered"*) tell_no no ;; *) tell_no stopped ;; esac
+  if [ -n "$UI" ] && [ -t 2 ]; then ui_stopped "$*"; else say "pairing stopped: $*"; fi
   exit 1
 }
 check_cancel() { [ ! -e "$state_dir/cancel" ] || fail "cancelled"; }
@@ -919,7 +901,7 @@ ver_hint() {
 pair_run() {
   local peer=$1 network=$2 accept=$3 timeout=$4 fleet_only=${5:-} deadline line c n fk="" fl=""
   trap pair_cleanup EXIT
-  trap 'exit 1' INT TERM
+  trap 'tell_no stopped; [ -z "$UI" ] || ui_stopped cancelled; exit 1' INT TERM
   # What would stop the pairing goes through fail: the reason lands in the state file (pair --bg, pair --status say it)
   if fk="$(fleet_hex)"; then fl="$(fleet_id "$fk")"; else fk=""; [ -z "$fleet_only" ] || fail "no fleet key here (agent-bridge fleet join)"; fi
   deadline=$(( $(date +%s) + timeout ))
@@ -950,9 +932,10 @@ pair_run() {
   PUBS+=("$(ds_publish "$self" "$PT" 22 v=1 "name=$self" "os=$my_os" "host=$my_host" ${fl:+"fl=$fl"} ${peer:+"want=$peer"})") || fail "couldn't announce this machine on the LAN (mDNS)"
   st looking "self=$self"
   if [ -n "$UI" ]; then
-    printf '\n  %s  %s\n' "$(ui_c 1 'agent-bridge pair')" "$(ui_c 2 "$self ($my_os, $my_user@$my_host, $ips)")"
-    ui_line detail "Run 'agent-bridge pair' on the other machine now."; echo
-    ui_step 1 now "Looking for machines on the LAN"
+    ui_head "Pair two machines" "this one is $self$(ui_dot)$ips"
+    printf '  %s\n\n' "Now run this on the other machine:"
+    ui_cmd "agent-bridge pair" ""; echo
+    ui_step 1 now "Waiting for the other machine"
   else echo "Pairing as $self ($my_os, $my_user@$my_host, $ips). Run 'agent-bridge pair' on the other machine now."; fi
 
   # 1. The other machine: the one named, or the only one pairing (waiting a moment in case a second one shows up)
@@ -966,13 +949,17 @@ pair_run() {
       if [ "$nc" = 1 ]; then (( since )) || since=$(date +%s); (( $(date +%s) - since >= 3 )) && { peer="$cands"; break; }
       elif (( nc > 1 )); then
         if is_tty && [ -z "${PAIR_BG:-}" ]; then
-          ui_nl; echo "$(ui_ind)Machines pairing now: $(paste -sd' ' - <<< "$cands")"; printf '%sPair with which one? ' "$(ui_ind)" > /dev/tty; read -r peer < /dev/tty
+          if [ -n "$UI" ]; then
+            ui_clear; ui_q "More than one machine is pairing. Which one?"; while IFS= read -r c; do printf '      %s\n' "$(ui_c 36 "$c")"; done <<< "$cands"
+            printf '\n    Its name: ' > /dev/tty
+          else echo "Machines pairing now: $(paste -sd' ' - <<< "$cands")"; printf 'Pair with which one? ' > /dev/tty; fi
+          read -r peer < /dev/tty
           grep -qx "$peer" <<< "$cands" || fail "'$peer' isn't one of them"; break
         fi
         fail "more than one machine is pairing ($(paste -sd, - <<< "$cands")): run agent-bridge pair <name>"
       else since=0; fi
     fi
-    sleep 1
+    sleep 1; ui_tick "$deadline"
   done
   valid_name "$peer" || fail "the other machine's name isn't usable: '$peer'"
   case "$peer-" in "$self-"*) fail "'$peer' starts with this machine's name and a dash: job folders could collide; rename one (\"self\")" ;; esac
@@ -982,7 +969,7 @@ pair_run() {
     case "$peer-" in "$n-"*) fail "'$peer' starts with '$n-', a peer already here: job folders could collide" ;; esac
     case "$n-" in "$peer-"*) fail "'$n', a peer already here, starts with '$peer-': job folders could collide" ;; esac
   done
-  if [ -n "$UI" ]; then ui_step 1 "done" "Looking for machines on the LAN"; ui_step 2 "done" "Found $peer"; else echo "Found $peer."; fi
+  if [ -n "$UI" ]; then ui_step 1 "done" "Found $peer"; ui_step 2 now "Exchanging public keys with $peer"; else echo "Found $peer."; fi
   st found "peer=$peer"
 
   # 2. This side's key for that peer, and the commitment
@@ -997,12 +984,14 @@ pair_run() {
   PUBS+=("$(ds_publish "${self}_c" "$PT" 22 v=1 "name=$self" "to=$peer" "os=$my_os" "user=$my_user" "host=$my_host" "ip=$ips" "hk=$hk" "ck=$ck" "tr=$tier" "c=$my_c" ${my_ab:+"ab=$my_ab"} ${fl:+"fl=$fl"})")
   [ -n "${PUBS[${#PUBS[@]}-1]}" ] || fail "couldn't announce this machine on the LAN (the line above says why)"
 
+  TELL_C="$my_c"; TELL_TO="$peer"
+
   local pc_line p_os p_user p_host p_ip p_hk p_ck p_c
   while :; do
     check_cancel; (( $(date +%s) < deadline )) || fail "$peer didn't get as far as committing"
     pc_line="$(latest "${peer}_c")"
     [ -n "$pc_line" ] && [ "$(ds_get "$pc_line" to)" = "$self" ] && [ "$(ds_get "$pc_line" name)" = "$peer" ] && break
-    sleep 1
+    sleep 1; ui_tick "$deadline"
   done
   p_os="$(ds_get "$pc_line" os)"; p_user="$(ds_get "$pc_line" user)"; p_host="$(ds_get "$pc_line" host)"; p_ip="$(ds_get "$pc_line" ip)"
   p_hk="$(ds_get "$pc_line" hk)"; p_ck="$(ds_get "$pc_line" ck)"; p_c="$(ds_get "$pc_line" c)"; p_tr="$(ds_get "$pc_line" tr)"
@@ -1020,14 +1009,14 @@ pair_run() {
   [ -n "${PUBS[${#PUBS[@]}-1]}" ] || fail "couldn't announce this machine on the LAN (the line above says why)"
   local pr_line p_n
   while :; do
-    check_cancel; (( $(date +%s) < deadline )) || fail "$peer didn't reveal"
+    check_cancel; check_no "$peer" "$p_c"; (( $(date +%s) < deadline )) || fail "$peer didn't reveal"
     [ "$(ds_get "$(latest "${peer}_c")" c)" = "$p_c" ] || fail "$peer's commitment changed (it restarted pairing): run pair again on both machines"
     pr_line="$(latest "${peer}_r")"
     if [ -n "$pr_line" ] && [ "$(ds_get "$pr_line" to)" = "$self" ]; then
       [ "$(ds_get "$pr_line" c)" = "$p_c" ] || fail "$peer's reveal belongs to another commitment: run pair again on both machines"
       break
     fi
-    sleep 1
+    sleep 1; ui_tick "$deadline"
   done
   p_n="$(ds_get "$pr_line" n)"
   [[ $p_n =~ ^[0-9a-f]{32}$ ]] || fail "$peer's reveal has no usable nonce"
@@ -1068,8 +1057,9 @@ pair_run() {
   st code "peer=$peer" "peer_os=$p_os" "peer_user=$p_user" "peer_host=$p_host" "peer_addresses=$p_ip" \
     "peer_host_key=$( [ "$p_hk" = - ] && echo 'none (it only connects out)' || fp_of "$p_hk")" "accept_from=$( [ "$hk" = - ] && echo '-' || echo "$from")"
   if [ -n "$UI" ]; then
+    ui_step 2 "done" "Exchanged public keys with $peer"
     ui_step 3 now "$( [ -n "$fleet_ok" ] && echo "Check the fleet key" || echo "Check the code")"
-    local bl=("Pairing $self $(ui_arrow) $peer" "$p_os$(ui_dot)$p_user@$p_host$(ui_dot)$p_ip")
+    local bl=("Pairing $self $(ui_arrow) $peer" "$(ui_os "$p_os")$(ui_dot)$p_user@$p_host$(ui_dot)$p_ip")
     [ "$p_hk" = - ] || bl+=("host key  $(fp_of "$p_hk")")
     [ "$hk" = - ] || bl+=("let in    $from")
     if [ -z "$fleet_ok" ] && is_tty; then bl+=("" "CODE   $(show_code "$code")"); ui_box "${bl[@]}" > /dev/tty; else ui_box "${bl[@]}"; fi
@@ -1097,20 +1087,20 @@ pair_run() {
     if [ -n "$UI" ]; then ui_step 3 "done" "Both machines hold fleet $fl's key: no code needed."; else echo "Both machines hold fleet $fl's key: no code needed."; fi
     flog "pair $peer ($p_os, $p_user@$p_host, $p_ip): fleet key verified, letting it in from $from"
   elif is_tty && [ -z "${PAIR_BG:-}" ]; then
-    printf '%sDoes %s show the same code? [y/N] ' "$(ui_ind)" "$peer" > /dev/tty
+    if [ -n "$UI" ]; then ui_q_code "$peer"; else printf 'Does %s show the same code? [y/N] ' "$peer"; fi > /dev/tty
     local ans; read -r ans < /dev/tty
     case $ans in y|Y|yes|YES) ok=1 ;; esac
     [ -n "$ok" ] || fail "not confirmed. Nothing was written"
     local net; net="$( [ "$hk" = - ] || wide_net "$p_ip" "$from")"
     if [ -n "$net" ]; then
-      printf '%sLet %s in from %s only (Enter), or from all of %s, its network, if it moves between addresses there (w)? ' "$(ui_ind)" "$peer" "$from" "$net" > /dev/tty
-      read -r ans < /dev/tty; [ "$ans" != w ] || { from="$net"; ui_line detail "Letting $peer in from $from."; }
+      if [ -n "$UI" ]; then ui_q_net "$peer" "$from" "$net"; else printf 'Let %s in from %s only (Enter), or from all of %s, its network, if it moves between addresses there (w)? ' "$peer" "$from" "$net"; fi > /dev/tty
+      read -r ans < /dev/tty; [ -z "$UI" ] || case $ans in [Yy]|[Yy][Ee][Ss]) ans=w ;; *) ans="" ;; esac; [ "$ans" != w ] || { from="$net"; [ -n "$UI" ] || echo "Letting $peer in from $from."; }
     fi
-    [ -z "$UI" ] || { echo; ui_step 3 "done" "The code matches"; }
+    [ -z "$UI" ] || { echo; ui_step 3 "done" "You confirmed the code"; export SUDO_PROMPT="  ? Your password on $self, so its SSH server lets $peer in: "; }
   else
     echo "Waiting for the owner: agent-bridge pair --confirm (the owner types the code $peer shows)"
     while :; do
-      check_cancel; (( $(date +%s) < deadline )) || fail "not confirmed within ${timeout}s. Nothing was written"
+      check_cancel; check_no "$peer" "$p_c"; (( $(date +%s) < deadline )) || fail "not confirmed within ${timeout}s. Nothing was written"
       if [ -s "$state_dir/confirm" ]; then
         local got shown want wide; got="$(head -1 "$state_dir/confirm" | tr -dc 0-9)"; shown="$(sed -n 's/^shown=//p' "$state_dir/confirm" | head -1)"
         wide="$(sed -n 's/^wide=//p' "$state_dir/confirm" | head -1)"; rm -f "$state_dir/confirm"
@@ -1128,9 +1118,10 @@ pair_run() {
     done
   fi
 
-  # 6. Write this side's files
+  # 6. Write this side's files (not when the other side said no while this one was being asked)
+  check_no "$peer" "$p_c"
   st applying "peer=$peer"
-  ui_step 4 now "Applying, then testing the link"
+  ui_step 4 now "Setting up this machine"
   APPLIED=1
   local sshd_line=""
   valid_key "$p_ck" && signer_set "$peer" "$p_ck"   # (its messages are signed with that key)
@@ -1152,24 +1143,26 @@ pair_run() {
   # The other side sends "_ok" only after its own owner confirmed there and answered its sudo or UAC prompt: wait for it
   # as long as the pairing itself may take, and two minutes more for that prompt
   local ok_line af wait_until=$(( deadline + 120 ))
-  if [ -n "$fleet_ok" ]; then ui_line detail "Waiting for $peer to finish..."; else ui_line detail "Waiting for $peer's owner to confirm there too..."; fi
+  if [ -n "$UI" ]; then ui_wait "$( [ -n "$fleet_ok" ] && echo "Waiting for $peer to finish" || echo "Waiting for the yes on $peer")"
+  elif [ -n "$fleet_ok" ]; then ui_line detail "Waiting for $peer to finish..."; else ui_line detail "Waiting for $peer's owner to confirm there too..."; fi
   while :; do
-    check_cancel
+    check_cancel; check_no "$peer" "$p_c"
     ok_line="$(latest "${peer}_ok")"
     [ -n "$ok_line" ] && [ "$(ds_get "$ok_line" to)" = "$self" ] && break
-    (( $(date +%s) < wait_until )) || { st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=unknown: $peer didn't confirm in time (agent-bridge $peer ping shows whether it did; else run pair again on both)"; ui_line warn "$peer didn't confirm in time."; return 0; }
-    sleep 1
+    (( $(date +%s) < wait_until )) || { st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=unknown: $peer didn't confirm in time (agent-bridge $peer ping shows whether it did; else run pair again on both)"; if [ -n "$UI" ]; then ui_clear; ui_line warn "No yes from $peer in time"; ui_wrap 4 "This machine is set up, but $peer may not be (someone there answered no, or didn't answer). Run agent-bridge $peer ping to see, or agent-bridge pair again on both machines." 0; echo; else echo "$peer didn't confirm in time."; fi; return 0; }
+    sleep 1; ui_tick "$wait_until"
   done
-  [ -z "$UI" ] || ui_step 4 "done" "Applied here, and $peer confirmed there"
+  [ -z "$UI" ] || ui_step 4 "done" "Set up here, and confirmed on $peer"
   af="$(ds_get "$ok_line" af)"
   if [ "$p_hk" != - ] && [ -n "$af" ] && [ "$af" != - ] && valid_list valid_cidr "$af"; then cfg_set_peer "$peer" "$p_os" "$p_host" "$p_ip" "$( [ "$hk" != - ] && echo "bridge-$self")" "$af"; fi
   if [ "$p_hk" = - ]; then st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=$peer connects to this machine; this machine doesn't connect to it (it paired with --no-accept)"; ui_line ok "Paired: $peer can now reach $self."; return 0; fi
   if [ "${AGENT_BRIDGE_PAIR_PING:-}" = skip ]; then st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=not checked"; ui_line ok "Paired with $peer."; return 0; fi
-  local rc=1 out=""
+  local rc=1 out="" _t; ui_wait "Testing the link to $peer"
   for _ in $(seq 1 12); do
     out="$(AGENT_BRIDGE_DISCOVERY=off "$plugin/bin/agent-bridge" "$peer" ping 2>&1)" && { rc=0; break; }
-    sleep 5
+    for _t in 1 2 3 4 5; do sleep 1; ui_tick; done
   done
+  ui_clear
   # The ping goes this way only: when this machine's sshd wasn't updated, the other one can't come back in
   if (( rc == 0 )) && [[ "$sshd_line" == "sshd: NOT updated"* ]]; then
     st "done" "peer=$peer" "sshd=$sshd_line" "link=one way: this machine reaches $peer, $peer can't reach this machine until its sshd lets it in" "ping=$(tail -1 <<< "$out")"
@@ -1178,8 +1171,9 @@ pair_run() {
     return 1
   elif (( rc == 0 )); then
     st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=up" "ping=$(tail -1 <<< "$out")"
-    ui_line ok "Paired, and the link works: $(tail -1 <<< "$out")"
-    ui_line detail "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)."
+    if [ -n "$UI" ]; then ui_paired "$peer"; return 0; fi
+    echo "Paired, and the link works: $(tail -1 <<< "$out")"
+    echo "Next, in a project: agent-bridge $peer doctor (its repo there is found by itself the first time)."
   else
     st "done" "peer=$peer" ${sshd_line:+"sshd=$sshd_line"} "link=down: $(tail -1 <<< "$out")"
     ui_line warn "Paired, but $peer doesn't answer over SSH yet: $(tail -1 <<< "$out")"
@@ -1192,15 +1186,18 @@ do_unpair() {
   local p="" yes=""
   while (( $# )); do case $1 in --yes|-y) yes=1; shift ;; -*) die "unpair <peer> [--yes]" ;; *) p="$1"; shift ;; esac; done
   valid_name "$p" || die "unpair <peer> [--yes]"
-  echo "This removes, on this machine only: the bridge-$p host-key pin, the 'Host bridge-$p' block, $p in $user_cfg, the"
-  echo "authorized_keys line tagged '$(ak_tag "$p")', and the key $(key_file "$p"). sshd's allow list is left as it is."
+  if [ -n "$UI" ]; then ui_head "Unpair $p" "on this machine only"; ui_wrap 2 "$p will no longer be able to connect to this machine, and this machine forgets $p." 0; echo; fi
+  { echo "This removes, on this machine only: the bridge-$p host-key pin, the 'Host bridge-$p' block, $p in $user_cfg, the"
+  echo "authorized_keys line tagged '$(ak_tag "$p")', and the key $(key_file "$p"). sshd's allow list is left as it is."; } | if [ -n "$UI" ]; then ui_wrap 2 "$(paste -sd' ' -)"; else cat; fi
   if [ -z "$yes" ]; then
     is_tty || die "add --yes to remove them (the owner's decision)"
-    printf 'Remove them? [y/N] ' > /dev/tty; local ans; read -r ans < /dev/tty
-    case $ans in y|Y|yes) ;; *) echo "Nothing removed."; exit 0 ;; esac
+    if [ -n "$UI" ]; then echo; ui_q "Remove $p?"; ui_opt y "yes, remove it"; ui_opt n "no, keep it"; printf '\n    Type y or n: '; else printf 'Remove them? [y/N] '; fi > /dev/tty
+    local ans; read -r ans < /dev/tty
+    case $ans in y|Y|yes) ;; *) if [ -n "$UI" ]; then printf '\n  %s %s\n\n' "$(ui_g todo)" "Nothing was removed"; else echo "Nothing removed."; fi; exit 0 ;; esac
   fi
   kh_rm "$p"; sc_rm "$p"; ak_rm "$p"; cfg_rm_peer "$p"; signer_set "$p" ""
   rm -f "$(key_file "$p")" "$(key_file "$p").pub" "$cache_dir/$p.addr"
+  if [ -n "$UI" ]; then echo; ui_line ok "$p is unpaired here"; echo; ui_wrap 2 "To finish, run this on $p too:" 0; echo; ui_cmd "agent-bridge unpair $self" ""; echo; return 0; fi
   echo "Unpaired $p here. Run 'agent-bridge unpair $self' on $p too."
 }
 

@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 $Plugin = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
 if (-not $OnWindows) { $Plugin = (& sh -c 'cd "$1" && pwd -P' _ $Plugin) }   # its real folder, not a link to it
-function Stop-Usage([string]$m) { [Console]::Error.WriteLine("agent-bridge: $m"); exit 2 }
+function Stop-Usage([string]$m) { . (Join-Path $PSScriptRoot '../ui/ui.ps1'); if (-not (Write-UiErr $m)) { [Console]::Error.WriteLine("agent-bridge: $m") }; exit 2 }
 $what = if ($args.Count) { [string]$args[0] } else { '' }   # "integrate" or "install-cli"
 $cli = ''; $mode = 'install'
 foreach ($a in @($args | Select-Object -Skip 1)) { switch ($a) { '--dry-run' { $mode = 'dry' } '--uninstall' { $mode = 'uninstall' } '--status' { $mode = 'status' } '--auto' { $mode = 'auto' } '--fix' { $mode = 'fix' } default { if ($a.StartsWith('-')) { Stop-Usage 'integrate <codex|antigravity|gemini|grok> [--dry-run|--uninstall] | integrate --status | install-cli [--dry-run|--uninstall|--status|--fix]' }; $cli = $a } } }
@@ -164,8 +164,6 @@ if ($what -eq 'install-cli') {
         'auto' {   # from the plugin's session hook: quiet, and never in the owner's way
             # (one-way trust, kept by itself: a key here that only served as a way back goes; lib/pair/trust.ps1, logged)
             try { & (Join-Path $Plugin 'lib/pair/trust.ps1') --quiet *> $null } catch { }
-            # (each machine keeps itself up to date: a signed release at most once a day, in the background; update.ps1 --self)
-            try { Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Plugin 'lib/integrate/update.ps1'), '--self') -WindowStyle Hidden | Out-Null } catch { }
             if (Test-Path -LiteralPath $NoCli) { exit 0 }
             if ((Test-Path -LiteralPath $Wrapper) -and -not (Get-Item -LiteralPath $Wrapper -Force).LinkType -and -not (Test-Ours $Wrapper) -and -not ($OnWindows -and [IO.File]::ReadAllText($Wrapper).Contains('agent-bridge.ps1'))) { exit 0 }
             try { [void](Install-Cli *>&1) } catch { }

@@ -33,7 +33,7 @@ On both machines: [install](install.md) the plugin, then
 agent-bridge pair --check
 ```
 
-Do what any `needs the owner:` line says first. The usual ones:
+Do what any line marked `✗` says first (`needs the owner:` when its output isn't a terminal). The usual ones:
 
 - **Windows:** the SSH server, once, in an elevated PowerShell 7 (`& '<plugin>\setup\enable-ssh-windows.ps1'`, no
   arguments: it installs and hardens OpenSSH Server and lets nobody in yet), and the network marked Private.
@@ -52,11 +52,14 @@ agent-bridge pair
 ```
 
 ```
-  agent-bridge pair  laptop (macos, me@laptop.local, 192.0.2.10)
-         Run 'agent-bridge pair' on the other machine now.
+  ⇄ Pair two machines  this one is laptop · 192.0.2.10
 
-  ✓ 1/4  Looking for machines on the LAN
-  ✓ 2/4  Found buildbox
+  Now run this on the other machine:
+
+    agent-bridge pair
+
+  ✓ 1/4  Found buildbox
+  ✓ 2/4  Exchanged public keys with buildbox
   ● 3/4  Check the code
 
   ╭─────────────────────────────────────────────────╮
@@ -68,28 +71,34 @@ agent-bridge pair
   │  CODE   482 913                                 │
   ╰─────────────────────────────────────────────────╯
 
-  Does buildbox show the same code? [y/N]
+  ? Does buildbox show the same code?
+      y  yes, the codes match
+      n  no, or I'm not sure (nothing is changed)
+
+    Type y or n:
 ```
 
 In a terminal, pairing shows its steps, and the code in a frame, in color (`NO_COLOR=1` turns the colors off; a
 terminal that isn't UTF-8 gets an ASCII frame). Piped, or run by an agent (`pair --bg`), it prints the same steps as
 plain lines, and never the code.
 
-Compare the two screens. Answer `y` on each **only if both show the same code**. If they differ, answer `N`:
-something else answered, or one side restarted (nothing is written on a side that says no). After `y` you may be
+Compare the two screens. Answer `y` on each **only if both show the same code**. If they differ, answer `n`:
+something else answered, or one side restarted (nothing is written on a side that says no). The other machine is told
+at once and stops too; if its owner had already said yes, it says how to take that back (`agent-bridge unpair`). After `y` you may be
 asked whether to let the other machine in from its whole network instead (see [Who is let in](#who-is-let-in)), then
 for your password (sudo; on Windows a UAC prompt), and you'll see:
 
 ```
-  ✓ 3/4  The code matches
-  ● 4/4  Applying, then testing the link
-         Pinned buildbox's host key as bridge-buildbox, added 'Host bridge-buildbox' to ~/.ssh/config, and buildbox to ~/.config/agent-bridge/peers.json.
+  ✓ 3/4  You confirmed the code
+  ● 4/4  Setting up this machine
+         Pinned buildbox's host key as bridge-buildbox, added 'Host bridge-buildbox' to ~/.ssh/config, and
+         buildbox to ~/.config/agent-bridge/peers.json.
          Let buildbox's key in from 192.0.2.20 (~/.ssh/authorized_keys).
          sshd: allows me from 192.0.2.20
-         Waiting for buildbox's owner to confirm there too...
-  ✓ 4/4  Applied here, and buildbox confirmed there
-  ✓ Paired, and the link works: buildbox up rtt_ms=4 os=windows ...
-         Next, in a project: agent-bridge buildbox doctor (its repo there is found by itself the first time).
+  ◐ Waiting for the yes on buildbox  6:12 left
+  ✓ 4/4  Set up here, and confirmed on buildbox
+
+  ✓ Paired with buildbox, and the link works
 ```
 
 With more than two machines pairing at once, name the one you want: `agent-bridge pair buildbox`.

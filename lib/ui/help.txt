@@ -1,0 +1,24 @@
+# Connect machines
+pair --check|see if this machine is ready to pair
+pair|pair with another machine (run it on both)
+peers|which machines are up, and how busy they are
+doctor|check the link both ways, with a fix for each problem
+unpair <peer>|forget a machine
+# Run work on another machine
+job <name> -c '<cmd>'|send your commit there and run a command on it
+logs <name> --follow|watch a job's output
+wait <name>|wait for a job to finish
+fetch <name>|bring back the commits a job made
+done <name>|clean up a finished job
+# Talk to the agents there
+msg <session> "<text>"|send a message (or to "any")
+inbox|messages that came here
+task new "<title>"|hand over a task and follow it
+# See what's going on
+monitor|every machine, agent and job, live
+sessions|the agents that are running now
+digest|what needs someone's attention
+# This machine
+setup|connect agent-bridge to your agent tools
+update|get the latest version
+config|the settings in use

@@ -3,7 +3,7 @@
 # agent-bridge link id | listen [--relay none|n0] [--port <udp>] [--to 127.0.0.1:<port>] | status
 # The PowerShell twin of link.sh (read its header): the off-LAN path, experimental, through ab-link (tools/ab-link).
 $ErrorActionPreference = 'Stop'
-function Stop-Usage([string]$m) { [Console]::Error.WriteLine("agent-bridge: $m"); exit 2 }
+function Stop-Usage([string]$m) { . (Join-Path $PSScriptRoot '../ui/ui.ps1'); if (-not (Write-UiErr $m)) { [Console]::Error.WriteLine("agent-bridge: $m") }; exit 2 }
 $cfgFile = if ($env:AGENT_BRIDGE_CONFIG) { $env:AGENT_BRIDGE_CONFIG } else { Join-Path (Join-Path $(if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HOME '.config' }) 'agent-bridge') 'peers.json' }
 $AbLink = if ($env:AGENT_BRIDGE_AB_LINK) { $env:AGENT_BRIDGE_AB_LINK } else { (Get-Command ab-link -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
 function Assert-AbLink { if (-not $AbLink -or -not (Test-Path -LiteralPath $AbLink -PathType Leaf)) { Stop-Usage "ab-link isn't here: build it (cargo build --release in the plugin's tools/ab-link) and put it on PATH, or set AGENT_BRIDGE_AB_LINK to it" } }

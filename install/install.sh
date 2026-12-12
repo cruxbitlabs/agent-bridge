@@ -22,7 +22,8 @@ set -eu
 
 REPO="${AGENT_BRIDGE_REPO:-https://github.com/cruxbitlabs/agent-bridge.git}"
 # The release key (agent-bridge-release): a release is installed only when its tag verifies against it
-SIGNERS='agent-bridge-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMjJkMyZFyyi70Pax1tv6LWYWyq69npKp/UN43HsJpRy'
+SIGNERS='agent-bridge-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMjJkMyZFyyi70Pax1tv6LWYWyq69npKp/UN43HsJpRy
+agent-bridge-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBAfh0ptvAZXKVgpuQO10hr4YC7We611GISU/os+QetJ'
 [ -z "${AGENT_BRIDGE_TEST_SIGNERS:-}" ] || SIGNERS="$(cat "$AGENT_BRIDGE_TEST_SIGNERS")"   # (the tests' own key)
 
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}/agent-bridge"
@@ -41,8 +42,20 @@ while [ $# -gt 0 ]; do
     *) echo "install.sh: unknown option $1 (--help)" >&2; exit 2 ;;
   esac
 done
+# How it looks: in a terminal, steps with marks (NO_COLOR: without colors); piped, the plain lines. (Its own few lines:
+# it runs before there is a lib/ui/ui.sh to use, and in plain sh.)
+tty=""; if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then tty=1; fi
+paint() { if [ -n "$tty" ] && [ -z "${NO_COLOR:-}" ]; then printf '\033[%sm%s\033[0m' "$1" "$2"; else printf '%s' "$2"; fi; }
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) m_ok='✓'; m_no='✗'; m_go='◐'; m_ab='⇄' ;; *) m_ok='[ok]'; m_no='[!!]'; m_go='[..]'; m_ab='<->' ;; esac
+open=""
+now() { [ -z "$tty" ] || { printf '  %s %s' "$(paint 36 "$m_go")" "$1"; open=1; }; }   # a step that is going on
+ok() { [ -z "$tty" ] || { [ -z "$open" ] || printf '\r\033[K'; open=""; printf '  %s %s\n' "$(paint 32 "$m_ok")" "$1"; }; }   # ...and done
 say() { printf '%s\n' "agent-bridge install: $*"; }
-die() { printf '%s\n' "agent-bridge install: $*" >&2; exit 1; }
+die() {
+  if [ -n "$tty" ] && [ -t 2 ]; then [ -z "$open" ] || printf '\r\033[K'; printf '\n  %s %s\n    %s\n\n' "$(paint 31 "$m_no")" "$(paint '1;31' "Not installed")" "$*" >&2
+  else printf '%s\n' "agent-bridge install: $*" >&2; fi
+  exit 1
+}
 os="$(uname -s)"
 case $os in Darwin|Linux) ;; MINGW*|MSYS*|CYGWIN*) die "this is the macOS/Linux installer: on Windows use install.ps1 (irm https://cruxbitlabs.github.io/agent-bridge/install.ps1 | iex)" ;; *) die "$os isn't supported (macOS and Linux; Windows has install.ps1)" ;; esac
 [ "$(id -u)" != 0 ] || [ -n "${AGENT_BRIDGE_ALLOW_ROOT:-}" ] || die "don't run it as root: it installs for your own user, without sudo"
@@ -51,6 +64,8 @@ if [ "$mode" = uninstall ]; then
   [ -x "$CUR/bin/agent-bridge" ] || die "nothing to uninstall here ($CUR isn't an agent-bridge)"
   exec "$CUR/bin/agent-bridge" uninstall
 fi
+
+[ -z "$tty" ] || printf '\n  %s %s\n\n' "$(paint '1;94' "$m_ab")" "$(paint 1 "Installing agent-bridge")"
 
 # 1. What it needs (it installs none of it: it says how)
 hint() { # <tool>
@@ -69,6 +84,7 @@ fi
 # git's SSH signing (verify-tag with an SSH key) needs git 2.34 and ssh-keygen -Y (OpenSSH 8.2)
 gv="$(git --version | sed -n 's/^git version \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')"
 set -- $gv; [ "${1:-0}" -gt 2 ] || { [ "${1:-0}" -eq 2 ] && [ "${2:-0}" -ge 34 ]; } || die "git ${1:-?}.${2:-?} is too old to check a signed release (2.34 or later)"
+ok "This machine has what it needs"
 
 # 2. The release: the newest v<version> tag (or --version), from git itself (no API, no rate limit)
 vsort() { sort -t. -k1,1n -k2,2n -k3,3n -k4,4n; }
@@ -99,7 +115,7 @@ fi
 mkdir -p "$REL"
 tmp="$REL/.tmp-$want-$$"; rm -rf "$REL"/.tmp-*   # (what an interrupted run left)
 trap 'rm -rf "$tmp" "$tmp.signers"' EXIT INT TERM
-say "fetching agent-bridge $want"
+if [ -n "$tty" ]; then now "Downloading agent-bridge $want"; else say "fetching agent-bridge $want"; fi
 git -c advice.detachedHead=false clone -q --depth 1 --branch "v$want" "$REPO" "$tmp" 2>/dev/null || die "couldn't fetch v$want from $REPO"
 printf '%s\n' "$SIGNERS" > "$tmp.signers"
 git -C "$tmp" -c gpg.ssh.allowedSignersFile="$tmp.signers" verify-tag "v$want" > /dev/null 2>&1 \
@@ -107,6 +123,7 @@ git -C "$tmp" -c gpg.ssh.allowedSignersFile="$tmp.signers" verify-tag "v$want" >
 [ "$(git -C "$tmp" rev-parse HEAD)" = "$(git -C "$tmp" rev-parse "v$want^{commit}")" ] || die "the clone isn't at v$want: nothing installed"
 [ "$(ver_of "$tmp")" = "$want" ] || die "v$want's plugin.json says $(ver_of "$tmp"): nothing installed"
 rm -f "$tmp.signers"
+ok "Downloaded agent-bridge $want, and its signature is genuine"
 
 # 4. In place: the release, the link the command runs, the command on PATH
 rm -rf "$REL/$want"; mv "$tmp" "$REL/$want"; trap - EXIT INT TERM
@@ -115,7 +132,11 @@ bash "$REL/$want/lib/integrate/integrate.sh" install-cli > /dev/null || die "the
 # (the two newest releases stay: a way back if this one misbehaves)
 vers="$(ls "$REL" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | vsort)"; n="$(printf '%s\n' "$vers" | grep -c . || true)"
 if [ "${n:-0}" -gt 2 ]; then printf '%s\n' "$vers" | head -n "$((n - 2))" | while read -r old; do [ "$old" = "$want" ] || rm -rf "${REL:?}/$old"; done; fi
-say "installed agent-bridge $want ($REL/$want); the command is ~/.local/bin/agent-bridge (open a new terminal if it isn't found)"
+if [ -n "$tty" ]; then
+  ok "Installed: the command is agent-bridge (open a new terminal if it isn't found)"
+  # (the welcome screen, unless setup is next, which ends with what to do then; a release from before it has none)
+  if [ -z "$setup" ] && [ "$mode" != update ] && [ -f "$REL/$want/lib/ui/welcome.sh" ]; then "$REL/$want/bin/agent-bridge" || true; fi
+else say "installed agent-bridge $want ($REL/$want); the command is ~/.local/bin/agent-bridge (open a new terminal if it isn't found)"; fi
 
 # 5. The agent CLIs on this machine, each wired in if you say so (asked once each)
 if [ -n "$setup" ]; then

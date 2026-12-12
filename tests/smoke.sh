@@ -60,17 +60,17 @@ export AGENT_BRIDGE_DISCOVERY=off   # never the real LAN; section 8 uses a folde
 command -v jq >/dev/null 2>&1 || { echo "jq is needed"; exit 2; }
 
 echo "== 1. syntax"
-for f in "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/peer/serve.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/lib/integrate/*.sh "$root"/setup/*.sh "$root"/tests/*.sh; do
+for f in "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/peer/serve.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/lib/integrate/*.sh "$root"/lib/ui/*.sh "$root"/setup/*.sh "$root"/tests/*.sh; do
   check "bash -n ${f#"$root"/}" bash -n "$f"
 done
 if command -v shellcheck >/dev/null 2>&1; then
-  check "shellcheck (warnings)" shellcheck -s bash -S warning -e SC2154,SC2088 "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/peer/serve.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/lib/integrate/*.sh "$root"/setup/*.sh
+  check "shellcheck (warnings)" shellcheck -s bash -S warning -e SC2154,SC2088 "$root"/bin/agent-bridge "$root"/lib/peer/posix.sh "$root"/lib/peer/serve.sh "$root"/lib/job/*.sh "$root"/lib/pair/*.sh "$root"/lib/discovery/*.sh "$root"/lib/activity/*.sh "$root"/lib/integrate/*.sh "$root"/lib/ui/*.sh "$root"/setup/*.sh
 else echo "skip  shellcheck (not installed)"; fi
 # macOS's regex (bash's =~, grep -E, sed -E) refuses a repeat count over 255 (RE_DUP_MAX), where glibc's takes it: a
 # pattern like {0,2000} matches nothing there, silently. Longer limits go in a length check.
 check "no regex repeat count over 255 (macOS rejects it)" sh -c "! grep -noE '\{[0-9]*,[0-9]{4,}\}|\{[0-9]*,[3-9][0-9][0-9]\}|\{[0-9]*,2[6-9][0-9]\}|\{[0-9]*,25[6-9]\}' '$root/bin/agent-bridge' '$root'/lib/*/*.sh '$root'/lib/*/*.awk '$root'/install/install.sh '$root'/setup/*.sh"
 if [ -n "$have_pwsh" ]; then
-  for f in "$root"/bin/*.ps1 "$root"/lib/peer/*.ps1 "$root"/lib/job/*.ps1 "$root"/lib/pair/*.ps1 "$root"/lib/discovery/*.ps1 "$root"/lib/activity/*.ps1 "$root"/lib/integrate/*.ps1 "$root"/lib/msg/*.ps1 "$root"/setup/*.ps1; do
+  for f in "$root"/bin/*.ps1 "$root"/lib/peer/*.ps1 "$root"/lib/job/*.ps1 "$root"/lib/pair/*.ps1 "$root"/lib/discovery/*.ps1 "$root"/lib/activity/*.ps1 "$root"/lib/integrate/*.ps1 "$root"/lib/msg/*.ps1 "$root"/lib/ui/*.ps1 "$root"/setup/*.ps1; do
     check "PowerShell parser ${f#"$root"/}" pwsh -NoProfile -Command "\$e = \$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$f', [ref]\$null, [ref]\$e); if (\$e) { \$e | ForEach-Object { \$_.Message }; exit 1 }"
   done
 else echo "skip  PowerShell parser (no pwsh)"; fi
@@ -590,8 +590,9 @@ pair_flow() { # <label> <client a> <client b> [wrong]
   if [ -n "${4:-}" ]; then
     expect_out "$L: pair --confirm takes no code from an agent" "takes no code" as "$A" "$2" pair --confirm "$ca"
     expect_out "$L: a cancelled dialog confirms nothing" "not confirmed" owner_types "" "$A" "$2" pair --confirm
-    owner_types 000000 "$A" "$2" pair --confirm > /dev/null & as "$B" "$3" pair --cancel > /dev/null &
-    wait; sleep 2
+    owner_types 000000 "$A" "$2" pair --confirm > /dev/null
+    for i in $(seq 1 15); do grep -q '^phase=failed' "$B/cache/agent-bridge/pair/state" && break; sleep 1; done
+    expect_out "$L: the other machine hears the no at once" "alpha answered no. Nothing was written" as "$B" "$3" pair --status
     expect_out "$L: a wrong code stops the pairing" "isn't this machine's" as "$A" "$2" pair --status
     check "$L: and nothing was written: no pin" test ! -e "$A/ssh/known_hosts"
     check "$L: no key" test ! -e "$A/ssh/agent_bridge_beta_ed25519"
@@ -823,9 +824,48 @@ ptyrun() { if [ "$pty" = linux ]; then script -qc "$1" /dev/null; else script -q
 if [ -n "$pty" ]; then
   pc="AGENT_BRIDGE_SELF=alpha AGENT_BRIDGE_DISCOVERY=off bash '$root/lib/pair/pair.sh' pair --check --no-accept"
   x="$(ptyrun "env TERM=xterm $pc" 2>&1 < /dev/null)"
-  case $x in *$'\033[32mok    \033[0m'*) ok "pair --check on a terminal: its ok prefix in color" ;; *) bad "pair --check on a terminal: no color"; printf '%s\n' "$x" | head -3 | sed 's/^/      /' ;; esac
+  case $x in *'Ready to pair?'*$'\033[32m'*'This machine'*'Not ready yet: 1 to fix'*) ok "pair --check on a terminal: a checklist in color" ;; *) bad "pair --check on a terminal: no color"; printf '%s\n' "$x" | head -3 | sed 's/^/      /' ;; esac
   x="$(ptyrun "env TERM=xterm NO_COLOR=1 $pc" 2>&1 < /dev/null)"
-  case $x in *$'\033'*) bad "pair --check on a terminal with NO_COLOR: color codes" ;; *ok\ \ \ \ this\ machine:*) ok "pair --check on a terminal with NO_COLOR: plain, the same lines" ;; *) bad "pair --check with NO_COLOR: $x" ;; esac
+  case $x in *$'\033'*) bad "pair --check on a terminal with NO_COLOR: color codes" ;; *'Ready to pair?'*'This machine'*'Not ready yet: 1 to fix'*) ok "pair --check on a terminal with NO_COLOR: the same checklist, no colors" ;; *) bad "pair --check with NO_COLOR: $x" ;; esac
+  # The welcome screen (no command, on a terminal), the same in both clients; piped, the full help as always
+  echo '{"self":"alpha","default_peer":"beta","peers":{"beta":{"ssh":"bridge-beta","os":"linux"}}}' > "$T/welcome.json"
+  for c in sh ${have_pwsh:+ps}; do
+    w="'$AB'"; [ "$c" = sh ] || w="pwsh -NoProfile -File '$root/bin/agent-bridge.ps1'"
+    x="$(ptyrun "env -u AGENT_BRIDGE_SELF TERM=xterm NO_COLOR=1 LC_ALL=en_US.UTF-8 AGENT_BRIDGE_CONFIG='$T/welcome.json' $w" 2>&1 < /dev/null)"
+    case $x in *"▐▓▌▐▓▌▐▓▓▓▓▓▌▐▓▓▓▓▌▐▓▌ ▐▓▌"*"alpha"*"beta  Linux · default"*"agent-bridge peers"*) ok "welcome ($c): the logo, this machine, its peers, what next" ;; *) bad "welcome ($c)"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+    x="$(ptyrun "env TERM=xterm NO_COLOR=1 AGENT_BRIDGE_CONFIG='$T/none.json' $w" 2>&1 < /dev/null)"
+    case $x in *"no machines yet"*"agent-bridge pair --check"*) ok "welcome ($c): no peers yet: how to pair" ;; *) bad "welcome ($c), no peers"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+    x="$(ptyrun "env TERM=xterm NO_COLOR=1 $w help" 2>&1 < /dev/null)"
+    case $x in *"wait-reply"*) bad "help ($c): the full one on a terminal" ;; *"Connect machines"*"pair --check"*"help --all"*) ok "help on a terminal ($c): the short one" ;; *) bad "help ($c)"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+    expect_out "help --all ($c): every command" "wait-reply <id>" sh -c "$w help --all"
+    x="$(ptyrun "env TERM=xterm NO_COLOR=1 AGENT_BRIDGE_DISCOVERY=off AGENT_BRIDGE_TEST_LOCAL=1 AGENT_BRIDGE_CONFIG='$T/welcome.json' $w peers" 2>&1 < /dev/null)"
+    case $x in *"Your machines"*"beta"*" cores"*) ok "peers on a terminal ($c): a row per machine" ;; *) bad "peers on a terminal ($c)"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+    expect_out "no command, piped ($c): the full help" "wait-reply <id>" sh -c "$w"
+    # A mistake: what was meant, or how it goes; piped, the one plain line
+    x="$(ptyrun "env TERM=xterm NO_COLOR=1 AGENT_BRIDGE_CONFIG='$T/welcome.json' $w peer" 2>&1 < /dev/null)"
+    case $x in *"There's no command 'peer'"*"agent-bridge peers"*"did you mean this?"*) ok "a mistyped command on a terminal ($c): what was meant" ;; *) bad "a mistyped command ($c)"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+    expect_out "a mistyped command, piped ($c): the plain line" "agent-bridge: unknown command 'peer' (agent-bridge help)" sh -c "AGENT_BRIDGE_CONFIG='$T/welcome.json' $w peer 2>&1"
+    # doctor, jobs and the monitor: restyled on a terminal, with the same exit codes
+    if [ ! -d "$T/look" ]; then
+      git init -q -b main "$T/look"; git -C "$T/look" -c user.email=s@example.com -c user.name=S commit -q --allow-empty -m one; git clone -q "$T/look" "$T/look-peer"
+      printf '{"self":"alpha","peers":{"beta":{"ssh":"b","os":"%s","repo":"%s"}}}' "$([ "$(uname -s)" = Darwin ] && echo macos || echo linux)" "$T/look-peer" > "$T/look.json"
+    fi
+    lk="cd '$T/look' && env -u AGENT_BRIDGE_SELF TERM=xterm NO_COLOR=1 AGENT_BRIDGE_DISCOVERY=off AGENT_BRIDGE_TEST_LOCAL=1 AGENT_BRIDGE_CONFIG='$T/look.json' XDG_CACHE_HOME='$T/look-cache' XDG_STATE_HOME='$T/look-state' $w"
+    sh -c "$lk sync look" > /dev/null 2>&1
+    x="$(ptyrun "$lk job look -c 'echo hi there'; echo rc=\$?" 2>&1 < /dev/null)"
+    case $x in *"Job look"*"hi there"*"passed"*"look passed on beta"*"rc=0"*) ok "job on a terminal ($c): its output, then passed" ;; *) bad "job on a terminal ($c)"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+    x="$(ptyrun "$lk job look -c 'exit 3'; echo rc=\$?" 2>&1 < /dev/null)"
+    case $x in *"failed, exit 3"*"look failed on beta (exit 3)"*"rc=3"*) ok "job on a terminal ($c): failed, with its exit code" ;; *) bad "a failed job on a terminal ($c)"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+    x="$(ptyrun "$lk ls" 2>&1 < /dev/null)"
+    case $x in *"Your jobs on beta"*"look "*"failed (exit 3)"*) ok "ls on a terminal ($c): a job per row" ;; *) bad "ls on a terminal ($c)"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+    expect_out "ls, piped ($c): the plain line" "job=look state=exit=3" sh -c "$lk ls"
+    x="$(ptyrun "$lk doctor" 2>&1 < /dev/null)"
+    case $x in *"Checking beta"*"This machine"*"Everything works"*|*"Checking beta"*"This machine"*"to fix (marked"*) ok "doctor on a terminal ($c): a checklist" ;; *) bad "doctor on a terminal ($c)"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+    x="$(ptyrun "$lk monitor --once" 2>&1 < /dev/null)"
+    case $x in *"Machines"*"alpha"*"(this one)"*"Agents"*"Jobs"*"failed"*"look"*"Recent activity"*) ok "monitor --once on a terminal ($c): its sections" ;; *) bad "monitor on a terminal ($c)"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+  done
+  x="$(ptyrun "env TERM=xterm NO_COLOR=1 LC_ALL=en_US.UTF-8 bash -c 'UI_LOCALE=\$LC_ALL; export LC_ALL=C; . \"$root/lib/ui/ui.sh\"; ui_box \"a ⇄ b\" plain'" 2>&1 < /dev/null)"
+  case $x in *"│  a ⇄ b  │"*"│  plain  │"*) ok "a frame in a UTF-8 terminal: drawn lines, its right side straight" ;; *) bad "the UTF-8 frame"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
 else echo "skip  the terminal look of pair (no script command for a pty here)"; fi
 # A pairing that can't start says why, at once, and pair --status keeps the reason
 bgfail() { # <client> <label> <env> <reason>
@@ -1975,6 +2015,10 @@ if [ -z "$win" ]; then (
   check "install.sh: the command is in ~/.local/bin" grep -q 'written by agent-bridge install-cli' "$IT/home/.local/bin/agent-bridge"
   check "install.sh: one PATH line in the login profile" test "$(plines)" = 1
   expect_out "install.sh: the command runs it" "agent-bridge $iv" "${IE[@]}" "$IT/home/.local/bin/agent-bridge" version
+  if [ -n "$pty" ]; then
+    x="$(ptyrun "env $(printf "'%s' " "${IE[@]:1}") TERM=xterm NO_COLOR=1 sh '$IT/src/install/install.sh' --no-setup --force" 2>&1 < /dev/null)"
+    case $x in *"Installing agent-bridge"*"This machine has what it needs"*"its signature is genuine"*"Installed"*"agent-bridge pair"*) ok "install.sh on a terminal: its steps, then the welcome screen" ;; *) bad "install.sh on a terminal"; printf '%s\n' "$x" | sed 's/^/      /' ;; esac
+  fi
   I --force > /dev/null; check "install.sh: a second run adds nothing twice" test "$(plines)" = 1
   expect_out "install.sh --update: up to date" "up to date ($iv)" I --update
   itag "$IT/other" s "$iv"; rm -rf "$ID/releases/$iv"; ln -sfn /nonexistent "$ID/current"
@@ -2034,6 +2078,70 @@ for c in sh ${have_pwsh:+ps}; do
   A="$T/auto-$c-foreign"; mkdir -p "$A/.local/bin"; echo mine > "$A/.local/bin/agent-bridge"; hk "$A"
   check "auto ($c): a file that isn't agent-bridge's stays as it is" test "$(cat "$A/.local/bin/agent-bridge")" = mine -a ! -e "$A/.local/share/agent-bridge/current" -a ! -e "$A/.zprofile"
 done
+
+# Updating a plugin from a marketplace (update.sh, update.ps1), with a stand-in for Claude Code's CLI: the newest signed
+# release is installed although newer commits follow it, a session's start does it by itself once a day, and the owner
+# is told. 9.0.0 is installed, 9.1.0 is the signed release, and an unsigned 9.2.0 sits on top of it
+if [ -z "$win" ]; then
+  UT="$T/upd"; mkdir -p "$UT/src" "$UT/bin"; tar -C "$root" --exclude=.git --exclude=dist -cf - . | tar -C "$UT/src" -xf -
+  ssh-keygen -q -t ed25519 -N '' -C test -f "$UT/key"; printf 'tester namespaces="git" %s\n' "$(cut -d' ' -f1,2 "$UT/key.pub")" > "$UT/src/.claude-plugin/release-signers"
+  ug() { git -C "$UT/src" -c gpg.format=ssh -c user.signingkey="$UT/key" -c user.email=t@t -c user.name=t "$@"; }
+  uv() { sed "s/\"version\": *\"[0-9.]*\"/\"version\": \"$1\"/" "$UT/src/.claude-plugin/plugin.json" > "$UT/p.json" && cat "$UT/p.json" > "$UT/src/.claude-plugin/plugin.json"; ug add -A; ug commit -qm "$1"; }
+  ug init -q -b main; uv 9.0.0; uv 9.1.0; ug tag -s -m v9.1.0 v9.1.0; uv 9.2.0
+  cat > "$UT/bin/claude" <<'EOF'
+#!/bin/sh
+# a stand-in for Claude Code's CLI: $U is this test's folder
+case "$*" in
+  "plugin list --json") cat "$U/list.json" ;;
+  "plugin marketplace list --json") printf '[{"name":"m","installLocation":"%s"}]' "$U/loc" ;;
+  "plugin marketplace update m") git -C "$U/loc" pull -q ;;
+  "plugin update agent-bridge@m --scope user")
+    v="$(sed -n 's/.*"version": *"\([0-9.]*\)".*/\1/p' "$U/loc/.claude-plugin/plugin.json" | head -1)"
+    mkdir -p "$U/cache/$v"; tar -C "$U/loc" --exclude=.git -cf - . | tar -C "$U/cache/$v" -xf -
+    printf '[{"id":"agent-bridge@m","scope":"user","version":"%s","installPath":"%s"}]' "$v" "$U/cache/$v" > "$U/list.json" ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod +x "$UT/bin/claude"
+  for c in sh ${have_pwsh:+ps}; do
+    U="$UT/$c"; mkdir -p "$U/cache/9.0.0" "$U/home"; git clone -q "$UT/src" "$U/loc"; ug archive main~2 | tar -C "$U/cache/9.0.0" -xf -
+    printf '[{"id":"agent-bridge@m","scope":"user","version":"9.0.0","installPath":"%s"}]' "$U/cache/9.0.0" > "$U/list.json"
+    ue() { env -u AGENT_BRIDGE_CLI -u LOCALAPPDATA U="$U" HOME="$U/home" XDG_STATE_HOME="$U/state" XDG_DATA_HOME="$U/data" XDG_CONFIG_HOME="$U/config" PATH="$UT/bin:$PATH" "$@"; }
+    if [ "$c" = sh ]; then up=("$U/cache/9.0.0/bin/agent-bridge"); else up=(pwsh -NoProfile -File "$U/cache/9.0.0/bin/agent-bridge.ps1"); fi
+    expect_out "update ($c): --check names the signed release, not the newer commit" "9.1.0 is out" ue "${up[@]}" update --check
+    expect_out "update ($c): a session's start hears of it" "version 9.1.0 is out, and this machine runs 9.0.0" ue sh -c 'echo "{}" | "$@" hook mail --agent claude' _ "${up[@]}"
+    mkdir -p "$U/data/agent-bridge"; ln -s "$U/cache/9.0.0" "$U/data/agent-bridge/current"   # (the command is in place already: the look for a new version mustn't depend on that)
+    echo '{}' | ue "${up[@]}" hook session-start --agent claude > /dev/null 2>&1
+    for i in $(seq 1 40); do [ -s "$U/state/agent-bridge/update-done" ] && break; sleep 1; done
+    check "update ($c): a session's start installs the signed release by itself" test "$(jq -r '.[0].version' "$U/list.json")" = 9.1.0
+    check "update ($c): the marketplace's clone is back on its branch" test "$(git -C "$U/loc" symbolic-ref --short HEAD)" = main
+    check "update ($c): and the owner is told once" test "$(cat "$U/state/agent-bridge/update-done" 2>/dev/null)" = "9.0.0 9.1.0" -a ! -e "$U/state/agent-bridge/update-available"
+    echo '{}' | ue "${up[@]}" hook session-start --agent claude > /dev/null 2>&1; sleep 2
+    check "update ($c): at most once a day" test "$(grep -c '^---' "$U/state/agent-bridge/update.log")" = 1
+    ssh-keygen -q -t ed25519 -N '' -C other -f "$U/other"; git -C "$U/loc" -c gpg.format=ssh -c user.signingkey="$U/other" -c user.email=t@t -c user.name=t tag -s -m v9.3.0 v9.3.0
+    expect_out "update ($c): a newer release signed with a key it doesn't know is named, not installed" "9.3.0 is out, but no release key this copy knows signed it" ue "${up[@]}" update --check
+    if [ -n "$pty" ]; then
+      rm -f "$U/state/agent-bridge/update-done"; echo 99.0.0 > "$U/state/agent-bridge/update-available"; w="'$AB'"; [ "$c" = sh ] || w="pwsh -NoProfile -File '$root/bin/agent-bridge.ps1'"
+      x="$(ptyrun "env -u AGENT_BRIDGE_CLI -u LOCALAPPDATA HOME='$U/home' XDG_STATE_HOME='$U/state' TERM=xterm NO_COLOR=1 $w help" 2>&1 < /dev/null)"
+      case $x in *"agent-bridge 99.0.0 is out"*"agent-bridge update"*"Connect machines"*) ok "update ($c): a terminal says a newer version is out" ;; *) bad "update ($c): no word of it in a terminal"; printf '%s\n' "$x" | head -8 | sed 's/^/      /' ;; esac
+      check "update ($c): piped output doesn't change" sh -c "! env -u AGENT_BRIDGE_CLI HOME='$U/home' XDG_STATE_HOME='$U/state' $w help 2>&1 | grep -q 'is out'"
+    fi
+  done
+fi
+
+# tools/release.sh signs only with a key the release before this one lists (installed copies would refuse it otherwise)
+if [ -z "$win" ]; then
+  RT="$T/reltool"; mkdir -p "$RT"; tar -C "$root" --exclude=.git --exclude=dist -cf - . | tar -C "$RT" -xf -
+  rg_() { git -C "$RT" -c commit.gpgsign=false -c gpg.format=ssh -c user.signingkey="$RT.old" -c user.email=t@t -c user.name=t "$@"; }
+  for k in old new; do ssh-keygen -q -t ed25519 -N '' -C "$k" -f "$RT.$k"; done
+  rl() { printf 'agent-bridge-release namespaces="git" %s\n' "$(cut -d' ' -f1,2 "$RT.$1.pub")"; }
+  rl old > "$RT/.claude-plugin/release-signers"; rg_ init -q; rg_ add -A; rg_ commit -qm one; rg_ tag -s -m v0.0.1 v0.0.1
+  rl new >> "$RT/.claude-plugin/release-signers"; rg_ commit -qam two
+  expect_out "release.sh: a key the last release doesn't list signs nothing" "installed copies don't know this machine's release key yet" env AGENT_BRIDGE_RELEASE_KEY="$RT.new" bash "$RT/tools/release.sh"
+  check "release.sh: and makes no tag" test "$(git -C "$RT" tag -l | wc -l | tr -d ' ')" = 1
+  rg_ config user.email t@t; rg_ config user.name t
+  expect_out "release.sh: a key the last release lists signs" "(signed)" env AGENT_BRIDGE_RELEASE_KEY="$RT.old" bash "$RT/tools/release.sh"
+fi
 
 # setup and uninstall (lib/integrate/setup.sh): stand-in CLIs that only log, a temp HOME, and AGENT_BRIDGE_SETUP_PATH so
 # that nothing on this machine's PATH (or a login shell's) is found or run

@@ -11,7 +11,7 @@
 #                     switch it: that is the owner's or the admin's choice, in Claude Code)
 $ErrorActionPreference = 'Stop'
 $Plugin = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
-function Stop-Usage([string]$m) { [Console]::Error.WriteLine("agent-bridge: $m"); exit 2 }
+function Stop-Usage([string]$m) { . (Join-Path $PSScriptRoot '../ui/ui.ps1'); if (-not (Write-UiErr $m)) { [Console]::Error.WriteLine("agent-bridge: $m") }; exit 2 }
 $mode = 'update'; $selfRun = $false
 foreach ($a in $args) { switch ($a) { '--check' { $mode = 'check' } '--auto' { $mode = 'auto' } '--self' { $mode = 'self' } '--self-run' { $mode = 'update'; $selfRun = $true } default { Stop-Usage 'update [--check | --auto]' } } }
 
@@ -32,19 +32,34 @@ function Test-Release([string]$Dir, [string]$Rev) {
     }
     $false
 }
+# The newest signed release among a folder's tags (update.sh's newest_release)
+function Get-NewestRelease([string]$Dir) {
+    $tags = @(git -C $Dir tag -l 'v*' 2>$null | Where-Object { $_ -match '^v\d{1,4}(\.\d{1,4}){1,3}$' } | Sort-Object { [version]$_.Substring(1) } -Descending)
+    foreach ($t in $tags) {
+        git -C $Dir -c "gpg.ssh.allowedSignersFile=$Pinned" verify-tag $t *> $null; if ($LASTEXITCODE) { continue }
+        $v = try { [string]((git -C $Dir show "${t}:.claude-plugin/plugin.json" 2>$null) -join "`n" | ConvertFrom-Json).version } catch { '' }
+        if ($v -ceq $t.Substring(1)) { return $t }
+    }
+    ''
+}
+# What the owner is told (update.sh's tell_available and tell_done)
+$St = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }
+$AvailFile = Join-Path $St 'update-available'
+function Set-Available([string]$V) { if (Test-Older $mine $V) { [void](New-Item -ItemType Directory -Force $St); [IO.File]::WriteAllText($AvailFile, "$V`n") } else { Remove-Item -LiteralPath $AvailFile -Force -ErrorAction SilentlyContinue } }
+function Set-Done([string]$V) { Remove-Item -LiteralPath $AvailFile -Force -ErrorAction SilentlyContinue; if ($selfRun) { [IO.File]::WriteAllText((Join-Path $St 'update-done'), "$mine $V`n") } }
 if ($mode -eq 'self') {
     # (at most once a day, and never in the way: a quiet run whose output goes to the state folder's update.log)
-    $st = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }
     [void](New-Item -ItemType Directory -Force $st)
     $relInstall = $Plugin -match '[\\/]agent-bridge[\\/]releases[\\/]\d'   # (a release install.ps1 put there updates itself; a developer's clone doesn't)
     if (((Test-Path -LiteralPath (Join-Path $Plugin '.git')) -and -not $relInstall) -or -not $HasPinned) { exit 0 }
     if ($Plugin -match '[\\/](scoop[\\/]apps|Cellar)[\\/]agent-bridge[\\/]') { exit 0 }   # (Scoop's or Homebrew's: they update it)
-    $stamp = Join-Path $st 'update-checked'
+    $stamp = Join-Path $st $(if ($relInstall) { 'update-checked-release' } else { 'update-checked' })
     $last = try { [long]([IO.File]::ReadAllLines($stamp)[0]) } catch { 0 }
     if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $last -lt 86400) { exit 0 }
     [IO.File]::WriteAllText($stamp, "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n")
     $log = Join-Path $st 'update.log'
-    & pwsh -NoProfile -File $PSCommandPath --self-run *>> $log
+    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath --self-run *>> $log
+    if ($LASTEXITCODE) { [IO.File]::WriteAllText($stamp, "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 82800)`n") }   # (it couldn't: again in an hour, not tomorrow)
     exit 0
 }
 if ($selfRun) { "--- $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') update --self" }
@@ -66,10 +81,15 @@ if ($Plugin -match '[\\/]agent-bridge[\\/]releases[\\/]\d') {
     if (-not (Test-Path -LiteralPath $inst)) { Stop-Usage "$Plugin came from install.ps1 but has no install/install.ps1: run the installer again" }
     $repo = "$(git -C $Plugin remote get-url origin 2>$null)"; if (-not $repo) { $repo = 'https://github.com/cruxbitlabs/agent-bridge.git' }
     if ($mode -eq 'auto') { "agent-bridge $mine was installed by install.ps1: it updates itself (agent-bridge update, and once a day by itself from a session's start)"; exit 0 }
-    if ($mode -eq 'check') {
+    if ($mode -eq 'check' -or $selfRun) {
         $tags = @(git ls-remote --tags --refs $repo 'v*' 2>$null | ForEach-Object { if ($_ -match 'refs/tags/v(\d+(\.\d+){1,3})$') { [version]$Matches[1] } })
         if (-not $tags) { Stop-Usage "couldn't read the releases (offline?)" }
-        $latest = $tags | Sort-Object | Select-Object -Last 1
+        $latest = $tags | Sort-Object | Select-Object -Last 1; Set-Available "$latest"
+        if ($selfRun) {
+            if ([version]$mine -ge $latest) { "agent-bridge $mine is up to date (install.ps1)."; exit 0 }
+            $env:AGENT_BRIDGE_REPO = $repo; & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $inst -Update
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }; Set-Done "$latest"; exit 0
+        }
         if ([version]$mine -lt $latest) { "agent-bridge $mine (install.ps1): $latest is out: agent-bridge update" } else { "agent-bridge $mine (install.ps1): up to date" }
         exit 0
     }
@@ -142,6 +162,16 @@ if ($loc) {
     $s = try { ((Get-Content -LiteralPath (Join-Path $loc '.claude-plugin/marketplace.json') -Raw | ConvertFrom-Json).plugins | Where-Object { $_.name -eq 'agent-bridge' } | Select-Object -First 1).source } catch { $null }
     if ($s -is [string]) { $latest = Get-Ver (Join-Path $loc ($s -replace '^\./', '')) }
 }
+# What counts is the newest signed release, not the newest commit (update.sh says why)
+$rel = ''
+if ($HasPinned -and $loc -and (Test-Path -LiteralPath (Join-Path $loc '.git'))) {
+    git -C $loc fetch -q --tags 2>$null
+    $rel = Get-NewestRelease $loc; if ($rel) { $latest = $rel.Substring(1) }
+    # (a newer tag none of this copy's keys signed: never installed, and never passed over in silence)
+    $odd = [string](@(git -C $loc tag -l 'v[0-9]*' | Where-Object { $_ -match '^v\d{1,4}(\.\d{1,4}){1,3}$' } | ForEach-Object { [version]$_.Substring(1) } | Sort-Object) | Select-Object -Last 1)
+    if ($odd -and $rel -and (Test-Older $rel.Substring(1) $odd) -and (Test-Older $mine $odd)) { [Console]::Error.WriteLine("agent-bridge: $odd is out, but no release key this copy knows signed it: not installed (docs/install.md, Updating, says what to do)") }
+}
+if ($latest) { Set-Available $latest }
 if ($mode -eq 'check') {
     if (-not $latest) { "agent-bridge $mine ($id): the $mkt marketplace doesn't say its version here: agent-bridge update gets the latest" }
     elseif (Test-Older $mine $latest) { "agent-bridge $mine ($id): $latest is out: agent-bridge update" }
@@ -152,15 +182,24 @@ if ($latest -and -not (Test-Older $mine $latest)) { "agent-bridge $mine is up to
 # Only a release: the marketplace's clone must sit on a commit a signed tag points at
 if ($HasPinned) {
     if (-not $loc -or -not (Test-Path -LiteralPath (Join-Path $loc '.git'))) { Stop-Usage "the $mkt marketplace isn't a git clone here, so its release can't be verified: nothing updated" }
-    git -C $loc fetch -q --tags 2>$null
-    if (-not (Test-Release $loc 'HEAD')) { Stop-Usage "the $mkt marketplace's newest commit isn't a signed release (no tag on it that release-signers verifies): nothing updated" }
+    if (-not $rel) { Stop-Usage "the $mkt marketplace has no signed release (no tag that release-signers verifies): nothing updated" }
+}
+# Claude Code installs what the marketplace's clone holds: that is the release for this one update, then its branch again
+$back = ''
+if ($rel -and "$(git -C $loc rev-parse HEAD)" -ne "$(git -C $loc rev-parse "$rel^{commit}")") {
+    if (git -C $loc status --porcelain --untracked-files=no) { Stop-Usage "the $mkt marketplace's clone ($loc) has changes of its own: nothing updated" }
+    $back = "$(git -C $loc symbolic-ref -q --short HEAD)"; if (-not $back) { $back = "$(git -C $loc rev-parse HEAD)" }
+    git -C $loc checkout -q --detach $rel 2>$null
+    if ($LASTEXITCODE) { git -C $loc checkout -q $back 2>$null; Stop-Usage "couldn't put the $mkt marketplace's clone on ${rel}: nothing updated" }
 }
 # No -y: a marketplace-declared install command is shown to a person and confirmed, never accepted for them
-$out = @(claude plugin update $id --scope $scope 2>&1)
-if ($LASTEXITCODE) { Stop-Usage "claude plugin update $id failed: $(@($out | Where-Object { "$_".Trim() }) | Select-Object -Last 1)" }
+try { $out = @(claude plugin update $id --scope $scope 2>&1); $urc = $LASTEXITCODE } finally { if ($back) { git -C $loc checkout -q $back 2>$null } }
+if ($urc) { Stop-Usage "claude plugin update $id failed: $(@($out | Where-Object { "$_".Trim() }) | Select-Object -Last 1)" }
 $now = try { @((claude plugin list --json 2>$null) -join "`n" | ConvertFrom-Json) | Where-Object { $_.id -eq $id } } catch { @() }
 $new = (@($now | Where-Object { $_.scope -eq $scope }) + @($now) | Select-Object -First 1).installPath
 if (-not $new -or -not (Test-Path -LiteralPath $new)) { Stop-Usage "claude plugin update $id ran, but Claude Code doesn't say where agent-bridge is now: start a Claude Code session once (its hook finds it)" }
+if ($rel -and (Get-Ver $new) -ne $rel.Substring(1)) { Stop-Usage "Claude Code installed agent-bridge $(Get-Ver $new), not the release $($rel.Substring(1)): look at it with claude plugin list" }
+Set-Done (Get-Ver $new)
 # The terminal command, on the new folder (what the session hook does at the next session, now)
 try { & pwsh -NoProfile -File (Join-Path $new 'lib/integrate/integrate.ps1') install-cli --auto *> $null } catch { }
 "Updated: agent-bridge $mine -> $(Get-Ver $new) ($id). The terminal command runs it now; Claude Code sessions open now load it after /reload-plugins."

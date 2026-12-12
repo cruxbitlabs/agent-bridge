@@ -54,11 +54,12 @@ the release key (`SHA256SUMS.sig`):
 
 ```
 echo 'agent-bridge-release namespaces="file" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMjJkMyZFyyi70Pax1tv6LWYWyq69npKp/UN43HsJpRy' > signers
+echo 'agent-bridge-release namespaces="file" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBAfh0ptvAZXKVgpuQO10hr4YC7We611GISU/os+QetJ' >> signers
 ssh-keygen -Y verify -f signers -I agent-bridge-release -n file -s SHA256SUMS.sig < SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
 ```
 
-The key is the same one in `.claude-plugin/release-signers`.
+The keys are the same ones in `.claude-plugin/release-signers`: a release is signed with one of them.
 
 **Homebrew or Scoop**, if you manage your tools with them:
 
@@ -201,13 +202,24 @@ Three ways, on each machine:
   release into `releases/<version>` and points the command at it. The two newest releases are kept. It also updates
   itself once a day from a session's start, like the plugin below. A Homebrew or Scoop copy is updated by `brew
   upgrade` or `scoop update`.
-- **By itself, from 0.9.** At a session's start, in the background and at most once a day, a plugin installed from a
-  marketplace updates itself to a newer *signed* release (`update --self`; its log is `update.log` in the state
-  folder). A git clone, a developer's copy, is left to its developer.
+- **By itself.** At a session's start, and when you use `agent-bridge` in a terminal, it looks for a newer *signed*
+  release in the background, at most once a day, and installs it (`update --self`; its log is `update.log` in the state
+  folder). The next `agent-bridge` in a terminal says it did. If it couldn't, the terminal and new agent sessions say
+  that a newer version is out, and it tries again an hour later. A git clone, a developer's copy, is left to its
+  developer. `AGENT_BRIDGE_CLI=off` in the environment turns this off. (Up to 0.14.1 a fault kept this from running once
+  the `agent-bridge` command was in place: and 0.14.2 is the first release signed with a second release
+  key, which those copies don't know. Once, on each such machine: `claude plugin marketplace update cruxbitlabs`, then
+  `claude plugin update agent-bridge@cruxbitlabs`; a copy from the installer: run the installer again.)
 
 Only a release is installed: `agent-bridge update` (and the daily `--self`) installs a commit only when a tag on it is
-signed by a key in `.claude-plugin/release-signers`, read from the copy installed now. Claude Code's own auto-update
+signed by a key in `.claude-plugin/release-signers`, read from the copy installed now. Commits that follow a
+release don't get in its way: the newest signed release is what's installed. Claude Code's own auto-update
 doesn't make that check.
+
+When `agent-bridge update` says that a version is out but no release key this copy knows signed it, nothing is installed.
+Look at the release on GitHub first. If it is the project's own, signed with a key your copy is too old to know, install
+it once through Claude Code (`claude plugin marketplace update cruxbitlabs`, then `claude plugin update
+agent-bridge@cruxbitlabs`) or with the installer.
 
 Sessions open during an update load the new version after `/reload-plugins` (or in their next session).
 

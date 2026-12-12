@@ -97,14 +97,14 @@
 $ErrorActionPreference = 'Stop'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
-$AbVersion = '0.14.1'
+$AbVersion = '0.14.2'
 $Plugin = Split-Path -Parent $PSScriptRoot
 $OnWindows = $IsWindows -or $env:OS -eq 'Windows_NT'
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('agent-bridge-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $script:TmpRef = $null
 
 function Say([string]$m) { [Console]::Error.WriteLine("agent-bridge: $m") }
-function Stop-Usage([string]$m) { Say $m; throw [System.Management.Automation.HaltCommandException]::new('usage') }
+function Stop-Usage([string]$m) { . "$Plugin/lib/ui/ui.ps1"; if (-not (Write-UiErr $m)) { Say $m }; throw [System.Management.Automation.HaltCommandException]::new('usage') }
 function Test-JobName([string]$n) { if ($n -cnotmatch '^[a-z0-9][a-z0-9-]{0,30}$') { Stop-Usage "a job name is lowercase letters, digits and dashes (up to 31): '$n'" } }
 function QSh([string]$s) { "'" + ($s -replace "'", "'\''") + "'" }
 function QPs([string]$s) { "'" + ($s -replace "['\u2018\u2019\u201A\u201B]", '$0$0') + "'" }   # PowerShell ends a '...' string at any of these quotes
@@ -182,6 +182,29 @@ function Read-Json([string]$Path) {
 
 # --- Early commands, the repo, the configuration, this machine ---
 $Command = if ($args.Count) { [string]$args[0] } else { '' }
+# In a console: says when a newer version is out, or what an update by itself did; and starts the daily look for one (the bash client's, read it)
+if ($Command -notin 'update', 'uninstall', 'hook', 'serve', 'watch', 'version', '--version' -and -not [Console]::IsOutputRedirected -and -not [Console]::IsErrorRedirected -and $env:TERM -ne 'dumb' -and $env:AGENT_BRIDGE_CLI -ne 'off') {
+    $us = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'agent-bridge' } else { Join-Path $(if ($env:XDG_STATE_HOME) { $env:XDG_STATE_HOME } else { Join-Path $HOME '.local/state' }) 'agent-bridge' }
+    try {
+        $ud = Join-Path $us 'update-done'; $ua = Join-Path $us 'update-available'
+        if (Test-Path -LiteralPath $ud) {
+            $uo, $un = ([IO.File]::ReadAllText($ud)).Trim() -split ' '; Remove-Item -LiteralPath $ud -Force
+            if ((Test-Ver $uo) -and (Test-Ver $un)) { . "$Plugin/lib/ui/ui.ps1"; $script:UiErrOut = $true; Out-Line ''; Write-UiLine ok "agent-bridge updated itself from $uo to $un"; Write-UiWrap 4 'Agent sessions that are open load it after /reload-plugins.'; $script:UiErrOut = $false }
+        }
+        if (Test-Path -LiteralPath $ua) {
+            $un = ([IO.File]::ReadAllText($ua)).Trim()
+            if ((Test-Ver $un) -and [version]$un -gt [version]$AbVersion) { . "$Plugin/lib/ui/ui.ps1"; $script:UiErrOut = $true; Out-Line ''; Write-UiLine warn "agent-bridge $un is out (this machine runs $AbVersion)"; Write-UiCmd 'agent-bridge update' 'installs it'; $script:UiErrOut = $false }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $Plugin '.git'))) {
+            $sp = @{ FilePath = (Get-Process -Id $PID).Path; ArgumentList = "-NoProfile -ExecutionPolicy Bypass -File `"$Plugin/lib/integrate/update.ps1`" --self" }
+            if ($IsWindows) { $sp.WindowStyle = 'Hidden' } else { $sp.RedirectStandardOutput = '/dev/null' }; [void](Start-Process @sp)
+        }
+    } catch { }
+}
+# Just "agent-bridge", in a console: the welcome screen (piped, or run by an agent: the full help, as always)
+if (-not $args.Count -and -not [Console]::IsOutputRedirected -and $env:TERM -ne 'dumb') { & "$Plugin/lib/ui/welcome.ps1" $AbVersion; exit 0 }
+# In a console, the short help (help --all: everything, as when piped)
+if ($Command -in 'help', '-h', '--help' -and "$(@($args)[1])" -cne '--all' -and -not [Console]::IsOutputRedirected -and $env:TERM -ne 'dumb') { . "$Plugin/lib/ui/ui.ps1"; Write-UiHelp "$Plugin/lib/ui/help.txt"; exit 0 }
 if ($Command -in '', 'help', '-h', '--help') { Get-Help $PSCommandPath -Detailed; exit 0 }
 if ($Command -in 'version', '--version') { "agent-bridge $AbVersion"; exit 0 }
 if ($Command -eq 'is-job') {
@@ -2743,6 +2766,24 @@ try {
         $first = @($Pos | Where-Object { $_ -cmatch '\A[0-9]{8}T[0-9]{6}-[A-Za-z0-9-]+\z' }) | Select-Object -First 1
         if ($first -and -not (& $boxHas $Mail $first) -and (& $boxHas $MBox $first)) { Use-MachineBox }
     }
+    # In a console these run as themselves with their output piped (so plain), restyled as it comes (lib/ui/ui.ps1)
+    if ($Command -in 'doctor', 'job', 'wait', 'ls' -and -not $Opt.json -and -not [Console]::IsOutputRedirected -and $env:TERM -ne 'dumb') {
+        if ($Peer -ne 'auto') { $script:LoadNoRepo = $true; Select-Peer }
+        . "$Plugin/lib/ui/ui.ps1"; $script:UiPeer = $Peer; $on = if ($Peer -eq 'auto') { 'another machine' } else { $Peer }
+        $me = (Get-Process -Id $PID).Path; $again = @('-NoProfile', '-File', $PSCommandPath) + @($args); $jn = if ($Pos.Count) { [string]$Pos[0] } else { '' }
+        $hadPeer = $env:AGENT_BRIDGE_PEER; if ($Peer -ne 'auto') { $env:AGENT_BRIDGE_PEER = $Peer }
+        try {
+            switch ($Command) {
+                'doctor' { Write-UiHead "Checking $on" 'both ways'; Write-UiBusy 'Checking...'; & $me @again | ForEach-Object { Write-UiDoctor ([string]$_) }; $rc = $LASTEXITCODE; Clear-UiStep }
+                'ls' { Write-UiHead "Your jobs on $on"; & $me @again | ForEach-Object { Write-UiJobLine $on ([string]$_) }; $rc = $LASTEXITCODE; if (-not $script:UiAny -and $rc -eq 0) { Write-UiNoJobs $on }; Out-Line '' }
+                default {
+                    Write-UiHead "Job $jn" "on $on"; if ($Command -eq 'wait') { Write-UiBusy 'Waiting for it to finish...' }
+                    & $me @again | ForEach-Object { Write-UiJob $Command ([string]$_) }; $rc = $LASTEXITCODE; Clear-UiStep; Write-UiJobEnd $on $jn $rc ([bool]$Opt.bg)
+                }
+            }
+        } finally { $env:AGENT_BRIDGE_PEER = $hadPeer }
+        exit ([int]$rc)   # (the finally below runs too)
+    }
     switch ($Command) {
         'pick' {
             foreach ($v in $Opt.needram, $Opt.needdisk) { if ("$v" -notmatch '^\d+$') { Stop-Usage '--need-ram and --need-disk take GB' } }
@@ -2850,6 +2891,20 @@ try {
                 break
             }
             $tty = -not [Console]::IsOutputRedirected -and -not $Opt.once -and -not [Console]::IsInputRedirected
+            if (-not [Console]::IsOutputRedirected -and $env:TERM -ne 'dumb') {   # (in a console: lib/ui/ui.ps1's Get-UiMonitor; piped, the plain view below)
+                . "$Plugin/lib/ui/ui.ps1"; Out-Line ''; Write-UiBusy 'Looking at every machine...'; $first = $true
+                while ($true) {
+                    $M = & $fetch; $rows = try { [Console]::WindowHeight } catch { 0 }; if ($rows -le 0) { $rows = 40 }
+                    $lines = @(Get-UiMonitor $M $rows $(if ($tty) { "refreshes every ${interval}s$(Get-UiDot)q to quit" } else { '' }))
+                    if (-not $tty) { Clear-UiStep; $lines | ForEach-Object { Out-Line $_ }; Out-Line ''; break }
+                    if ($first) { $first = $false; $script:UiOpen = $false; [Console]::Write("`e[H`e[2J") }   # (then drawn over, line by line: no flicker)
+                    [Console]::Write("`e[H" + (@($lines | Select-Object -First ($rows - 1) | ForEach-Object { "$_`e[K`n" }) -join '') + "`e[J")
+                    $until = (Get-Date).AddSeconds($interval); $quit = $false
+                    while ((Get-Date) -lt $until) { if ([Console]::KeyAvailable) { $k = [Console]::ReadKey($true); if ($k.KeyChar -in 'q', 'Q') { $quit = $true; break } }; Start-Sleep -Milliseconds 100 }
+                    if ($quit) { break }
+                }
+                break
+            }
             while ($true) {
                 $M = & $fetch
                 $rows = if ($tty) { try { [Console]::WindowHeight } catch { 40 } } else { 40 }
@@ -2873,6 +2928,13 @@ try {
             $jobs = @(foreach ($n in @($Peers.Keys)) { Start-ThreadJob -ArgumentList $me, $PSCommandPath, $n -ScriptBlock { param($exe, $cli, $n) (& $exe -NoProfile -File $cli $n ping 2>&1 | Out-String).Trim() } })
             $disc = $null
             if ($env:AGENT_BRIDGE_DISCOVERY -ne 'off') { $disc = Start-ThreadJob -ArgumentList $me, "$Plugin/lib/pair/pair.ps1" -ScriptBlock { param($exe, $pp) (& $exe -NoProfile -File $pp discover --json --seconds 3 2>$null | Out-String) } }
+            $script:UI = $false
+            if (-not $Opt.json -and -not [Console]::IsOutputRedirected) { . "$Plugin/lib/ui/ui.ps1" }   # (how it looks in a console; piped, the plain lines)
+            if ($script:UI) {
+                Write-UiHead 'Your machines' "seen from $Self"; Write-UiWait 'Checking which ones are up'
+                while (@(@($jobs) + @($disc) | Where-Object { $_ -and $_.State -in 'NotStarted', 'Running' }).Count) { Start-Sleep -Milliseconds 500; Update-UiWait }
+                Clear-UiStep
+            }
             $lines = @($jobs | ForEach-Object { @(@((Receive-Job $_ -Wait -AutoRemoveJob) -split "`n") | Where-Object { $_.Trim() })[-1] })
             $seen = @(); if ($disc) { try { $seen = @((Receive-Job $disc -Wait -AutoRemoveJob) | ConvertFrom-Json | Where-Object { $_.paired -eq 'no' }) } catch { } }
             if ($Opt.json) {
@@ -2881,6 +2943,20 @@ try {
                         elseif ($l -match '^(\S+) down ?(.*)$') { [ordered]@{ name = $Matches[1]; up = $false; reason = $Matches[2] } } })
                 $rows += @($seen | ForEach-Object { [ordered]@{ name = $_.name; up = $null; unpaired = $true; mode = $_.mode; os = $_.os; host = $_.host; addresses = @($_.addresses) } })
                 ConvertTo-Json -InputObject @($rows) -Depth 5; break
+            }
+            if ($script:UI) {
+                foreach ($l in $lines) { Write-UiPeer (Remove-Ctl "$l") }
+                $dn = @($lines | Where-Object { $_ -notmatch '^\S+ up ' }).Count; $rc = if ($dn) { 1 } else { 0 }
+                if (-not $Peers.Count) { Write-UiWrap 2 'No machines paired yet.' '0'; Out-Line ''; Write-UiCmd 'agent-bridge pair' 'run it on both machines' }
+                elseif ($dn) { Out-Line ''; Write-UiWrap 2 "$($lines.Count - $dn) of $($lines.Count) up" }
+                $vns = @(foreach ($l in $lines) { if ("$l" -match '^(\S+) up .* ab=(\S+)') { Get-VersionNote $Matches[1] $Matches[2] } }) | Where-Object { $_ }
+                if ($vns) { Out-Line ''; foreach ($vn in $vns) { Out-Line "  $(Get-UiG warn) $(Get-UiC 33 'Version')"; Write-UiWrap 4 $vn } }
+                if ($seen.Count) {
+                    Out-Line ''; Write-UiTitle 'Also on this network, not paired'
+                    foreach ($m in $seen) { Out-Line (Remove-Ctl "  $(if ($script:UU) { [char]0x25CB } else { '[  ]' }) $("$($m.name)".PadRight(20))  $(Get-UiOs $m.os)$(Get-UiDot)$($m.host)") }
+                    Write-UiWrap 4 'To pair: agent-bridge pair <name>, on both machines'
+                }
+                Out-Line ''; break
             }
             if (-not $Peers.Count) { 'No peers configured yet (agent-bridge pair).' }
             $lines
